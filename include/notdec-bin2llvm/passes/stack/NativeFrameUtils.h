@@ -9,11 +9,14 @@
 
 namespace llvm {
 class AllocaInst;
+class CallBase;
 class DataLayout;
 class Value;
 } // namespace llvm
 
 namespace notdec::bin2llvm {
+
+class NativeStackAddressAnalysis;
 
 inline constexpr unsigned NativeFrameOffsetMaxDepth = 32;
 
@@ -25,6 +28,27 @@ bool isNativeStackAllocaName(llvm::StringRef name, bool includeAligned = true,
 bool isNativeStackAlloca(const llvm::AllocaInst &alloca,
                          bool includeAligned = true,
                          bool includeShadow = true);
+
+// Overflow-safe half-open byte-range overlap test: returns true iff
+// [lhsOffset, lhsOffset + lhsSize) and [rhsOffset, rhsOffset + rhsSize)
+// intersect.  Empty ranges never overlap, and the endpoints are computed in
+// 128-bit arithmetic so extreme signed offsets cannot trigger signed-overflow
+// undefined behavior.
+bool nativeByteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize,
+                             int64_t rhsOffset, uint64_t rhsSize);
+
+// Phase 1-3 shared callsite stack-argument offset mapping.
+// Read the Phase 1 frozen `!notdec.callsite_sp_offset` metadata (relative to
+// the notdec_stack.native frame).
+std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call);
+// Map a callee stack parameter offset onto the caller native frame.  Dynamic
+// SP callsites cannot be mapped statically.  Tail calls do not subtract the
+// ABI stack shift; non-tail calls subtract it with overflow checks.  The
+// callsite metadata wins; otherwise a NativeFrame SP state from `analysis`
+// supplies the base offset; otherwise the caller-relative delta is returned.
+std::optional<int64_t> resolveNativeCallerFrameStackOffset(
+    const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
+    bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis);
 
 // Sound, read-only peel of the lossless bit-reassembly tree emitted by the
 // pre-InstCombine local register SSA builder when a value is split into bit

@@ -9,6 +9,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"

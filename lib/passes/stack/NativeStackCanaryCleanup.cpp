@@ -160,18 +160,6 @@ std::optional<int64_t> signedConstantValue(llvm::Value *value) {
   return constant->getSExtValue();
 }
 
-bool byteRangesOverlapChecked(int64_t aStart, uint64_t aSize, int64_t bStart,
-                              uint64_t bSize) {
-  if (aSize == 0 || bSize == 0) {
-    return false;
-  }
-  const __int128 aStart128 = aStart;
-  const __int128 aEnd128 = aStart128 + static_cast<__int128>(aSize);
-  const __int128 bStart128 = bStart;
-  const __int128 bEnd128 = bStart128 + static_cast<__int128>(bSize);
-  return aStart128 < bEnd128 && bStart128 < aEnd128;
-}
-
 bool unknownValue(llvm::Value *value) {
   value = value->stripPointerCasts();
   if (llvm::isa<llvm::UndefValue>(value) ||
@@ -1595,7 +1583,7 @@ bool hasOverlappingExplicitLocalStore(
     uint64_t otherSize = layout
                              .getTypeStoreSize(store->getValueOperand()->getType())
                              .getFixedValue();
-    if (!byteRangesOverlapChecked(slotOffset, slotSize, storeSlot->second,
+    if (!nativeByteRangesOverlap(slotOffset, slotSize, storeSlot->second,
                                   otherSize)) {
       continue;
     }
@@ -2784,7 +2772,7 @@ bool pointerMayOverlapFrameSlot(
     if (slot->first != &frame) {
       return false;
     }
-    return byteRangesOverlapChecked(slotOffset, slotSize, slot->second,
+    return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
   if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -2839,7 +2827,7 @@ bool pointerExplicitlyOverlapsFrameSlot(
     if (slot->first != &frame) {
       return false;
     }
-    return byteRangesOverlapChecked(slotOffset, slotSize, slot->second,
+    return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
   if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -2945,7 +2933,7 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
   }
   const llvm::DataLayout &layout = function->getParent()->getDataLayout();
   auto slotContainsAddress = [&](int64_t addressOffset) {
-    return byteRangesOverlapChecked(offset, size, addressOffset, 1);
+    return nativeByteRangesOverlap(offset, size, addressOffset, 1);
   };
   auto pointerEscapesSlot = [&](llvm::Value *value, llvm::Instruction &inst) {
     std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
@@ -3052,7 +3040,7 @@ bool pointerHasDirectOverlapWithFrameSlot(
     if (slot->first != &frame) {
       return false;
     }
-    return byteRangesOverlapChecked(slotOffset, slotSize, slot->second,
+    return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
   if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -3091,7 +3079,7 @@ bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
   }
   const llvm::DataLayout &layout = module->getDataLayout();
   auto slotContainsAddress = [&](int64_t addressOffset) {
-    return byteRangesOverlapChecked(offset, size, addressOffset, 1);
+    return nativeByteRangesOverlap(offset, size, addressOffset, 1);
   };
   auto directSlot = [&](llvm::Value *value,
                         const llvm::Instruction *contextInst)

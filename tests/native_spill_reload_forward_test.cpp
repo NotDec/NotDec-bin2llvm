@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 #include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -10,6 +11,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 
@@ -1194,6 +1196,141 @@ bool testNativeFrameUtilsEscapeAndDerivedAllocas() {
   return ok;
 }
 
+bool testNativeFrameUtilsByteRangesOverlap() {
+  bool ok = true;
+  auto check = [&](bool condition, const char *message) {
+    if (!condition) {
+      std::cerr << message << "\n";
+      ok = false;
+    }
+  };
+  const int64_t i64Max = std::numeric_limits<int64_t>::max();
+  const int64_t i64Min = std::numeric_limits<int64_t>::min();
+  using notdec::bin2llvm::nativeByteRangesOverlap;
+
+  check(!nativeByteRangesOverlap(0, 0, 0, 8), "zero lhs size overlapped");
+  check(!nativeByteRangesOverlap(0, 8, 8, 0), "zero rhs size overlapped");
+  check(!nativeByteRangesOverlap(0, 0, 0, 0), "zero ranges overlapped");
+  check(!nativeByteRangesOverlap(0, 8, 8, 8), "adjacent ranges overlapped");
+  check(!nativeByteRangesOverlap(8, 8, 0, 8),
+        "reverse-adjacent ranges overlapped");
+  check(nativeByteRangesOverlap(0, 8, 7, 1),
+        "single-byte tail overlap missed");
+  check(nativeByteRangesOverlap(7, 1, 0, 8),
+        "single-byte head overlap missed");
+  check(nativeByteRangesOverlap(i64Max - 4, 16, i64Max - 2, 8),
+        "int64-max near-overflow overlap missed");
+  check(nativeByteRangesOverlap(i64Max, 8, i64Max - 1, 2),
+        "int64-max boundary overlap missed");
+  check(!nativeByteRangesOverlap(i64Max - 4, 4, i64Max, 1),
+        "int64-max adjacent ranges overlapped");
+  check(nativeByteRangesOverlap(i64Min, 16, i64Min + 8, 8),
+        "int64-min negative overlap missed");
+  check(!nativeByteRangesOverlap(i64Min, 8, i64Min + 8, 8),
+        "int64-min adjacent ranges overlapped");
+  check(nativeByteRangesOverlap(i64Min, 8, i64Min + 7, 1),
+        "int64-min single-byte overlap missed");
+  check(!nativeByteRangesOverlap(i64Min, 8, 0, 8),
+        "int64-min range overlapped zero range");
+  check(nativeByteRangesOverlap(i64Min,
+                                std::numeric_limits<uint64_t>::max(),
+                                i64Max - 1, 4),
+        "huge uint64 size overlap missed");
+  return ok;
+}
+
+bool testNativeFrameUtilsCallsiteMapping() {
+  bool ok = true;
+  auto check = [&](bool condition, const char *message) {
+    if (!condition) {
+      std::cerr << message << "\n";
+      ok = false;
+    }
+  };
+  llvm::LLVMContext context;
+  llvm::Module module("frame-utils-callsite", context);
+  module.setDataLayout("e-p:64:64");
+  llvm::Type *i8Ty = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *fnType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::FunctionCallee callee = module.getOrInsertFunction("callee", fnType);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::InternalLinkage, "callsite_mapping", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+
+  auto attachSpOffset = [&](llvm::CallBase &call, int64_t offset) {
+    llvm::Metadata *operand = llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(i64Ty, offset));
+    call.setMetadata("notdec.callsite_sp_offset",
+                     llvm::MDNode::get(context, {operand}));
+  };
+
+  llvm::CallInst *normalCall = builder.CreateCall(callee);
+  llvm::CallInst *tailCall = builder.CreateCall(callee);
+  tailCall->setTailCall(true);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Ty, 64), nullptr, "notdec_stack.native");
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64Ty);
+  llvm::Value *spValue = builder.CreateAdd(frameInt, builder.getInt64(64));
+  builder.CreateStore(spValue, rsp);
+  llvm::CallInst *analysisOnlyCall = builder.CreateCall(callee);
+  llvm::CallInst *metadataCall = builder.CreateCall(callee);
+  attachSpOffset(*metadataCall, 32);
+  llvm::CallInst *overflowCall = builder.CreateCall(callee);
+  attachSpOffset(*overflowCall, std::numeric_limits<int64_t>::max());
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackAddressAnalysis analysis(*function, rsp, "RSP");
+
+  check(!notdec::bin2llvm::readNativeCallsiteSpOffset(*normalCall),
+        "absent callsite_sp_offset metadata was read");
+  check(notdec::bin2llvm::readNativeCallsiteSpOffset(*metadataCall) ==
+            std::optional<int64_t>(32),
+        "callsite_sp_offset metadata mismatch");
+
+  auto normal = notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+      *normalCall, 16, 8, false, nullptr);
+  check(normal && *normal == 8,
+        "non-tail call did not subtract StackShift");
+  auto normalWithEntryAnalysis =
+      notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+          *normalCall, 16, 8, false, &analysis);
+  check(normalWithEntryAnalysis && *normalWithEntryAnalysis == 8,
+        "non-NativeFrame analysis state did not fall back to delta");
+
+  auto tail = notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+      *tailCall, 16, 8, false, nullptr);
+  check(tail && *tail == 16,
+        "tail call wrongly subtracted StackShift");
+
+  auto dynamic = notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+      *metadataCall, 16, 8, true, &analysis);
+  check(!dynamic, "dynamic callsite SP returned a stack offset");
+
+  auto analysisOnly =
+      notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+          *analysisOnlyCall, 16, 8, false, &analysis);
+  check(analysisOnly && *analysisOnly == 72,
+        "NativeFrame analysis offset fallback mismatch");
+
+  auto metadata = notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+      *metadataCall, 16, 8, false, &analysis);
+  check(metadata && *metadata == 40,
+        "callsite_sp_offset metadata did not override analysis");
+
+  auto overflow = notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+      *overflowCall, 16, 8, false, nullptr);
+  check(!overflow, "callsite_sp_offset overflow was accepted");
+
+  check(!llvm::verifyFunction(*function, &llvm::errs()),
+        "frame utils callsite mapping IR invalid");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1207,5 +1344,7 @@ int main() {
   ok &= testNativeFrameUtilsPeelLosslessBitReassembly();
   ok &= testNativeFrameUtilsConstantOffsets();
   ok &= testNativeFrameUtilsEscapeAndDerivedAllocas();
+  ok &= testNativeFrameUtilsByteRangesOverlap();
+  ok &= testNativeFrameUtilsCallsiteMapping();
   return ok ? 0 : 1;
 }

@@ -82,9 +82,14 @@ collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
 bool storeRangeContainsEscapedPointer(
     const std::pair<int64_t, uint64_t> &range,
     llvm::ArrayRef<int64_t> escapedPtrOffsets) {
-  const int64_t end = range.first + static_cast<int64_t>(range.second);
+  if (range.second == 0) {
+    return false;
+  }
+  const __int128 begin = range.first;
+  const __int128 end = begin + static_cast<__int128>(range.second);
   for (int64_t offset : escapedPtrOffsets) {
-    if (offset >= range.first && offset < end) {
+    const __int128 escaped = offset;
+    if (escaped >= begin && escaped < end) {
       return true;
     }
   }
@@ -93,8 +98,7 @@ bool storeRangeContainsEscapedPointer(
 
 bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
                    uint64_t rhsSize) {
-  return lhsOffset < rhsOffset + static_cast<int64_t>(rhsSize) &&
-         rhsOffset < lhsOffset + static_cast<int64_t>(lhsSize);
+  return nativeByteRangesOverlap(lhsOffset, lhsSize, rhsOffset, rhsSize);
 }
 
 bool isClosedCycleValueTransferInstruction(const llvm::Instruction *inst) {
@@ -165,12 +169,16 @@ bool collectFrameLoadReachingStores(
       }
       sawStore = true;
       outReachingStores.push_back(store);
-      const int64_t overlapBegin = std::max(begin, loadOffset);
-      const int64_t overlapEnd =
-          std::min(begin + static_cast<int64_t>(storeSize),
-                   loadOffset + static_cast<int64_t>(loadSize));
-      for (int64_t byte = overlapBegin; byte < overlapEnd; ++byte) {
-        mask &= ~(1ULL << (byte - loadOffset));
+      const __int128 storeBegin = begin;
+      const __int128 storeEnd =
+          storeBegin + static_cast<__int128>(storeSize);
+      const __int128 loadBegin = loadOffset;
+      const __int128 loadEnd =
+          loadBegin + static_cast<__int128>(loadSize);
+      const __int128 overlapBegin = std::max(storeBegin, loadBegin);
+      const __int128 overlapEnd = std::min(storeEnd, loadEnd);
+      for (__int128 byte = overlapBegin; byte < overlapEnd; ++byte) {
+        mask &= ~(1ULL << static_cast<unsigned>(byte - loadBegin));
       }
       if (mask == 0) {
         return true;

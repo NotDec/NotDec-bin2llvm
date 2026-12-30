@@ -1,6 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -57,8 +58,8 @@ bool isConstantNativeFramePointer(llvm::Value *pointer, unsigned depth = 0) {
   }
   pointer = pointer->stripPointerCasts();
   if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(pointer)) {
-    return alloca->hasName() &&
-           alloca->getName().starts_with("notdec_stack.native");
+    return isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                               /*includeShadow=*/false);
   }
   if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer)) {
     for (llvm::Value *index : gep->indices()) {
@@ -1389,8 +1390,9 @@ struct EvidenceClassifier {
             const llvm::Value *obj =
                 llvm::getUnderlyingObject(store->getPointerOperand());
             auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(obj);
-            if (alloca != nullptr && alloca->hasName() &&
-                alloca->getName().starts_with("notdec_stack.native")) {
+            if (alloca != nullptr &&
+                isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                                    /*includeShadow=*/false)) {
               return true;
             }
             continue;
@@ -2230,8 +2232,9 @@ resolveFastNativeFrameSlot(llvm::Value *ptr, const llvm::DataLayout &dl) {
   llvm::Value *base = ptr->stripAndAccumulateConstantOffsets(
       dl, offset, /*AllowNonInbounds=*/true);
   auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
-  if (alloca == nullptr || !alloca->hasName() ||
-      !alloca->getName().starts_with("notdec_stack.native")) {
+  if (alloca == nullptr ||
+      !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                           /*includeShadow=*/false)) {
     return std::nullopt;
   }
   return StackSlotKey{alloca, offset.getSExtValue()};

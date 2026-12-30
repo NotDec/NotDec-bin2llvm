@@ -293,21 +293,7 @@ bool InterfaceRewriter::callInScopedToCall(llvm::CallInst &node, llvm::CallBase 
 // @RSP 写已经不存在，这个 metadata 是唯一还能复原栈实参槽的证据。
 std::optional<int64_t>
 InterfaceRewriter::callsiteStackPointerOffset(llvm::CallBase &call) const {
-  llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
-  if (node == nullptr || node->getNumOperands() != 1) {
-    return std::nullopt;
-  }
-  auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
-      node->getOperand(0).get());
-  if (constant == nullptr) {
-    return std::nullopt;
-  }
-  auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(
-      constant->getValue());
-  if (integer == nullptr) {
-    return std::nullopt;
-  }
-  return integer->getSExtValue();
+  return readNativeCallsiteSpOffset(call);
 }
 
 std::optional<int64_t>
@@ -317,41 +303,18 @@ InterfaceRewriter::callerFrameOffsetForStackSlot(llvm::CallBase &call,
   if (function == nullptr) {
     return std::nullopt;
   }
-  // 动态 SP 调用点绝不回退到 frame+delta：那会把无关 notdec_stack.native
-  // 局部变量误传成栈实参。动态实参由 findDynamicStackStoreBefore /
-  // canLoadDynamicStackSlotBefore 按锚点 SP 单独恢复。
-  if (CallsiteSpByOwner.count(&call) != 0) {
+  if (slot.StackOffset >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::nullopt;
   }
-  // 尾调用（jmp）不压返回地址：callee 栈形参相对调用点 SP 的偏移是
-  // StackOffset 本身，而不是 StackOffset - ABI.StackShift。
-  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
-  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
-  std::optional<int64_t> delta =
-      stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
-  if (!delta) {
-    return std::nullopt;
+  const bool hasDynamicCallsiteSp = CallsiteSpByOwner.count(&call) != 0;
+  const NativeStackAddressAnalysis *analysis = nullptr;
+  if (!hasDynamicCallsiteSp && !readNativeCallsiteSpOffset(call)) {
+    analysis = stackAnalysis(*function);
   }
-  if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
-    int64_t total = 0;
-    if (__builtin_add_overflow(*spOffset, *delta, &total)) {
-      return std::nullopt;
-    }
-    return total;
-  }
-  NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
-  if (analysis == nullptr) {
-    return *delta;
-  }
-  std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
-  if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
-    int64_t total = 0;
-    if (__builtin_add_overflow(stack->Offset, *delta, &total)) {
-      return std::nullopt;
-    }
-    return total;
-  }
-  return *delta;
+  return resolveNativeCallerFrameStackOffset(
+      call, static_cast<int64_t>(slot.StackOffset),
+      static_cast<int64_t>(Abi.StackShift), hasDynamicCallsiteSp, analysis);
 }
 
 llvm::Value *InterfaceRewriter::buildStackArgForSlot(

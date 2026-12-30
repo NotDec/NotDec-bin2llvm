@@ -83,84 +83,6 @@ std::optional<int64_t> subtractionOffset(int64_t offset) {
   return -offset;
 }
 
-std::optional<NativeStackAddress>
-nativeFrameIntegerAddress(llvm::Value *value, const llvm::DataLayout &layout,
-                          llvm::SmallPtrSetImpl<llvm::Value *> &seen);
-
-std::optional<NativeStackAddress>
-nativeFramePointerAddress(llvm::Value *value, const llvm::DataLayout &layout,
-                          llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
-  value = value->stripPointerCasts();
-  if (!seen.insert(value).second) {
-    return std::nullopt;
-  }
-  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
-    if (isNativeStackAlloca(*alloca)) {
-      return NativeStackAddress{NativeStackAddressKind::NativeFrame, alloca, 0};
-    }
-    return std::nullopt;
-  }
-  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value)) {
-    std::optional<NativeStackAddress> base =
-        nativeFramePointerAddress(gep->getPointerOperand(), layout, seen);
-    if (!base) {
-      return std::nullopt;
-    }
-    llvm::APInt byteOffset(
-        layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
-    if (!gep->accumulateConstantOffset(layout, byteOffset)) {
-      return std::nullopt;
-    }
-    return nativeStackAddressWithOffset(*base, byteOffset.getSExtValue());
-  }
-  if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(value)) {
-    return nativeFrameIntegerAddress(intToPtr->getOperand(0), layout, seen);
-  }
-  return std::nullopt;
-}
-
-std::optional<NativeStackAddress>
-nativeFrameIntegerAddress(llvm::Value *value, const llvm::DataLayout &layout,
-                          llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
-  value = value->stripPointerCasts();
-  if (!seen.insert(value).second) {
-    return std::nullopt;
-  }
-  if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(value)) {
-    return nativeFramePointerAddress(ptrToInt->getPointerOperand(), layout,
-                                     seen);
-  }
-  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
-  if (binary == nullptr || (binary->getOpcode() != llvm::Instruction::Add &&
-                            binary->getOpcode() != llvm::Instruction::Sub)) {
-    return std::nullopt;
-  }
-  if (std::optional<NativeStackAddress> base =
-          nativeFrameIntegerAddress(binary->getOperand(0), layout, seen)) {
-    if (std::optional<int64_t> offset =
-            signedConstantValue(binary->getOperand(1))) {
-      std::optional<int64_t> delta =
-          binary->getOpcode() == llvm::Instruction::Sub
-              ? subtractionOffset(*offset)
-              : std::optional<int64_t>(*offset);
-      if (!delta) {
-        return std::nullopt;
-      }
-      return nativeStackAddressWithOffset(*base, *delta);
-    }
-  }
-  if (binary->getOpcode() == llvm::Instruction::Add) {
-    if (std::optional<NativeStackAddress> base =
-            nativeFrameIntegerAddress(binary->getOperand(1), layout, seen)) {
-      if (std::optional<int64_t> offset =
-              signedConstantValue(binary->getOperand(0))) {
-        return nativeStackAddressWithOffset(*base, *offset);
-      }
-    }
-  }
-  return std::nullopt;
-}
-
 } // namespace
 
 std::optional<NativeStackAddress>
@@ -549,8 +471,14 @@ NativeStackAddressAnalysis::addressForNativeFramePointer(
   if (module == nullptr) {
     return std::nullopt;
   }
-  llvm::SmallPtrSet<llvm::Value *, 16> seen;
-  return nativeFramePointerAddress(value, module->getDataLayout(), seen);
+  auto resolved = resolveNativeFrameConstantOffset(
+      value, module->getDataLayout(), /*includeAligned=*/true,
+      /*includeShadow=*/true);
+  if (!resolved) {
+    return std::nullopt;
+  }
+  return NativeStackAddress{NativeStackAddressKind::NativeFrame,
+                            resolved->first, resolved->second};
 }
 
 } // namespace notdec::bin2llvm

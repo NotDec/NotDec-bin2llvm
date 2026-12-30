@@ -1,4 +1,5 @@
 #include "RegisterEliminationInternal.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/APInt.h"
@@ -115,16 +116,6 @@ uint64_t storeSizeBytes(const llvm::DataLayout &layout, llvm::Type *type) {
   }
   return static_cast<uint64_t>(
       layout.getTypeStoreSize(type).getFixedValue());
-}
-
-bool byteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
-                       uint64_t rhsSize) {
-  if (lhsSize == 0 || rhsSize == 0) {
-    return false;
-  }
-  int64_t lhsEnd = lhsOffset + static_cast<int64_t>(lhsSize);
-  int64_t rhsEnd = rhsOffset + static_cast<int64_t>(rhsSize);
-  return lhsOffset < rhsEnd && rhsOffset < lhsEnd;
 }
 
 struct EntryNode {
@@ -629,7 +620,8 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
     if (alloca != nullptr &&
-        alloca->getName().starts_with("notdec_stack.native")) {
+        isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                            /*includeShadow=*/false)) {
       frameAllocas.push_back(alloca);
     }
   }
@@ -654,7 +646,8 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
       }
       auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(address->Base);
       if (alloca == nullptr ||
-          !alloca->getName().starts_with("notdec_stack.native")) {
+          !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                               /*includeShadow=*/false)) {
         continue;
       }
       uint64_t size = storeSizeBytes(layout, load->getType());
@@ -674,7 +667,8 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
       }
       auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(address->Base);
       if (alloca == nullptr ||
-          !alloca->getName().starts_with("notdec_stack.native")) {
+          !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                               /*includeShadow=*/false)) {
         continue;
       }
       uint64_t size =
@@ -1170,8 +1164,9 @@ struct ReverseEvaluator {
             bool foundStore = false;
             bool allSameShape = true;
             for (const SlotAccess &access : storesIt->second) {
-              if (!byteRangesOverlap(access.Offset, access.Size,
-                                     loadAccess.Offset, loadAccess.Size)) {
+              if (!nativeByteRangesOverlap(
+                      access.Offset, access.Size, loadAccess.Offset,
+                      loadAccess.Size)) {
                 continue;
               }
               auto *store = llvm::dyn_cast<llvm::StoreInst>(access.Inst);
@@ -1476,8 +1471,9 @@ struct ForwardState {
             continue;
           }
           for (const SlotAccess &access : loadsIt->second) {
-            if (!byteRangesOverlap(access.Offset, access.Size,
-                                   storeAccess.Offset, storeAccess.Size)) {
+            if (!nativeByteRangesOverlap(
+                    access.Offset, access.Size, storeAccess.Offset,
+                    storeAccess.Size)) {
               continue;
             }
             auto *targetLoad = llvm::dyn_cast<llvm::LoadInst>(access.Inst);
@@ -1529,8 +1525,8 @@ struct ForwardState {
       return true;
     }
     for (const SlotAccess &access : loadsIt->second) {
-      if (!byteRangesOverlap(access.Offset, access.Size, storeAccess.Offset,
-                             storeAccess.Size)) {
+      if (!nativeByteRangesOverlap(access.Offset, access.Size,
+                                   storeAccess.Offset, storeAccess.Size)) {
         continue;
       }
       auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Inst);

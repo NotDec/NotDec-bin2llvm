@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
@@ -10,6 +11,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 
@@ -39,6 +41,90 @@ bool isNativeStackAlloca(const llvm::AllocaInst &alloca, bool includeAligned,
   return alloca.hasName() &&
          isNativeStackAllocaName(alloca.getName(), includeAligned,
                                  includeShadow);
+}
+
+bool nativeByteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize,
+                             int64_t rhsOffset, uint64_t rhsSize) {
+  if (lhsSize == 0 || rhsSize == 0) {
+    return false;
+  }
+  const __int128 lhsStart = lhsOffset;
+  const __int128 lhsEnd = lhsStart + static_cast<__int128>(lhsSize);
+  const __int128 rhsStart = rhsOffset;
+  const __int128 rhsEnd = rhsStart + static_cast<__int128>(rhsSize);
+  return lhsStart < rhsEnd && rhsStart < lhsEnd;
+}
+
+std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {
+  llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
+  if (node == nullptr || node->getNumOperands() != 1) {
+    return std::nullopt;
+  }
+  auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+      node->getOperand(0).get());
+  if (constant == nullptr) {
+    return std::nullopt;
+  }
+  auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+      constant->getValue());
+  if (integer == nullptr || integer->getBitWidth() > 64) {
+    return std::nullopt;
+  }
+  return integer->getSExtValue();
+}
+
+std::optional<int64_t> resolveNativeCallerFrameStackOffset(
+    const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
+    bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis) {
+  if (call.getFunction() == nullptr) {
+    return std::nullopt;
+  }
+  // 动态 SP 调用点没有可静态映射到 native frame 的偏移：绝不能回退到
+  // `return delta`（那把调用点 SP 假定成 frame+0，会把无关局部变量的
+  // store 误传成栈实参）。
+  if (hasDynamicCallsiteSp) {
+    return std::nullopt;
+  }
+  // Signature slot offsets are unsigned in the model.  Their signed parameter
+  // form rejects the out-of-range values that the unsigned ABI helper would
+  // have rejected as > INT64_MAX.
+  if (stackOffset < 0) {
+    return std::nullopt;
+  }
+  // 尾调用（jmp）不压返回地址，callee 的栈形参 [RSP_callee + StackOffset]
+  // 对应 caller 调用点 SP + StackOffset，不能再减 ABI.StackShift。
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
+  int64_t delta = 0;
+  if (isTailCall) {
+    delta = stackOffset;
+  } else {
+    if (stackShift < 0 ||
+        __builtin_sub_overflow(stackOffset, stackShift, &delta)) {
+      return std::nullopt;
+    }
+  }
+  if (std::optional<int64_t> spOffset = readNativeCallsiteSpOffset(call)) {
+    int64_t total = 0;
+    if (__builtin_add_overflow(*spOffset, delta, &total)) {
+      return std::nullopt;
+    }
+    return total;
+  }
+  if (analysis != nullptr) {
+    std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
+    if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
+      int64_t total = 0;
+      if (__builtin_add_overflow(stack->Offset, delta, &total)) {
+        return std::nullopt;
+      }
+      return total;
+    }
+  }
+  // The rewritten frame alloca starts at the function's deepest localized
+  // stack pointer; at a call point that base is the current SP.  Entry /
+  // relative SP states therefore map the ABI slot directly onto the frame.
+  return delta;
 }
 
 // Sound, read-only peel of the lossless bit-reassembly tree emitted by the

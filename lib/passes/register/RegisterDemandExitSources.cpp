@@ -1,5 +1,7 @@
 #include "RegisterDemandInternal.h"
 
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
+
 #include "llvm/IR/Intrinsics.h"
 
 namespace notdec::bin2llvm {
@@ -2306,8 +2308,8 @@ bool isLocalNativeFrameStorePointer(llvm::Value *pointer, unsigned depth = 0) {
   }
   pointer = pointer->stripPointerCasts();
   if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(pointer)) {
-    return alloca->hasName() &&
-           alloca->getName().starts_with("notdec_stack.native");
+    return isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                               /*includeShadow=*/false);
   }
   if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer)) {
     for (llvm::Value *index : gep->indices()) {

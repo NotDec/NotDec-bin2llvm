@@ -8,6 +8,13 @@
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/ValueHandle.h"
 
+namespace notdec::bin2llvm {
+// 单测通过 PromoteSlots=false 在提升前直接检查拆出 alloca 的对齐。
+void splitNonEscapingNativeStackSlotsForTest(
+    llvm::Function &function, NativeStackFrameCleanupSummary &summary,
+    bool PromoteSlots);
+} // namespace notdec::bin2llvm
+
 namespace {
 
 bool testPhiIncomingMatchesPredecessors() {
@@ -7659,6 +7666,486 @@ bool testDynamicGepNativeFrameIsNeverSplit() {
          verifyOk(module, "module failed verifier after dynamic GEP test");
 }
 
+bool testPtrToIntRoundTripNativeFrameSlotsAreSplitAndPromoted() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-ptrtoint-roundtrip", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *fnType = llvm::FunctionType::get(i64Type, {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "split_ptrtoint_roundtrip",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64Type);
+  llvm::Value *slotInt = builder.CreateAdd(
+      frameInt, llvm::ConstantInt::get(i64Type, 16));
+  llvm::Value *slot = builder.CreateIntToPtr(slotInt, ptrType);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), slot);
+  llvm::LoadInst *loaded = builder.CreateLoad(i64Type, slot, "slot.value");
+  builder.CreateRet(loaded);
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary = notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool hasMemoryAccess = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    hasMemoryAccess |=
+        llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::StoreInst>(inst);
+  }
+  return expect(summary.SplitNonEscapingSlots == 1,
+                "ptrtoint round-trip frame slot was not split") &&
+         expect(summary.PromotedSplitSlots == 1,
+                "ptrtoint round-trip frame slot was not promoted") &&
+         expect(!hasMemoryAccess,
+                "ptrtoint round-trip slot left load/store instructions") &&
+         expect(!hasNamedAlloca(*function, "stack_slot_"),
+                "ptrtoint round-trip split slot alloca remained") &&
+         verifyOk(module,
+                  "module failed verifier after ptrtoint round-trip split");
+}
+
+bool testAlignedNonEscapingFrameSlotsAreSplitAndPromoted() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-aligned", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *fnType = llvm::FunctionType::get(i64Type, {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "split_aligned_frame_slots",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.aligned");
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 11), slot0);
+  llvm::LoadInst *slot0Value =
+      builder.CreateLoad(i64Type, slot0, "slot0.value");
+
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64Type);
+  llvm::Value *slot16Int = builder.CreateAdd(
+      frameInt, llvm::ConstantInt::get(i64Type, 16));
+  llvm::Value *slot16 = builder.CreateIntToPtr(slot16Int, ptrType);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 22), slot16);
+  llvm::LoadInst *slot16Value =
+      builder.CreateLoad(i32Type, slot16, "slot16.value");
+  llvm::Value *slot16Wide =
+      builder.CreateZExt(slot16Value, i64Type, "slot16.wide");
+  builder.CreateRet(
+      builder.CreateAdd(slot0Value, slot16Wide, "frame.sum"));
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary = notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool hasMemoryAccess = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    hasMemoryAccess |=
+        llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::StoreInst>(inst);
+  }
+  return expect(summary.SplitNonEscapingSlots == 2,
+                "aligned non-escaping frame slots were not split") &&
+         expect(summary.PromotedSplitSlots == 2,
+                "aligned non-escaping frame slots were not promoted") &&
+         expect(!hasMemoryAccess,
+                "aligned split slots left load/store instructions") &&
+         expect(!hasNamedAlloca(*function, "stack_slot_"),
+                "aligned split slot alloca remained") &&
+         verifyOk(module,
+                  "module failed verifier after aligned frame slot split");
+}
+
+bool testEscapingNativeFrameWithExternalCallIsNeverSplit() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-escape-external-call", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escape_call_split_sink64");
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "consume_frame_slice",
+      module);
+  auto *fnType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "frame_call_slice_escape",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 5), slot0);
+  llvm::LoadInst *slot0Value =
+      builder.CreateLoad(i64Type, slot0, "slot0.value");
+  builder.CreateStore(slot0Value, sink64);
+  llvm::Value *escapePtr = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 24), "escape.ptr");
+  builder.CreateCall(callee, {escapePtr});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary = notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool slot0LoadKept = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      slot0LoadKept |= load->getPointerOperand() == slot0;
+    }
+  }
+  return expect(summary.SplitNonEscapingSlots == 0,
+                "call-escaping frame split a seemingly clean low slot") &&
+         expect(summary.PromotedSplitSlots == 0,
+                "call-escaping frame promoted a seemingly clean low slot") &&
+         expect(slot0LoadKept,
+                "call-escaping frame low slot access was removed") &&
+         expect(!hasNamedAlloca(*function, "stack_slot_"),
+                "call-escaping frame created a slot alloca") &&
+         verifyOk(module,
+                  "module failed verifier after call-slice escape test");
+}
+
+bool testOverlappingMixedWidthFrameSlotGroupKeptWhileCleanSlotSplit() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-mixed-overlap", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_overlap_sink64");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_overlap_sink32");
+  auto *fnType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "frame_mixed_overlap",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+  llvm::Value *slot8 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "slot8.ptr");
+  llvm::Value *slot12 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 12), "slot12.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), slot0);
+  llvm::LoadInst *slot0Value =
+      builder.CreateLoad(i64Type, slot0, "slot0.value");
+  builder.CreateStore(slot0Value, sink64);
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), slot8);
+  llvm::LoadInst *slot12Value =
+      builder.CreateLoad(i32Type, slot12, "slot12.narrow");
+  builder.CreateStore(slot12Value, sink32);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary = notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool slot8StoreKept = false;
+  bool slot12LoadKept = false;
+  unsigned remainingLoads = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      slot8StoreKept |= store->getPointerOperand() == slot8;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      ++remainingLoads;
+      slot12LoadKept |= load->getPointerOperand() == slot12;
+    }
+  }
+  return expect(summary.SplitNonEscapingSlots == 1,
+                "clean slot not split while overlapping group kept") &&
+         expect(summary.PromotedSplitSlots == 1,
+                "clean slot not promoted while overlapping group kept") &&
+         expect(slot8StoreKept && slot12LoadKept,
+                "overlapping mixed-width slot accesses were not kept") &&
+         expect(remainingLoads == 1,
+                "clean slot load remained alongside overlapping load") &&
+         expect(!hasNamedAlloca(*function, "stack_slot_"),
+                "split slot alloca remained after mixed-overlap test") &&
+         verifyOk(module,
+                  "module failed verifier after mixed-overlap split test");
+}
+
+bool testAddrSpaceCastNativeFrameIsNeverSplit() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-addrspacecast", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptr1Type = llvm::PointerType::get(context, 1);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "addrspacecast_split_sink");
+  auto *fnType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "addrspacecast_frame",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(8));
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+  llvm::StoreInst *store0 =
+      builder.CreateStore(llvm::ConstantInt::get(i64Type, 11), slot0);
+  llvm::LoadInst *load0 =
+      builder.CreateLoad(i64Type, slot0, "slot0.value");
+  builder.CreateStore(load0, sink);
+
+  llvm::AddrSpaceCastInst *cast = llvm::cast<llvm::AddrSpaceCastInst>(
+      builder.CreateAddrSpaceCast(frame, ptr1Type, "frame.as1"));
+  llvm::Value *slot1 = builder.CreateInBoundsGEP(
+      i8Type, cast, llvm::ConstantInt::get(i64Type, 16), "slot1.ptr");
+  llvm::StoreInst *store1 =
+      builder.CreateStore(llvm::ConstantInt::get(i64Type, 22), slot1);
+  llvm::LoadInst *load1 =
+      builder.CreateLoad(i64Type, slot1, "slot1.value");
+  builder.CreateStore(load1, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  const bool castKept =
+      cast->getFunction() == function && cast->getOperand(0) == frame &&
+      cast->getType()->isPointerTy() &&
+      cast->getType()->getPointerAddressSpace() == 1;
+  const bool as1AccessesKept =
+      store1->getFunction() == function &&
+      store1->getPointerAddressSpace() == 1 &&
+      store1->getPointerOperand() == slot1 &&
+      load1->getFunction() == function &&
+      load1->getPointerAddressSpace() == 1 &&
+      load1->getPointerOperand() == slot1;
+  const bool nativeAccessesKept =
+      store0->getFunction() == function &&
+      store0->getPointerOperand() == slot0 &&
+      load0->getFunction() == function &&
+      load0->getPointerOperand() == slot0;
+  return expect(summary.SplitNonEscapingSlots == 0,
+                "addrspacecast frame was split") &&
+         expect(summary.PromotedSplitSlots == 0,
+                "addrspacecast frame slot was promoted") &&
+         expect(castKept && as1AccessesKept,
+                "addrspacecast frame pointer address space changed") &&
+         expect(nativeAccessesKept,
+                "addrspacecast frame original accesses were rewritten") &&
+         expect(!hasNamedAlloca(*function, "stack_slot_"),
+                "addrspacecast frame created a slot alloca") &&
+         verifyOk(module,
+                  "module failed verifier after addrspacecast split test");
+}
+
+bool testSelfStoringNativeFrameIsNeverSplit() {
+  enum class SelfStoreKind { Pointer, Integer };
+  auto runCase = [](SelfStoreKind kind) -> bool {
+    llvm::LLVMContext context;
+    const bool pointerStore = kind == SelfStoreKind::Pointer;
+    llvm::Module module(pointerStore ? "stack-slot-split-self-store-ptr"
+                                     : "stack-slot-split-self-store-int",
+                        context);
+    module.setDataLayout("e-p:64:64");
+    attachTestAbi(module);
+    auto *byteType = llvm::Type::getInt8Ty(context);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *sink64 = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "self_store_sink64");
+    auto *fnType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *function = llvm::Function::Create(
+        fnType, llvm::GlobalValue::ExternalLinkage,
+        pointerStore ? "frame_self_store_ptr" : "frame_self_store_int",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(byteType, 32), nullptr, "notdec_stack.native");
+    llvm::Value *slot0 = builder.CreateInBoundsGEP(
+        byteType, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+    llvm::StoreInst *slot0Store =
+        builder.CreateStore(llvm::ConstantInt::get(i64Type, 5), slot0);
+    llvm::LoadInst *slot0Load =
+        builder.CreateLoad(i64Type, slot0, "slot0.value");
+    builder.CreateStore(slot0Load, sink64);
+    llvm::Value *selfSlot = builder.CreateInBoundsGEP(
+        byteType, frame, llvm::ConstantInt::get(i64Type, 16),
+        "self.slot.ptr");
+    if (pointerStore) {
+      llvm::Value *derivedPtr = builder.CreateInBoundsGEP(
+          byteType, frame, llvm::ConstantInt::get(i64Type, 24),
+          "self.derived.ptr");
+      builder.CreateStore(derivedPtr, selfSlot);
+    } else {
+      llvm::Value *frameInt =
+          builder.CreatePtrToInt(frame, i64Type, "self.frame.int");
+      builder.CreateStore(frameInt, selfSlot);
+    }
+    builder.CreateRetVoid();
+
+    notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+    options.StackPointerRegister = "RSP";
+    options.Registers = {"RSP"};
+    auto summary =
+        notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+    const bool cleanSlotKept =
+        slot0Store->getFunction() == function &&
+        slot0Store->getPointerOperand() == slot0 &&
+        slot0Load->getFunction() == function &&
+        slot0Load->getPointerOperand() == slot0;
+    return expect(summary.SplitNonEscapingSlots == 0,
+                  pointerStore
+                      ? "pointer self-store frame was split"
+                      : "integer self-store frame was split") &&
+           expect(summary.PromotedSplitSlots == 0,
+                  pointerStore
+                      ? "pointer self-store frame slot was promoted"
+                      : "integer self-store frame slot was promoted") &&
+           expect(cleanSlotKept,
+                  pointerStore
+                      ? "pointer self-store clean slot access was rewritten"
+                      : "integer self-store clean slot access was rewritten") &&
+           expect(!hasNamedAlloca(*function, "stack_slot_"),
+                  pointerStore
+                      ? "pointer self-store frame created a slot alloca"
+                      : "integer self-store frame created a slot alloca") &&
+           verifyOk(module,
+                    pointerStore
+                        ? "module failed verifier after pointer self-store test"
+                        : "module failed verifier after integer self-store test");
+  };
+  bool ok = true;
+  ok &= runCase(SelfStoreKind::Pointer);
+  ok &= runCase(SelfStoreKind::Integer);
+  return ok;
+}
+
+bool testAlignedNonEscapingFrameSlotSplitPreservesAlignment() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-slot-split-aligned-align32", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aligned_split_sink64");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aligned_split_sink32");
+  auto *fnType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage, "aligned_split_align32",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.aligned");
+  frame->setAlignment(llvm::Align(32));
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "slot0.ptr");
+  llvm::Value *slot32 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 32), "slot32.ptr");
+  builder.CreateAlignedStore(llvm::ConstantInt::get(i64Type, 11), slot0,
+                             llvm::Align(32));
+  llvm::LoadInst *slot0Load = builder.CreateAlignedLoad(
+      i64Type, slot0, llvm::Align(32), "slot0.value");
+  builder.CreateStore(slot0Load, sink64);
+  builder.CreateAlignedStore(llvm::ConstantInt::get(i32Type, 22), slot32,
+                             llvm::Align(32));
+  llvm::LoadInst *slot32Load = builder.CreateAlignedLoad(
+      i32Type, slot32, llvm::Align(32), "slot32.value");
+  builder.CreateStore(slot32Load, sink32);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupSummary summary;
+  notdec::bin2llvm::splitNonEscapingNativeStackSlotsForTest(
+      *function, summary, /*PromoteSlots=*/false);
+
+  llvm::AllocaInst *slot0Alloca = nullptr;
+  llvm::AllocaInst *slot32Alloca = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca == nullptr) {
+      continue;
+    }
+    if (alloca->getName() == "stack_slot_0") {
+      slot0Alloca = alloca;
+    } else if (alloca->getName() == "stack_slot_32") {
+      slot32Alloca = alloca;
+    }
+  }
+  const bool slotsCreated =
+      slot0Alloca != nullptr && slot32Alloca != nullptr;
+  const bool accessesRewritten =
+      slotsCreated && slot0Load->getPointerOperand() == slot0Alloca &&
+      slot32Load->getPointerOperand() == slot32Alloca &&
+      slot0Alloca->getAllocatedType() == i64Type &&
+      slot32Alloca->getAllocatedType() == i32Type;
+  return expect(summary.SplitNonEscapingSlots == 2,
+                "aligned non-escaping frame slots were not split") &&
+         expect(summary.PromotedSplitSlots == 0,
+                "non-promoting split unexpectedly promoted slots") &&
+         expect(slotsCreated && accessesRewritten,
+                "split aligned slot allocas or rewritten accesses missing") &&
+         expect(slot0Alloca != nullptr &&
+                    slot0Alloca->getAlign() >= llvm::Align(32),
+                "stack_slot_0 alignment is below frame/access align 32") &&
+         expect(slot32Alloca != nullptr &&
+                    slot32Alloca->getAlign() >= llvm::Align(32),
+                "stack_slot_32 alignment is below frame/access align 32") &&
+         verifyOk(module,
+                  "module failed verifier after aligned slot split test");
+}
+
 enum class AlignedRetAddrSaveVariant {
   Positive,
   TopSlotLoaded,
@@ -8150,6 +8637,13 @@ int main() {
   ok &= testNonEscapingNativeFrameOverlappingSlotKeptInFrame();
   ok &= testEscapingNativeFrameIsNeverSplit();
   ok &= testDynamicGepNativeFrameIsNeverSplit();
+  ok &= testPtrToIntRoundTripNativeFrameSlotsAreSplitAndPromoted();
+  ok &= testAlignedNonEscapingFrameSlotsAreSplitAndPromoted();
+  ok &= testEscapingNativeFrameWithExternalCallIsNeverSplit();
+  ok &= testOverlappingMixedWidthFrameSlotGroupKeptWhileCleanSlotSplit();
+  ok &= testAddrSpaceCastNativeFrameIsNeverSplit();
+  ok &= testSelfStoringNativeFrameIsNeverSplit();
+  ok &= testAlignedNonEscapingFrameSlotSplitPreservesAlignment();
   ok &= testAlignedFramePrologueReturnAddressSaveIsRemoved();
   ok &= testAlignedFramePrologueReturnAddressSaveNegativeCases();
   return ok ? 0 : 1;

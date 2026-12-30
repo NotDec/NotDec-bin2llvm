@@ -10,6 +10,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -165,8 +166,9 @@ NativeStackFrameAllocaInfo findNativeStackFrameAlloca(llvm::Function &function) 
   for (llvm::BasicBlock &block : function) {
     for (llvm::Instruction &instruction : block) {
       auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-      if (alloca == nullptr || !alloca->hasName() ||
-          !alloca->getName().starts_with("notdec_stack.native")) {
+      if (alloca == nullptr ||
+          !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                               /*includeShadow=*/false)) {
         continue;
       }
       if (result.Storage != nullptr) {
@@ -4050,8 +4052,8 @@ bool stackAllocaStoreIsLoaded(llvm::StoreInst &store,
     // 字节区间重叠即算被读。`packsswb` 的 16 字节向量 store 会被
     // `testb $1,-0xd(%rsp)` 这类 1 字节窄 load 读取，指针 SSA 值不同但
     // 对象/偏移区间重叠；只比较指针身份会误删 store，留下 undef load。
-    if (storeOffset < loadOffset + static_cast<int64_t>(loadSize) &&
-        loadOffset < storeOffset + static_cast<int64_t>(storeSize)) {
+    if (nativeByteRangesOverlap(storeOffset, storeSize, loadOffset,
+                                loadSize)) {
       return true;
     }
   }
@@ -4205,12 +4207,10 @@ struct NativeSlotAccess {
 };
 
 bool recordNativeSlotAccess(llvm::Instruction *access, llvm::Type *type,
-                            const llvm::APInt &byteOffset,
-                            uint64_t frameBytes,
+                            int64_t offset, uint64_t frameBytes,
                             const llvm::DataLayout &layout,
                             std::vector<NativeSlotAccess> &accesses) {
-  std::optional<int64_t> offset = byteOffset.trySExtValue();
-  if (!offset || *offset < 0) {
+  if (offset < 0 || type == nullptr || !type->isSized()) {
     return false;
   }
   llvm::TypeSize size = layout.getTypeStoreSize(type);
@@ -4221,101 +4221,175 @@ bool recordNativeSlotAccess(llvm::Instruction *access, llvm::Type *type,
   if (bytes == 0) {
     return false;
   }
-  uint64_t unsignedOffset = static_cast<uint64_t>(*offset);
+  uint64_t unsignedOffset = static_cast<uint64_t>(offset);
   if (unsignedOffset > frameBytes || bytes > frameBytes - unsignedOffset) {
     return false;
   }
-  accesses.push_back({access, type, *offset, bytes});
+  accesses.push_back({access, type, offset, bytes});
   return true;
 }
 
 // 严格判定一个扁平 native frame 是否完全不逃逸，并收集其全部常量偏移
-// load/store。只允许穿透 bitcast 和常量字节偏移 GEP；其余任何 use（ptrtoint、
-// 普通 call/invoke、动态 GEP、phi/select、ret、memcpy/memset、addrspacecast
-// 或无法确定精确常量字节偏移的访问）都会让整帧判为逃逸并放弃拆分。
+// load/store。只允许穿透保持同一地址空间的无副作用地址派生链（bitcast/GEP/
+// ptrtoint/inttoptr/zext/trunc 以及与常量做 add/sub/or）；任何跨地址空间
+// 派生（AddrSpaceCastInst 或指向其他 AS 的指针/整数转换与访存）都直接拒绝，
+// 其余任何 use（普通 call/invoke、phi/select、ret、memcpy/memset 或无法精确
+// 解析到当前帧常量字节偏移的访问）都会让整帧判为逃逸并放弃拆分。
 bool collectNonEscapingFrameSlotAccesses(
     llvm::AllocaInst &alloca, uint64_t frameBytes,
     const llvm::DataLayout &layout,
     std::vector<NativeSlotAccess> &accesses,
-    std::vector<llvm::Instruction *> &pointerPath) {
-  const unsigned indexBits = layout.getIndexTypeSizeInBits(alloca.getType());
-  struct WorkItem {
-    llvm::Value *Value = nullptr;
-    llvm::APInt Offset;
-  };
-  std::vector<WorkItem> worklist;
-  worklist.push_back({&alloca, llvm::APInt(indexBits, 0)});
+    std::vector<llvm::Instruction *> &derivedAddressInsts) {
+  llvm::SmallVector<llvm::Value *, 16> worklist{&alloca};
   llvm::SmallPtrSet<llvm::Value *, 32> visited;
-  while (!worklist.empty()) {
-    WorkItem item = std::move(worklist.back());
-    worklist.pop_back();
-    if (item.Offset.getBitWidth() != indexBits) {
-      return false;
+  llvm::SmallPtrSet<llvm::Instruction *, 32> recordedDerived;
+  auto recordDerived = [&](llvm::Instruction *inst) {
+    if (recordedDerived.insert(inst).second) {
+      derivedAddressInsts.push_back(inst);
     }
-    if (!visited.insert(item.Value).second) {
+  };
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (!visited.insert(value).second) {
       continue;
     }
-    for (llvm::User *user : item.Value->users()) {
+    for (llvm::User *user : value->users()) {
       auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
       if (instruction == nullptr) {
         return false;
       }
+      if (llvm::isa<llvm::AddrSpaceCastInst>(instruction)) {
+        // 跨地址空间派生一律拒绝：不允许 AS1 等别名进入拆分候选。
+        return false;
+      }
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
-        if (load->getPointerOperand() != item.Value || load->isVolatile() ||
-            load->isAtomic()) {
+        if (load->getPointerOperand() != value || load->isVolatile() ||
+            load->isAtomic() ||
+            load->getPointerAddressSpace() != alloca.getAddressSpace()) {
           return false;
         }
-        if (!recordNativeSlotAccess(load, load->getType(), item.Offset,
+        auto resolved = resolveNativeFrameConstantOffset(
+            load->getPointerOperand(), layout, /*includeAligned=*/true,
+            /*includeShadow=*/false);
+        if (!resolved || resolved->first != &alloca ||
+            !recordNativeSlotAccess(load, load->getType(), resolved->second,
                                     frameBytes, layout, accesses)) {
           return false;
         }
         continue;
       }
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
-        if (store->getPointerOperand() != item.Value ||
-            store->getValueOperand() == item.Value || store->isVolatile() ||
-            store->isAtomic()) {
+        if (store->getPointerOperand() != value ||
+            store->getValueOperand() == value || store->isVolatile() ||
+            store->isAtomic() ||
+            store->getPointerAddressSpace() != alloca.getAddressSpace()) {
+          return false;
+        }
+        auto resolved = resolveNativeFrameConstantOffset(
+            store->getPointerOperand(), layout, /*includeAligned=*/true,
+            /*includeShadow=*/false);
+        if (!resolved || resolved->first != &alloca) {
           return false;
         }
         if (!recordNativeSlotAccess(store,
                                     store->getValueOperand()->getType(),
-                                    item.Offset, frameBytes, layout,
+                                    resolved->second, frameBytes, layout,
                                     accesses)) {
           return false;
         }
         continue;
       }
       if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(instruction)) {
-        if (gep->getPointerOperand() != item.Value ||
+        if (!value->getType()->isPointerTy() ||
+            gep->getPointerOperand() != value ||
             !gep->getType()->isPointerTy() ||
             gep->getType()->getPointerAddressSpace() !=
-                item.Value->getType()->getPointerAddressSpace()) {
+                value->getType()->getPointerAddressSpace()) {
           return false;
         }
-        llvm::APInt delta(indexBits, 0);
-        if (!gep->accumulateConstantOffset(layout, delta)) {
-          return false;
-        }
-        pointerPath.push_back(gep);
-        worklist.push_back({gep, item.Offset + delta});
+        recordDerived(gep);
+        worklist.push_back(gep);
         continue;
       }
       if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(instruction)) {
-        if (cast->getOperand(0) != item.Value ||
+        if (!value->getType()->isPointerTy() ||
+            cast->getOperand(0) != value ||
             !cast->getType()->isPointerTy() ||
             cast->getType()->getPointerAddressSpace() !=
-                item.Value->getType()->getPointerAddressSpace()) {
+                value->getType()->getPointerAddressSpace()) {
           return false;
         }
-        pointerPath.push_back(cast);
-        worklist.push_back({cast, item.Offset});
+        recordDerived(cast);
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(instruction)) {
+        if (cast->getOperand(0) != value ||
+            !value->getType()->isPointerTy() ||
+            value->getType()->getPointerAddressSpace() !=
+                alloca.getAddressSpace()) {
+          return false;
+        }
+        recordDerived(cast);
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(instruction)) {
+        if (cast->getOperand(0) != value ||
+            !cast->getType()->isPointerTy() ||
+            cast->getType()->getPointerAddressSpace() !=
+                alloca.getAddressSpace()) {
+          return false;
+        }
+        recordDerived(cast);
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(instruction)) {
+        if (cast->getOperand(0) != value) {
+          return false;
+        }
+        recordDerived(cast);
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(instruction)) {
+        if (cast->getOperand(0) != value) {
+          return false;
+        }
+        recordDerived(cast);
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(instruction)) {
+        const unsigned opcode = binary->getOpcode();
+        const bool allowedOpcode =
+            opcode == llvm::Instruction::Add ||
+            opcode == llvm::Instruction::Sub ||
+            opcode == llvm::Instruction::Or;
+        bool constantOperand = false;
+        if (binary->getOperand(0) == value &&
+            binary->getOperand(1) != value) {
+          constantOperand =
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+        } else if (binary->getOperand(1) == value &&
+                   binary->getOperand(0) != value) {
+          constantOperand =
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(0));
+        }
+        if (!allowedOpcode || !constantOperand) {
+          return false;
+        }
+        recordDerived(binary);
+        worklist.push_back(binary);
         continue;
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(instruction)) {
         llvm::Function *callee = call->getCalledFunction();
         if (callee != nullptr &&
             callee->getName() == "notdec.register.native_frame.keep" &&
-            call->getCalledOperand() != item.Value) {
+            call->getCalledOperand() != value &&
+            llvm::is_contained(call->args(), value)) {
           continue;
         }
         return false;
@@ -4326,8 +4400,10 @@ bool collectNonEscapingFrameSlotAccesses(
   return true;
 }
 
+// PromoteSlots=false 仅供单测在提升前检查拆出 alloca 的对齐；生产路径恒为 true。
 void splitNonEscapingNativeStackSlots(llvm::Function &function,
-                                      NativeStackFrameCleanupSummary &summary) {
+                                      NativeStackFrameCleanupSummary &summary,
+                                      bool PromoteSlots = true) {
   llvm::Module *module = function.getParent();
   if (module == nullptr) {
     return;
@@ -4342,9 +4418,9 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
   std::vector<CandidateFrame> candidates;
   for (llvm::Instruction &instruction : entry) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-    if (alloca == nullptr || !alloca->hasName() ||
-        !alloca->getName().starts_with("notdec_stack.native") ||
-        !alloca->isStaticAlloca()) {
+    if (alloca == nullptr || !alloca->isStaticAlloca() ||
+        !isNativeStackAlloca(*alloca, /*includeAligned=*/true,
+                             /*includeShadow=*/false)) {
       continue;
     }
     auto *arrayType =
@@ -4371,6 +4447,11 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       continue;
     }
+    // 逃逸帧一律不拆：避免 SafeLowBound 盲拆与负偏移/container_of 别名破坏。
+    if (nativeFrameEscapes(*alloca, {/*AllowICmp=*/false,
+                                     /*AllowCallsiteSpHelper=*/false})) {
+      continue;
+    }
     candidates.push_back({alloca, frameBytes});
   }
   if (candidates.empty()) {
@@ -4380,10 +4461,10 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
   std::vector<llvm::AllocaInst *> newSlots;
   for (const CandidateFrame &candidate : candidates) {
     std::vector<NativeSlotAccess> accesses;
-    std::vector<llvm::Instruction *> pointerPath;
+    std::vector<llvm::Instruction *> derivedAddressInsts;
     if (!collectNonEscapingFrameSlotAccesses(*candidate.Alloca,
                                              candidate.FrameBytes, layout,
-                                             accesses, pointerPath)) {
+                                             accesses, derivedAddressInsts)) {
       continue;
     }
     if (accesses.empty()) {
@@ -4393,6 +4474,7 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
     struct AccessGroup {
       int64_t Offset = 0;
       uint64_t Size = 0;
+      bool HasLoad = false;
       std::vector<NativeSlotAccess> Accesses;
     };
     std::map<std::pair<int64_t, uint64_t>, AccessGroup> groups;
@@ -4400,16 +4482,9 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
       AccessGroup &group = groups[{access.Offset, access.Size}];
       group.Offset = access.Offset;
       group.Size = access.Size;
+      group.HasLoad |= llvm::isa<llvm::LoadInst>(access.Access);
       group.Accesses.push_back(access);
     }
-    auto intervalsOverlap = [](int64_t aOffset, uint64_t aSize,
-                               int64_t bOffset, uint64_t bSize) {
-      uint64_t aStart = static_cast<uint64_t>(aOffset);
-      uint64_t bStart = static_cast<uint64_t>(bOffset);
-      uint64_t aEnd = aStart + aSize;
-      uint64_t bEnd = bStart + bSize;
-      return aStart < bEnd && bStart < aEnd;
-    };
     for (const auto &groupEntry : groups) {
       const AccessGroup &group = groupEntry.second;
       bool overlapsAnyOther = false;
@@ -4417,13 +4492,19 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
         if (&otherEntry.second == &group) {
           continue;
         }
-        if (intervalsOverlap(group.Offset, group.Size, otherEntry.second.Offset,
-                             otherEntry.second.Size)) {
+        if (nativeByteRangesOverlap(group.Offset, group.Size,
+                                    otherEntry.second.Offset,
+                                    otherEntry.second.Size)) {
           overlapsAnyOther = true;
           break;
         }
       }
       if (overlapsAnyOther) {
+        continue;
+      }
+      // 只写不读的槽可能仍承载后置 keep/外部观察所需的帧内容；拆分后
+      // PromoteMemToReg 会直接删掉无读者的 store，因此保守保留在原帧中。
+      if (!group.HasLoad) {
         continue;
       }
       llvm::Type *slotType = group.Accesses.front().Type;
@@ -4439,9 +4520,20 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
             slotType->isPointerTy())) {
         continue;
       }
+      llvm::Align slotAlign = candidate.Alloca->getAlign();
+      for (const NativeSlotAccess &access : group.Accesses) {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Access)) {
+          slotAlign = std::max(slotAlign, load->getAlign());
+        } else if (auto *store =
+                       llvm::dyn_cast<llvm::StoreInst>(access.Access)) {
+          slotAlign = std::max(slotAlign, store->getAlign());
+        }
+      }
       llvm::IRBuilder<> entryBuilder(&entry, entry.begin());
       llvm::AllocaInst *slot = entryBuilder.CreateAlloca(
-          slotType, nullptr, "stack_slot_" + std::to_string(group.Offset));
+          slotType, candidate.Alloca->getAddressSpace(), nullptr,
+          "stack_slot_" + std::to_string(group.Offset));
+      slot->setAlignment(slotAlign);
       for (const NativeSlotAccess &access : group.Accesses) {
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Access)) {
           load->setOperand(llvm::LoadInst::getPointerOperandIndex(), slot);
@@ -4453,16 +4545,24 @@ void splitNonEscapingNativeStackSlots(llvm::Function &function,
       ++summary.SplitNonEscapingSlots;
       newSlots.push_back(slot);
     }
-    for (auto it = pointerPath.rbegin(); it != pointerPath.rend(); ++it) {
-      llvm::Instruction *instruction = *it;
-      if (instruction->getParent() != nullptr &&
-          instruction->use_empty()) {
+    // 派生地址指令可能因多层 ptrtoint -> add -> inttoptr 而形成链式依赖；
+    // 反复清理到不动点，确保所有失活的纯地址计算指令都被删除。
+    bool erasedDerived = true;
+    while (erasedDerived) {
+      erasedDerived = false;
+      for (llvm::Instruction *&instruction : derivedAddressInsts) {
+        if (instruction == nullptr || instruction->getParent() == nullptr ||
+            !instruction->use_empty()) {
+          continue;
+        }
         instruction->eraseFromParent();
+        instruction = nullptr;
+        erasedDerived = true;
       }
     }
   }
 
-  if (!newSlots.empty()) {
+  if (PromoteSlots && !newSlots.empty()) {
     std::vector<llvm::AllocaInst *> promotable;
     for (llvm::AllocaInst *slot : newSlots) {
       if (llvm::isAllocaPromotable(slot)) {
@@ -5230,6 +5330,15 @@ void foldWin64ChkstkCalls(llvm::Module &module) {
 }
 
 } // namespace
+
+// Test-accessible split entry point. PromoteSlots=false keeps the split
+// stack_slot_* allocas alive so unit tests can inspect their alignment before
+// PromoteMemToReg removes them.
+void splitNonEscapingNativeStackSlotsForTest(
+    llvm::Function &function, NativeStackFrameCleanupSummary &summary,
+    bool PromoteSlots) {
+  splitNonEscapingNativeStackSlots(function, summary, PromoteSlots);
+}
 
 NativeFramePointerFoldSummary
 runNativeFramePointerFold(llvm::Module &module) {

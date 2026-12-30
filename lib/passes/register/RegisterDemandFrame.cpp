@@ -474,12 +474,8 @@ bool DemandAnalyzer::frameSlotHasOverlappingLoad(llvm::Function &function,
   if (indexIt->second.HasUnresolvedLoad) {
     return true;
   }
-  const int64_t begin = offset;
-  const int64_t end = offset + static_cast<int64_t>(size);
   for (const IndexedLoadAccess &load : indexIt->second.Loads) {
-    int64_t loadBegin = load.Offset;
-    int64_t loadEnd = loadBegin + static_cast<int64_t>(load.Size);
-    if (loadBegin < end && begin < loadEnd) {
+    if (nativeByteRangesOverlap(load.Offset, load.Size, offset, size)) {
       return true;
     }
   }
@@ -501,12 +497,8 @@ bool DemandAnalyzer::frameSlotHasOverlappingSemanticLoad(
   if (indexIt->second.HasUnresolvedLoad) {
     return true;
   }
-  const int64_t begin = offset;
-  const int64_t end = offset + static_cast<int64_t>(size);
   for (const IndexedLoadAccess &load : indexIt->second.Loads) {
-    int64_t loadBegin = load.Offset;
-    int64_t loadEnd = loadBegin + static_cast<int64_t>(load.Size);
-    if (loadBegin < end && begin < loadEnd) {
+    if (nativeByteRangesOverlap(load.Offset, load.Size, offset, size)) {
       if (load.Load != nullptr) {
         // 普通（非 volatile、非 atomic）死 load 不读值也无副作用，直接豁免；
         // 其余 load 必须通过 loadOnlyFeedsPreservedExit 的严格 Exit-only 契约。
@@ -1263,21 +1255,7 @@ bool DemandAnalyzer::observeFrameLoad(llvm::LoadInst &load, const llvm::APInt &b
 // @RSP 写已经不存在，这个 metadata 是唯一还能复原栈实参槽的证据。
 std::optional<int64_t>
 DemandAnalyzer::callsiteStackPointerOffset(llvm::CallBase &call) const {
-  llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
-  if (node == nullptr || node->getNumOperands() != 1) {
-    return std::nullopt;
-  }
-  auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
-      node->getOperand(0).get());
-  if (constant == nullptr) {
-    return std::nullopt;
-  }
-  auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(
-      constant->getValue());
-  if (integer == nullptr) {
-    return std::nullopt;
-  }
-  return integer->getSExtValue();
+  return readNativeCallsiteSpOffset(call);
 }
 
 std::optional<int64_t>
@@ -1287,45 +1265,20 @@ DemandAnalyzer::callerFrameOffsetForStackSlot(llvm::CallBase &call,
   if (function == nullptr) {
     return std::nullopt;
   }
-  // 动态 SP 调用点没有可静态映射到 native frame 的偏移：绝不能回退到
-  // `return delta`（那把调用点 SP 假定成 frame+0，会把无关局部变量的
-  // store 误传成栈实参）。实参值由 initializeOutgoingStackArguments
-  // 的动态分支按锚点 SP 仿射偏移单独播种。
-  if (CallsiteSpByOwner.count(&call) != 0) {
+  if (slot.StackOffset >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::nullopt;
   }
-  // 尾调用（jmp）不压返回地址，callee 的栈形参 [RSP_callee + StackOffset]
-  // 对应 caller 调用点 SP + StackOffset，不能再减 ABI.StackShift。
-  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
-  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
-  std::optional<int64_t> delta =
-      stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
-  if (!delta) {
-    return std::nullopt;
+  const bool hasDynamicCallsiteSp = CallsiteSpByOwner.count(&call) != 0;
+  // Only build the SP analysis when neither the dynamic guard nor the callsite
+  // metadata already answers the mapping, preserving the original lazy cost.
+  const NativeStackAddressAnalysis *analysis = nullptr;
+  if (!hasDynamicCallsiteSp && !readNativeCallsiteSpOffset(call)) {
+    analysis = stackAnalysis(*function);
   }
-  if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
-    int64_t total = 0;
-    if (__builtin_add_overflow(*spOffset, *delta, &total)) {
-      return std::nullopt;
-    }
-    return total;
-  }
-  NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
-  if (analysis == nullptr) {
-    return *delta;
-  }
-  std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
-  if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
-    int64_t total = 0;
-    if (__builtin_add_overflow(stack->Offset, *delta, &total)) {
-      return std::nullopt;
-    }
-    return total;
-  }
-  // The rewritten frame alloca starts at the function's deepest localized
-  // stack pointer; at a call point that base is the current SP.  Entry /
-  // relative SP states therefore map the ABI slot directly onto the frame.
-  return *delta;
+  return resolveNativeCallerFrameStackOffset(
+      call, static_cast<int64_t>(slot.StackOffset),
+      static_cast<int64_t>(Abi.StackShift), hasDynamicCallsiteSp, analysis);
 }
 
 llvm::ArrayRef<NativeSignatureSlot>

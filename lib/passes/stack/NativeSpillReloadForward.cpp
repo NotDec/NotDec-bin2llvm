@@ -132,7 +132,7 @@ llvm::Value *resolveForwarded(llvm::Value *value,
 // 字节上重叠，不能当成同一个槽前向，也不能删除其中任何一个 store。
 struct ByteRange {
   int64_t Begin = 0;
-  int64_t End = 0;
+  uint64_t Size = 0;
 };
 
 std::optional<ByteRange> byteRangeOf(const llvm::DataLayout &layout,
@@ -142,8 +142,7 @@ std::optional<ByteRange> byteRangeOf(const llvm::DataLayout &layout,
   if (size.isScalable()) {
     return std::nullopt;
   }
-  return ByteRange{slot.Offset,
-                   slot.Offset + static_cast<int64_t>(size.getFixedValue())};
+  return ByteRange{slot.Offset, size.getFixedValue()};
 }
 
 // 区间未知（可扩展向量等）时保守地视为重叠。
@@ -152,7 +151,7 @@ bool byteRangesOverlap(const std::optional<ByteRange> &a,
   if (!a || !b) {
     return true;
   }
-  return a->Begin < b->End && b->Begin < a->End;
+  return nativeByteRangesOverlap(a->Begin, a->Size, b->Begin, b->Size);
 }
 
 bool hasOverlappingStore(
