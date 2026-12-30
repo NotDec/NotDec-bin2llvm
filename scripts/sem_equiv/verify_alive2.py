@@ -57,13 +57,32 @@ def _alive_tv_identity(alive_tv):
         return {"path": str(alive_tv)}
 
 
+def _normalize_ir_for_cache(ir_bytes: bytes) -> bytes:
+    """Strip the volatile leading ``; ModuleID = ...`` line for cache keys.
+
+    Lifted IR may carry a random temp-file path in its module identifier.
+    Only the first physical line is stripped when it starts with the
+    ``; ModuleID = `` prefix; the rest of the file is never scanned so that
+    semantic bytes (multi-line string constants / inline asm) that happen to
+    contain ``; ModuleID = `` are preserved.
+    """
+    if not ir_bytes.startswith(b"; ModuleID = "):
+        return ir_bytes
+    nl = ir_bytes.find(b"\n")
+    if nl < 0:
+        return b""
+    return ir_bytes[nl + 1:]
+
+
 def pair_cache_key(gt_name, gt_bytes, lifted_bytes, cfg, alive_tv_id):
     """Deterministic 64-hex key over canonical pair content + config."""
     header = {
-        "schema_version": 1,
+        "schema_version": 2,
         "gt_name": gt_name,
-        "gt_sha256": hashlib.sha256(gt_bytes).hexdigest(),
-        "lifted_sha256": hashlib.sha256(lifted_bytes).hexdigest(),
+        "gt_sha256": hashlib.sha256(
+            _normalize_ir_for_cache(gt_bytes)).hexdigest(),
+        "lifted_sha256": hashlib.sha256(
+            _normalize_ir_for_cache(lifted_bytes)).hexdigest(),
         "alive_tv_id": alive_tv_id,
         "smt_to_ms": int(cfg["smt_to_ms"]),
         "wall_timeout_sec": int(cfg["wall_timeout_sec"]),
@@ -86,6 +105,8 @@ def _load_pair_cache(cache_dir, key, rec):
     except Exception:
         return None
     if not isinstance(doc, dict) or doc.get("cache_key") != key:
+        return None
+    if doc.get("schema_version") != 2:
         return None
     if not isinstance(doc.get("stage1"), dict):
         return None
@@ -122,7 +143,7 @@ def _write_pair_cache(cache_dir, key, final):
         path.parent.mkdir(parents=True, exist_ok=True)
         doc = {
             "cache_key": key,
-            "schema_version": 1,
+            "schema_version": 2,
             "status": final.get("status"),
             "final_label": final.get("final_label"),
             "via_tgt_asm": bool(final.get("via_tgt_asm", False)),

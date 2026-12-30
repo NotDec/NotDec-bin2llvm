@@ -358,6 +358,227 @@ class PairCacheTest(unittest.TestCase):
         self.assertEqual(verify_alive2._alive_tv_identity(missing),
                          {"path": missing})
 
+    def test_moduleid_temp_path_is_ignored_by_pair_cache_key(self):
+        body = (
+            "source_filename = \"lifted.c\"\n"
+            "target datalayout = \"e-m:e-p:64:64\"\n"
+            "target triple = \"x86_64-unknown-linux-gnu\"\n"
+            "define i32 @f(i32 %x) #0 !dbg !4 {\n"
+            "entry:\n"
+            "  %r = add i32 %x, 1\n"
+            "  ret i32 %r\n"
+            "}\n"
+            "attributes #0 = { noinline nounwind }\n"
+            "!4 = !{i32 1, !\"f.c\", i32 1, i32 1}\n"
+        )
+        ir_a = (b"; ModuleID = '/tmp/tmpAAA_lift.ll'\n" + body.encode())
+        ir_b = (b"; ModuleID = '/tmp/tmpBBB_lift.ll'\n" + body.encode())
+        gt = b"; ModuleID = '/tmp/tmpGT_gt.ll'\n" + body.encode()
+
+        self.assertEqual(
+            verify_alive2._normalize_ir_for_cache(ir_a), body.encode())
+        self.assertEqual(
+            verify_alive2._normalize_ir_for_cache(ir_b), body.encode())
+        self.assertEqual(
+            verify_alive2._normalize_ir_for_cache(gt), body.encode())
+
+        cfg = {
+            "smt_to_ms": 15000,
+            "wall_timeout_sec": 30,
+            "unroll": 2,
+            "cascade_tgt_asm": True,
+        }
+        alive_tv_id = verify_alive2._alive_tv_identity(str(self.alive_tv))
+        key_a = verify_alive2.pair_cache_key(
+            "f", gt, ir_a, cfg, alive_tv_id)
+        key_b = verify_alive2.pair_cache_key(
+            "f", gt, ir_b, cfg, alive_tv_id)
+        self.assertEqual(key_a, key_b)
+
+        gt_path = self.root / "moduleid_gt.ll"
+        lifted_a = self.root / "tmpAAA_lift.ll"
+        lifted_b = self.root / "tmpBBB_lift.ll"
+        gt_path.write_bytes(gt)
+        lifted_a.write_bytes(ir_a)
+        lifted_b.write_bytes(ir_b)
+        calls = []
+
+        def fake_run_stage(*args, **kw):
+            calls.append(1)
+            return _stage(seconds=0.75)
+
+        with mock.patch.object(verify_alive2, "run_stage",
+                               side_effect=fake_run_stage):
+            first = self._run([self._record(
+                "FUN_1", "f", "1000",
+                gt_path=gt_path, lifted_path=lifted_a)])
+            self.assertFalse(first[0]["cached"])
+            self.assertEqual(len(calls), 1)
+
+            second = self._run([self._record(
+                "FUN_2", "f", "2000",
+                gt_path=gt_path, lifted_path=lifted_b)])
+            self.assertEqual(len(calls), 1,
+                             "ModuleID-only change must hit alive2_cache")
+            self.assertTrue(second[0]["cached"])
+            self.assertEqual(second[0]["status"], "EQ")
+
+    def test_semantic_ir_changes_still_invalidate_pair_cache_key(self):
+        base = (
+            b"; ModuleID = '/tmp/tmpAAA_lift.ll'\n"
+            b"source_filename = \"lifted.c\"\n"
+            b"define i32 @f(i32 %x) #0 !dbg !4 {\n"
+            b"entry:\n"
+            b"  %r = add i32 %x, 1\n"
+            b"  ret i32 %r\n"
+            b"}\n"
+            b"attributes #0 = { noinline nounwind }\n"
+            b"!4 = !{i32 1, !\"f.c\", i32 1, i32 1}\n"
+        )
+        variants = {
+            "instruction": base.replace(
+                b"add i32 %x, 1", b"sub i32 %x, 1"),
+            "attribute": base.replace(
+                b"noinline nounwind", b"noinline nounwind uwtable"),
+            "metadata": base.replace(
+                b"i32 1, i32 1}\n", b"i32 1, i32 2}\n"),
+        }
+        cfg = {
+            "smt_to_ms": 15000,
+            "wall_timeout_sec": 30,
+            "unroll": 2,
+            "cascade_tgt_asm": True,
+        }
+        alive_tv_id = verify_alive2._alive_tv_identity(str(self.alive_tv))
+        base_key = verify_alive2.pair_cache_key(
+            "f", base, base, cfg, alive_tv_id)
+        for label, changed in variants.items():
+            with self.subTest(variant=label):
+                self.assertNotEqual(changed, base)
+                self.assertNotEqual(
+                    verify_alive2.pair_cache_key(
+                        "f", base, changed, cfg, alive_tv_id),
+                    base_key,
+                    f"{label} change must change pair_cache_key")
+                self.assertNotEqual(
+                    verify_alive2.pair_cache_key(
+                        "f", changed, base, cfg, alive_tv_id),
+                    base_key,
+                    f"{label} change in gt must change pair_cache_key")
+
+        gt_path = self.root / "sem_gt.ll"
+        lifted_path = self.root / "sem_lifted.ll"
+        gt_path.write_bytes(base)
+        lifted_path.write_bytes(base)
+        changed_path = self.root / "sem_lifted_changed.ll"
+        changed_path.write_bytes(variants["instruction"])
+        calls = []
+
+        def fake_run_stage(*args, **kw):
+            calls.append(1)
+            return _stage(seconds=0.5)
+
+        with mock.patch.object(verify_alive2, "run_stage",
+                               side_effect=fake_run_stage):
+            first = self._run([self._record(
+                "FUN_1", "f", "1000",
+                gt_path=gt_path, lifted_path=lifted_path)])
+            self.assertFalse(first[0]["cached"])
+            second = self._run([self._record(
+                "FUN_2", "f", "1000",
+                gt_path=gt_path, lifted_path=changed_path)])
+            self.assertEqual(len(calls), 2,
+                             "semantic IR change must not hit cache")
+            self.assertFalse(second[0]["cached"])
+
+    def test_moduleid_text_in_multiline_string_is_not_stripped(self):
+        prefix = b"; ModuleID = '/tmp/tmpXXX_lift.ll'\n"
+        body_a = (
+            b"source_filename = \"lifted.c\"\n"
+            b"@s = private constant [24 x i8] c\"line1\\0A\n"
+            b"; ModuleID = AAAA\n"
+            b"line3\\00\"\n"
+            b"define i32 @f(i32 %x) {\n"
+            b"entry:\n"
+            b"  %r = add i32 %x, 1\n"
+            b"  ret i32 %r\n"
+            b"}\n"
+        )
+        body_b = body_a.replace(
+            b"; ModuleID = AAAA", b"; ModuleID = BBBB")
+        ir_a = prefix + body_a
+        ir_b = prefix + body_b
+        self.assertEqual(verify_alive2._normalize_ir_for_cache(ir_a),
+                         body_a)
+        self.assertEqual(verify_alive2._normalize_ir_for_cache(ir_b),
+                         body_b)
+
+        cfg = {
+            "smt_to_ms": 15000,
+            "wall_timeout_sec": 30,
+            "unroll": 2,
+            "cascade_tgt_asm": True,
+        }
+        alive_tv_id = verify_alive2._alive_tv_identity(str(self.alive_tv))
+        key_a = verify_alive2.pair_cache_key(
+            "f", ir_a, ir_a, cfg, alive_tv_id)
+        key_b = verify_alive2.pair_cache_key(
+            "f", ir_a, ir_b, cfg, alive_tv_id)
+        self.assertNotEqual(key_a, key_b,
+                            "in-body ModuleID text must affect cache key")
+
+        gt_path = self.root / "multiline_gt.ll"
+        lifted_a = self.root / "multiline_lifted_a.ll"
+        lifted_b = self.root / "multiline_lifted_b.ll"
+        gt_path.write_bytes(ir_a)
+        lifted_a.write_bytes(ir_a)
+        lifted_b.write_bytes(ir_b)
+        calls = []
+
+        def fake_run_stage(*args, **kw):
+            calls.append(1)
+            return _stage(seconds=0.5)
+
+        with mock.patch.object(verify_alive2, "run_stage",
+                               side_effect=fake_run_stage):
+            first = self._run([self._record(
+                "FUN_1", "f", "1000",
+                gt_path=gt_path, lifted_path=lifted_a)])
+            self.assertFalse(first[0]["cached"])
+            self.assertEqual(len(calls), 1)
+            second = self._run([self._record(
+                "FUN_2", "f", "2000",
+                gt_path=gt_path, lifted_path=lifted_b)])
+            self.assertEqual(len(calls), 2,
+                             "in-body ModuleID change must not hit cache")
+            self.assertFalse(second[0]["cached"])
+
+    def test_load_pair_cache_rejects_old_schema_version(self):
+        with mock.patch.object(verify_alive2, "run_stage",
+                               side_effect=lambda *a, **kw: _stage()):
+            first = self._run([self._record("FUN_1", "f", "1000")])
+        self.assertFalse(first[0]["cached"])
+        json_files = list(self.cache_dir.rglob("*.json"))
+        self.assertEqual(len(json_files), 1)
+        path = json_files[0]
+        doc = json.loads(path.read_text())
+        key = doc["cache_key"]
+        rec = self._record("FUN_2", "f", "2000")
+        self.assertIsNotNone(
+            verify_alive2._load_pair_cache(str(self.cache_dir), key, rec))
+
+        for bad in (1, 0, None, "2", 3):
+            with self.subTest(schema_version=bad):
+                stale = dict(doc)
+                if bad is None:
+                    stale.pop("schema_version", None)
+                else:
+                    stale["schema_version"] = bad
+                path.write_text(json.dumps(stale))
+                self.assertIsNone(
+                    verify_alive2._load_pair_cache(
+                        str(self.cache_dir), key, rec))
+
 
 class NativeCliTimeoutTest(unittest.TestCase):
     def _args(self, *extra):
