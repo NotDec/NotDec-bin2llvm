@@ -1920,6 +1920,1074 @@ bool testEhFrameTailSplitDoesNotConfirmConditionalColdTarget(const char *argv0) 
   return ok;
 }
 
+bool testFlowNormalizerFoldsColdFdeWithInternalBidirectionalFlow(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t target = *textBase;
+  const uint64_t targetFdeEnd = target + 0x40;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerFdeEnd = owner + 0x08;
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, owner, ownerFdeEnd);
+
+  std::vector<NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, target + 0x02, {target + 0x20}});
+  targetBlocks.push_back({target + 0x20, target + 0x22, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add cold FDE function\n";
+    return false;
+  }
+
+  std::vector<NativeBasicBlock> ownerBlocks;
+  ownerBlocks.push_back({owner, owner + 0x02, {owner + 0x02}});
+  ownerBlocks.push_back({owner + 0x02, owner + 0x04, {}});
+  ownerBlocks.push_back({owner + 0x04, owner + 0x08, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add cold FDE owner function\n";
+    return false;
+  }
+
+  auto ownerBranch = makeInstruction(
+      owner, 0x02, NativeInstructionFlowKind::ConditionalBranch);
+  ownerBranch.DirectFlowTargets.push_back(target + 0x20);
+  ownerBranch.Fallthrough = owner + 0x02;
+  state.addInstruction(std::move(ownerBranch));
+  auto ownerTail = makeInstruction(
+      owner + 0x02, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerTail.TailFlowTargets.push_back(target);
+  state.addInstruction(std::move(ownerTail));
+  state.addInstruction(makeInstruction(
+      owner + 0x04, 0x02, NativeInstructionFlowKind::Return));
+
+  auto coldEntryFlow = makeInstruction(
+      target, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  coldEntryFlow.DirectFlowTargets.push_back(target + 0x20);
+  state.addInstruction(std::move(coldEntryFlow));
+  auto coldReturnFlow = makeInstruction(
+      target + 0x20, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  coldReturnFlow.DirectFlowTargets.push_back(owner + 0x06);
+  state.addInstruction(std::move(coldReturnFlow));
+
+  auto addFlowXref = [&](uint64_t from, uint64_t to) {
+    NativeXref xref;
+    xref.From = from;
+    xref.To = to;
+    xref.Kind = NativeXrefKind::Flow;
+    xref.Source = "gtirb-ddisasm-flow";
+    state.addXref(std::move(xref));
+  };
+  addFlowXref(owner + 0x02, target);
+  addFlowXref(owner, target + 0x20);
+  addFlowXref(target + 0x20, owner + 0x06);
+
+  NativeAnalysisManager splitManager;
+  splitManager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  splitManager.run(state);
+
+  const NativeFunction *coldAfterSplit = state.functionAt(target);
+  bool ok = true;
+  ok &= expectTrue(coldAfterSplit != nullptr &&
+                       coldAfterSplit->Source == "gtirb-ddisasm",
+                   "bidirectional cold FDE was wrongly confirmed as split");
+  ok &= expectTrue(state.functions().size() == 2,
+                   "bidirectional cold FDE changed function count");
+
+  state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
+  NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const NativeFunction *folded = state.functionAt(owner);
+  auto blockAt = [&](uint64_t start) -> const NativeBasicBlock * {
+    if (folded == nullptr) {
+      return nullptr;
+    }
+    for (const NativeBasicBlock &block : folded->Blocks) {
+      if (block.Start == start) {
+        return &block;
+      }
+    }
+    return nullptr;
+  };
+  auto hasSuccessor = [](const NativeBasicBlock *block, uint64_t address) {
+    return block != nullptr &&
+           std::find(block->Successors.begin(), block->Successors.end(),
+                     address) != block->Successors.end();
+  };
+  const NativeBasicBlock *ownerEntryBlock = blockAt(owner);
+  const NativeBasicBlock *ownerTailBlock = blockAt(owner + 0x02);
+  const NativeBasicBlock *coldEntryBlock = blockAt(target);
+  const NativeBasicBlock *coldInternalBlock = blockAt(target + 0x20);
+  const NativeInstruction *normalizedTail =
+      state.instructionAt(owner + 0x02);
+  ok &= expectTrue(state.functionAt(target) == nullptr,
+                   "bidirectional cold FDE was not folded into owner");
+  ok &= expectTrue(folded != nullptr &&
+                       hasSuccessor(ownerEntryBlock, owner + 0x02) &&
+                       hasSuccessor(ownerEntryBlock, target + 0x20),
+                   "owner conditional block missing cold internal successor");
+  ok &= expectTrue(hasSuccessor(ownerTailBlock, target),
+                   "owner tail block did not restore cold entry successor");
+  ok &= expectTrue(hasSuccessor(coldEntryBlock, target + 0x20),
+                   "folded cold entry block lost internal successor");
+  ok &= expectTrue(hasSuccessor(coldInternalBlock, owner + 0x06),
+                   "folded cold block did not restore owner interior successor");
+  ok &= expectTrue(blockAt(owner + 0x06) != nullptr,
+                   "owner interior target was not split into a block");
+  ok &= expectTrue(
+      normalizedTail != nullptr &&
+          std::find(normalizedTail->DirectFlowTargets.begin(),
+                    normalizedTail->DirectFlowTargets.end(),
+                    target) != normalizedTail->DirectFlowTargets.end() &&
+          std::find(normalizedTail->TailFlowTargets.begin(),
+                    normalizedTail->TailFlowTargets.end(),
+                    target) == normalizedTail->TailFlowTargets.end(),
+      "folded tail flow target was not restored to direct");
+  return ok;
+}
+
+bool testFlowNormalizerFoldsColdFdeReturningToOwnerInterior(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t target = *textBase;
+  const uint64_t targetFdeEnd = target + 0x20;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerFdeEnd = owner + 0x04;
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, owner, ownerFdeEnd);
+
+  std::vector<NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, targetFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add returning cold FDE function\n";
+    return false;
+  }
+
+  std::vector<NativeBasicBlock> ownerBlocks;
+  ownerBlocks.push_back({owner, owner + 0x02, {}});
+  ownerBlocks.push_back({owner + 0x02, owner + 0x04, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add returning cold FDE owner function\n";
+    return false;
+  }
+
+  auto ownerTail = makeInstruction(
+      owner, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerTail.TailFlowTargets.push_back(target);
+  state.addInstruction(std::move(ownerTail));
+  state.addInstruction(makeInstruction(
+      owner + 0x02, 0x02, NativeInstructionFlowKind::Return));
+  auto coldReturn = makeInstruction(
+      target, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  coldReturn.DirectFlowTargets.push_back(owner + 0x02);
+  state.addInstruction(std::move(coldReturn));
+
+  auto addFlowXref = [&](uint64_t from, uint64_t to) {
+    NativeXref xref;
+    xref.From = from;
+    xref.To = to;
+    xref.Kind = NativeXrefKind::Flow;
+    xref.Source = "gtirb-ddisasm-flow";
+    state.addXref(std::move(xref));
+  };
+  addFlowXref(owner, target);
+  addFlowXref(target, owner + 0x02);
+
+  NativeAnalysisManager splitManager;
+  splitManager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  splitManager.run(state);
+
+  const NativeFunction *coldAfterSplit = state.functionAt(target);
+  bool ok = true;
+  ok &= expectTrue(coldAfterSplit != nullptr &&
+                       coldAfterSplit->Source == "gtirb-ddisasm",
+                   "returning cold FDE was wrongly confirmed as split");
+  ok &= expectTrue(state.functions().size() == 2,
+                   "returning cold FDE changed function count");
+
+  state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
+  NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const NativeFunction *folded = state.functionAt(owner);
+  auto blockAt = [&](uint64_t start) -> const NativeBasicBlock * {
+    if (folded == nullptr) {
+      return nullptr;
+    }
+    for (const NativeBasicBlock &block : folded->Blocks) {
+      if (block.Start == start) {
+        return &block;
+      }
+    }
+    return nullptr;
+  };
+  auto hasSuccessor = [](const NativeBasicBlock *block, uint64_t address) {
+    return block != nullptr &&
+           std::find(block->Successors.begin(), block->Successors.end(),
+                     address) != block->Successors.end();
+  };
+  const NativeBasicBlock *ownerEntryBlock = blockAt(owner);
+  const NativeBasicBlock *coldBlock = blockAt(target);
+  const NativeInstruction *normalizedTail = state.instructionAt(owner);
+  ok &= expectTrue(state.functionAt(target) == nullptr,
+                   "returning cold FDE was not folded into owner");
+  ok &= expectTrue(folded != nullptr && folded->Blocks.size() == 3,
+                   "returning cold FDE blocks were not folded");
+  ok &= expectTrue(hasSuccessor(ownerEntryBlock, target),
+                   "owner tail block did not gain cold successor");
+  ok &= expectTrue(hasSuccessor(coldBlock, owner + 0x02),
+                   "cold block did not restore owner interior successor");
+  ok &= expectTrue(
+      normalizedTail != nullptr &&
+          std::find(normalizedTail->DirectFlowTargets.begin(),
+                    normalizedTail->DirectFlowTargets.end(),
+                    target) != normalizedTail->DirectFlowTargets.end() &&
+          std::find(normalizedTail->TailFlowTargets.begin(),
+                    normalizedTail->TailFlowTargets.end(),
+                    target) == normalizedTail->TailFlowTargets.end(),
+      "returning cold fold left tail flow metadata");
+  return ok;
+}
+
+bool testEhFrameTailSplitKeepsColdFragmentWithInternalFlowInMergedFunction(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t coldStart = *textBase;
+  const uint64_t coldEnd = coldStart + 0x20;
+  const uint64_t owner = coldStart + 0x180;
+  const uint64_t ownerEnd = owner + 0x04;
+  addEhFrameFdeSeed(state, coldStart, coldEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x02, {coldStart + 0x04}});
+  blocks.push_back({owner + 0x02, owner + 0x04, {}});
+  blocks.push_back({coldStart, coldStart + 0x04, {}});
+  blocks.push_back({coldStart + 0x04, coldStart + 0x08, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add merged function with cold fragment\n";
+    return false;
+  }
+
+  NativeXref xref;
+  xref.From = coldStart + 0x04;
+  xref.To = owner + 0x02;
+  xref.Kind = NativeXrefKind::Flow;
+  xref.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(xref));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const NativeFunction *merged = state.functionAt(owner);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "merged cold fragment was peeled despite internal flow");
+  ok &= expectTrue(state.functionAt(coldStart) == nullptr,
+                   "merged cold fragment became a separate function");
+  ok &= expectTrue(merged != nullptr && merged->Blocks.size() == 4 &&
+                       merged->Source == "gtirb-ddisasm",
+                   "merged cold fragment changed the owner function");
+  bool keptInternalSuccessor = false;
+  if (merged != nullptr) {
+    for (const NativeBasicBlock &block : merged->Blocks) {
+      if (block.Start == owner) {
+        keptInternalSuccessor =
+            std::find(block.Successors.begin(), block.Successors.end(),
+                      coldStart + 0x04) != block.Successors.end();
+      }
+    }
+  }
+  ok &= expectTrue(keptInternalSuccessor,
+                   "merged cold fragment lost its internal successor");
+  return ok;
+}
+
+bool testEhFrameTailSplitConfirmsUnidirectionalTailTargetWithInternalBlocks(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t target = *textBase;
+  const uint64_t targetFdeEnd = target + 0x30;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerFdeEnd = owner + 0x02;
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, owner, ownerFdeEnd);
+
+  std::vector<NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, target + 0x10, {target + 0x10}});
+  targetBlocks.push_back({target + 0x10, targetFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add unidirectional tail target\n";
+    return false;
+  }
+  std::vector<NativeBasicBlock> ownerBlocks;
+  ownerBlocks.push_back({owner, ownerFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add unidirectional tail owner\n";
+    return false;
+  }
+
+  auto ownerTail = makeInstruction(
+      owner, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerTail.TailFlowTargets.push_back(target);
+  state.addInstruction(std::move(ownerTail));
+  auto targetBranch = makeInstruction(
+      target, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  targetBranch.DirectFlowTargets.push_back(target + 0x10);
+  state.addInstruction(std::move(targetBranch));
+  state.addInstruction(makeInstruction(
+      target + 0x10, 0x02, NativeInstructionFlowKind::Return));
+
+  NativeXref xref;
+  xref.From = owner;
+  xref.To = target;
+  xref.Kind = NativeXrefKind::Flow;
+  xref.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(xref));
+
+  NativeAnalysisManager splitManager;
+  splitManager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  splitManager.run(state);
+
+  const NativeFunction *split = state.functionAt(target);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 2,
+                   "unidirectional tail target changed function count");
+  ok &= expectTrue(split != nullptr &&
+                       split->Source == "gtirb-ehframe-tail-split" &&
+                       split->Blocks.size() == 2,
+                   "unidirectional tail target was not confirmed");
+
+  state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
+  NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const NativeFunction *splitAfter = state.functionAt(target);
+  const NativeFunction *ownerAfter = state.functionAt(owner);
+  ok &= expectTrue(splitAfter != nullptr &&
+                       splitAfter->Source == "gtirb-ehframe-tail-split" &&
+                       splitAfter->Blocks.size() == 2,
+                   "unidirectional tail target was folded by normalizer");
+  ok &= expectTrue(ownerAfter != nullptr && ownerAfter->Blocks.size() == 1,
+                   "unidirectional tail owner changed by normalizer");
+  ok &= expectTrue(state.functions().size() == 2,
+                   "unidirectional tail functions changed by normalizer");
+  return ok;
+}
+
+// Phase 1 merged peel must keep a candidate FDE as part of the owner when a
+// conditional branch from the remainder jumps into the candidate entry: the
+// source block has a local fallthrough successor, so it is a cold fragment,
+// not an unconditional cross-FDE tail call.
+bool testEhFrameTailSplitKeepsMergedColdBlockReachedByConditionalBranch(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t cold = *textBase;
+  const uint64_t coldEnd = cold + 0x20;
+  const uint64_t owner = cold + 0x180;
+  const uint64_t ownerEnd = owner + 0x08;
+  addEhFrameFdeSeed(state, cold, coldEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x02, {owner + 0x02, cold}});
+  blocks.push_back({owner + 0x02, owner + 0x04, {}});
+  blocks.push_back({cold, coldEnd, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add merged function with conditional cold entry\n";
+    return false;
+  }
+
+  auto ownerBranch = makeInstruction(
+      owner, 0x02, NativeInstructionFlowKind::ConditionalBranch);
+  ownerBranch.DirectFlowTargets.push_back(cold);
+  ownerBranch.Fallthrough = owner + 0x02;
+  state.addInstruction(std::move(ownerBranch));
+  state.addInstruction(makeInstruction(
+      owner + 0x02, 0x02, NativeInstructionFlowKind::Return));
+  state.addInstruction(makeInstruction(
+      cold, 0x02, NativeInstructionFlowKind::Return));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const NativeFunction *merged = state.functionAt(owner);
+  bool hasColdSuccessor = false;
+  if (merged != nullptr) {
+    for (const NativeBasicBlock &block : merged->Blocks) {
+      if (block.Start == owner) {
+        hasColdSuccessor =
+            std::find(block.Successors.begin(), block.Successors.end(),
+                      cold) != block.Successors.end();
+      }
+    }
+  }
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "conditional cold entry caused merged peel");
+  ok &= expectTrue(state.functionAt(cold) == nullptr,
+                   "conditional cold entry became a separate function");
+  ok &= expectTrue(merged != nullptr && merged->Blocks.size() == 3,
+                   "conditional cold entry changed merged function blocks");
+  ok &= expectTrue(hasColdSuccessor,
+                   "conditional cold entry lost its local successor");
+  return ok;
+}
+
+// Phase 1 merged peel must keep a candidate FDE as part of the owner when the
+// candidate jumps back into the remainder, even when the target is the
+// owner's entry (cold block loop-back).
+bool testEhFrameTailSplitKeepsMergedColdBlockReturningToOwnerEntry(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t cold = *textBase;
+  const uint64_t coldEnd = cold + 0x20;
+  const uint64_t owner = cold + 0x180;
+  const uint64_t ownerEnd = owner + 0x08;
+  addEhFrameFdeSeed(state, cold, coldEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x04, {cold}});
+  blocks.push_back({owner + 0x04, ownerEnd, {}});
+  blocks.push_back({cold, cold + 0x04, {owner}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add merged function with cold back edge\n";
+    return false;
+  }
+
+  auto ownerJump = makeInstruction(
+      owner, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerJump.DirectFlowTargets.push_back(cold);
+  state.addInstruction(std::move(ownerJump));
+  state.addInstruction(makeInstruction(
+      owner + 0x04, 0x04, NativeInstructionFlowKind::Return));
+  auto coldJump = makeInstruction(
+      cold, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  coldJump.DirectFlowTargets.push_back(owner);
+  state.addInstruction(std::move(coldJump));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const NativeFunction *merged = state.functionAt(owner);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "cold back edge to owner entry caused merged peel");
+  ok &= expectTrue(state.functionAt(cold) == nullptr,
+                   "cold back edge to owner entry became a separate function");
+  ok &= expectTrue(merged != nullptr && merged->Blocks.size() == 3,
+                   "cold back edge to owner entry changed merged blocks");
+  return ok;
+}
+
+// A valid unconditional cross-FDE tail jump still peels the candidate, and
+// the pruned local successor is preserved as a gtirb-ddisasm-flow xref.
+bool testEhFrameTailSplitMergedUnconditionalTailPreservesFlowXref(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t target = *textBase;
+  const uint64_t targetEnd = target + 0x20;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerEnd = owner + 0x08;
+  addEhFrameFdeSeed(state, target, targetEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x04, {target}});
+  blocks.push_back({owner + 0x04, ownerEnd, {}});
+  blocks.push_back({target, target + 0x04, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add merged function with unconditional tail\n";
+    return false;
+  }
+
+  auto ownerTail = makeInstruction(
+      owner, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerTail.DirectFlowTargets.push_back(target);
+  state.addInstruction(std::move(ownerTail));
+  state.addInstruction(makeInstruction(
+      owner + 0x04, 0x04, NativeInstructionFlowKind::Return));
+  state.addInstruction(makeInstruction(
+      target, 0x04, NativeInstructionFlowKind::Return));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  bool preservedFlowXref = false;
+  for (const NativeXref &xref : state.xrefs()) {
+    if (xref.Kind == NativeXrefKind::Flow && xref.From == owner &&
+        xref.To == target && xref.Source == "gtirb-ddisasm-flow") {
+      preservedFlowXref = true;
+    }
+  }
+  const NativeFunction *ownerAfter = state.functionAt(owner);
+  bool ownerLostSuccessor = true;
+  if (ownerAfter != nullptr) {
+    for (const NativeBasicBlock &block : ownerAfter->Blocks) {
+      if (block.Start == owner &&
+          std::find(block.Successors.begin(), block.Successors.end(),
+                    target) != block.Successors.end()) {
+        ownerLostSuccessor = false;
+      }
+    }
+  }
+  const NativeFunction *split = state.functionAt(target);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 2,
+                   "unconditional merged tail did not peel candidate");
+  ok &= expectTrue(split != nullptr &&
+                       split->Source == "gtirb-ehframe-tail-split",
+                   "unconditional merged tail candidate was not peeled");
+  ok &= expectTrue(ownerLostSuccessor,
+                   "peeled candidate successor remained local in owner");
+  ok &= expectTrue(preservedFlowXref,
+                   "pruned owner tail successor was not preserved as flow xref");
+  return ok;
+}
+
+// Phase 1 merged peel must also reject a candidate FDE that receives a Flow
+// xref from another function into a non-entry block, even when the owner's
+// remainder tail jump is otherwise peelable.
+bool testEhFrameTailSplitKeepsMergedColdBlockWithExternalInteriorFlow(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x400, 0x300);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t cold = *textBase;
+  const uint64_t coldEnd = cold + 0x20;
+  const uint64_t owner = cold + 0x180;
+  const uint64_t ownerEnd = owner + 0x08;
+  const uint64_t external = cold + 0x300;
+  addEhFrameFdeSeed(state, cold, coldEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x04, {cold}});
+  blocks.push_back({cold, cold + 0x04, {cold + 0x10}});
+  blocks.push_back({cold + 0x10, coldEnd, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add merged function with external interior flow\n";
+    return false;
+  }
+  NativeFunction externalFunction;
+  externalFunction.Entry = external;
+  externalFunction.RangeStart = external;
+  externalFunction.RangeEnd = external + 0x04;
+  externalFunction.Source = "native-analysis-facts-test";
+  externalFunction.Blocks.push_back({external, external + 0x04, {}});
+  if (!state.addFunction(std::move(externalFunction))) {
+    std::cerr << "failed to add external flow source function\n";
+    return false;
+  }
+
+  auto ownerJump = makeInstruction(
+      owner, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerJump.DirectFlowTargets.push_back(cold);
+  state.addInstruction(std::move(ownerJump));
+  state.addInstruction(makeInstruction(
+      cold, 0x04, NativeInstructionFlowKind::ConditionalBranch));
+  state.addInstruction(makeInstruction(
+      cold + 0x10, 0x04, NativeInstructionFlowKind::Return));
+
+  NativeXref externalFlow;
+  externalFlow.From = external;
+  externalFlow.To = cold + 0x10;
+  externalFlow.Kind = NativeXrefKind::Flow;
+  externalFlow.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(externalFlow));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const NativeFunction *merged = state.functionAt(owner);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 2,
+                   "external interior inflow caused merged peel");
+  ok &= expectTrue(state.functionAt(cold) == nullptr,
+                   "external interior inflow candidate became separate function");
+  ok &= expectTrue(merged != nullptr && merged->Blocks.size() == 3,
+                   "external interior inflow changed merged function blocks");
+  return ok;
+}
+
+// Overlapping block spans must not hide a cross-region edge conflict: the
+// covering search walks back through the prefix max end, catching the long
+// remainder block even when a later-starting candidate block does not cover
+// the target.
+bool testEhFrameTailSplitOverlapDoesNotMissCrossRegionConflict(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t owner = *textBase;
+  const uint64_t candidateStart = owner + 0x100;
+  const uint64_t candidateEnd = owner + 0x140;
+  addEhFrameFdeSeed(state, owner, owner + 0x08);
+  addEhFrameFdeSeed(state, candidateStart, candidateEnd);
+
+  std::vector<NativeBasicBlock> blocks;
+  blocks.push_back({owner, owner + 0x120, {candidateStart}});
+  blocks.push_back({candidateStart, candidateStart + 0x04, {owner + 0x110}});
+  if (!addGtirbMergedFunction(state, owner, std::move(blocks))) {
+    std::cerr << "failed to add overlapping merged blocks\n";
+    return false;
+  }
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const NativeFunction *merged = state.functionAt(owner);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "overlapping candidate conflict caused merged peel");
+  ok &= expectTrue(state.functionAt(candidateStart) == nullptr,
+                   "overlapping candidate conflict became separate function");
+  ok &= expectTrue(merged != nullptr && merged->Blocks.size() == 2,
+                   "overlapping conflict changed merged function blocks");
+  return ok;
+}
+
+// Phase 2 must not confirm a candidate that jumps back to the owner's entry,
+// and FlowFactNormalizer must still fold such a cold fragment into the owner.
+bool testFlowNormalizerFoldsColdFdeReturningToOwnerEntry(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t target = *textBase;
+  const uint64_t targetEnd = target + 0x20;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerEnd = owner + 0x04;
+  addEhFrameFdeSeed(state, target, targetEnd);
+  addEhFrameFdeSeed(state, owner, ownerEnd);
+
+  std::vector<NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, targetEnd, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add cold FDE returning to owner entry\n";
+    return false;
+  }
+  std::vector<NativeBasicBlock> ownerBlocks;
+  ownerBlocks.push_back({owner, ownerEnd, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add owner for returning cold FDE\n";
+    return false;
+  }
+
+  auto ownerTail = makeInstruction(
+      owner, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  ownerTail.TailFlowTargets.push_back(target);
+  state.addInstruction(std::move(ownerTail));
+  auto coldJump = makeInstruction(
+      target, 0x02, NativeInstructionFlowKind::UnconditionalBranch);
+  coldJump.DirectFlowTargets.push_back(owner);
+  state.addInstruction(std::move(coldJump));
+
+  auto addFlowXref = [&](uint64_t from, uint64_t to) {
+    NativeXref xref;
+    xref.From = from;
+    xref.To = to;
+    xref.Kind = NativeXrefKind::Flow;
+    xref.Source = "gtirb-ddisasm-flow";
+    state.addXref(std::move(xref));
+  };
+  addFlowXref(owner, target);
+  addFlowXref(target, owner);
+  // An unrelated external flow into the owner keeps the reverse fold
+  // ineligible, so the normalizer deterministically folds target into owner.
+  NativeXref externalFlow;
+  externalFlow.From = owner + 0x100;
+  externalFlow.To = owner;
+  externalFlow.Kind = NativeXrefKind::Flow;
+  externalFlow.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(externalFlow));
+
+  NativeAnalysisManager splitManager;
+  splitManager.addAnalyzer(createEhFrameFdeTailSplitAnalyzer());
+  splitManager.run(state);
+
+  const NativeFunction *coldAfterSplit = state.functionAt(target);
+  bool ok = true;
+  ok &= expectTrue(coldAfterSplit != nullptr &&
+                       coldAfterSplit->Source == "gtirb-ddisasm",
+                   "returning-to-owner-entry cold FDE was confirmed");
+  ok &= expectTrue(state.functions().size() == 2,
+                   "returning-to-owner-entry cold FDE changed count");
+
+  state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
+  NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const NativeFunction *folded = state.functionAt(owner);
+  auto blockAt = [&](uint64_t start) -> const NativeBasicBlock * {
+    if (folded == nullptr) {
+      return nullptr;
+    }
+    for (const NativeBasicBlock &block : folded->Blocks) {
+      if (block.Start == start) {
+        return &block;
+      }
+    }
+    return nullptr;
+  };
+  auto hasSuccessor = [](const NativeBasicBlock *block, uint64_t address) {
+    return block != nullptr &&
+           std::find(block->Successors.begin(), block->Successors.end(),
+                     address) != block->Successors.end();
+  };
+  const NativeInstruction *normalizedTail = state.instructionAt(owner);
+  ok &= expectTrue(state.functionAt(target) == nullptr,
+                   "returning-to-owner-entry cold FDE was not folded");
+  ok &= expectTrue(folded != nullptr && folded->Blocks.size() == 2,
+                   "returning-to-owner-entry blocks were not folded");
+  ok &= expectTrue(hasSuccessor(blockAt(owner), target),
+                   "owner entry did not gain cold successor");
+  ok &= expectTrue(hasSuccessor(blockAt(target), owner),
+                   "cold block did not restore owner entry successor");
+  ok &= expectTrue(
+      normalizedTail != nullptr &&
+          std::find(normalizedTail->DirectFlowTargets.begin(),
+                    normalizedTail->DirectFlowTargets.end(),
+                    target) != normalizedTail->DirectFlowTargets.end() &&
+          std::find(normalizedTail->TailFlowTargets.begin(),
+                    normalizedTail->TailFlowTargets.end(),
+                    target) == normalizedTail->TailFlowTargets.end(),
+      "returning-to-owner-entry fold left tail flow metadata");
+  return ok;
+}
+
+// Normalizer chained folding: with A < B < C and flow edges A -> B -> C,
+// folding B into A first must redirect the later (B, C) fold to A so C and
+// its CFG edges are folded into A as well.
+bool testFlowNormalizerFoldsTransitiveChainIntoRoot(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x400, 0x300);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
+    return false;
+  }
+
+  const uint64_t a = *textBase;
+  const uint64_t b = a + 0x100;
+  const uint64_t c = a + 0x200;
+  addEhFrameFdeSeed(state, b, b + 0x20);
+  addEhFrameFdeSeed(state, c, c + 0x20);
+
+  NativeFunction owner;
+  owner.Entry = a;
+  owner.RangeStart = a;
+  owner.RangeEnd = a + 0x04;
+  owner.Name = "chain_owner";
+  owner.Source = "native-analysis-facts-test";
+  owner.Blocks.push_back({a, a + 0x04, {}});
+  if (!state.addFunction(std::move(owner))) {
+    std::cerr << "failed to add chain owner\n";
+    return false;
+  }
+  std::vector<NativeBasicBlock> bBlocks;
+  bBlocks.push_back({b, b + 0x04, {}});
+  if (!addGtirbMergedFunction(state, b, std::move(bBlocks))) {
+    std::cerr << "failed to add chain middle\n";
+    return false;
+  }
+  std::vector<NativeBasicBlock> cBlocks;
+  cBlocks.push_back({c, c + 0x04, {}});
+  if (!addGtirbMergedFunction(state, c, std::move(cBlocks))) {
+    std::cerr << "failed to add chain tail\n";
+    return false;
+  }
+
+  auto aJump = makeInstruction(
+      a, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  aJump.DirectFlowTargets.push_back(b);
+  state.addInstruction(std::move(aJump));
+  auto bJump = makeInstruction(
+      b, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  bJump.DirectFlowTargets.push_back(c);
+  state.addInstruction(std::move(bJump));
+  state.addInstruction(makeInstruction(
+      c, 0x04, NativeInstructionFlowKind::Return));
+
+  auto addFlowXref = [&](uint64_t from, uint64_t to) {
+    NativeXref xref;
+    xref.From = from;
+    xref.To = to;
+    xref.Kind = NativeXrefKind::Flow;
+    xref.Source = "gtirb-ddisasm-flow";
+    state.addXref(std::move(xref));
+  };
+  addFlowXref(a, b);
+  addFlowXref(b, c);
+
+  state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
+  NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const NativeFunction *folded = state.functionAt(a);
+  auto hasBlock = [&](uint64_t start) {
+    if (folded == nullptr) {
+      return false;
+    }
+    for (const NativeBasicBlock &block : folded->Blocks) {
+      if (block.Start == start) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto hasSuccessor = [&](uint64_t start, uint64_t target) {
+    if (folded == nullptr) {
+      return false;
+    }
+    for (const NativeBasicBlock &block : folded->Blocks) {
+      if (block.Start == start &&
+          std::find(block.Successors.begin(), block.Successors.end(),
+                    target) != block.Successors.end()) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "chained fold left extra functions behind");
+  ok &= expectTrue(state.functionAt(b) == nullptr &&
+                       state.functionAt(c) == nullptr,
+                   "chained fold did not remove B and C");
+  ok &= expectTrue(folded != nullptr && folded->Blocks.size() == 3 &&
+                       hasBlock(a) && hasBlock(b) && hasBlock(c),
+                   "chained fold did not move B and C blocks into A");
+  ok &= expectTrue(hasSuccessor(a, b),
+                   "chained fold lost A -> B successor");
+  ok &= expectTrue(hasSuccessor(b, c),
+                   "chained fold lost B -> C successor");
+  return ok;
+}
+
+// The gtirb-seed-range-fallback TailFlowTargets loop must run the same
+// foldability guard as the xref path: a real Call xref to the fallback target
+// prevents folding it into the owner.
+bool testFlowNormalizerFallbackTailFlowRejectsCallTarget(
+    const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  const uint64_t ownerEntry = *base + 0x1c0;
+  const uint64_t ownerJoin = ownerEntry + 0x08;
+  const uint64_t coldEntry = ownerEntry - 0x40;
+
+  NativeFunction owner;
+  owner.Entry = ownerEntry;
+  owner.RangeStart = ownerEntry;
+  owner.RangeEnd = ownerJoin + 0x02;
+  owner.Source = "native-analysis-facts-test";
+  owner.Blocks.push_back({ownerEntry, ownerEntry + 0x02, {ownerJoin}});
+  owner.Blocks.push_back({ownerJoin, ownerJoin + 0x02, {}});
+  if (!state.addFunction(std::move(owner))) {
+    std::cerr << "failed to add fallback-call owner\n";
+    return false;
+  }
+
+  state.addFunctionSeed(coldEntry, 0, "", "eh-frame",
+                        NativeFunctionConfidence::High);
+  state.addFunctionRange(coldEntry, coldEntry, coldEntry + 0x04, "eh-frame");
+  NativeFunction coldFunction;
+  coldFunction.Entry = coldEntry;
+  coldFunction.RangeStart = coldEntry;
+  coldFunction.RangeEnd = coldEntry + 0x04;
+  coldFunction.Source = "gtirb-seed-range-fallback";
+  coldFunction.Blocks.push_back({coldEntry, coldEntry + 0x04, {}});
+  if (!state.addFunction(std::move(coldFunction))) {
+    std::cerr << "failed to add fallback-call cold function\n";
+    return false;
+  }
+
+  state.addInstruction(makeInstruction(
+      ownerEntry, 0x02, NativeInstructionFlowKind::UnconditionalBranch));
+  auto coldTail = makeInstruction(
+      coldEntry, 0x04, NativeInstructionFlowKind::UnconditionalBranch);
+  coldTail.TailFlowTargets.push_back(ownerJoin);
+  state.addInstruction(std::move(coldTail));
+  state.addInstruction(makeInstruction(
+      ownerJoin, 0x02, NativeInstructionFlowKind::Return));
+
+  NativeXref callXref;
+  callXref.From = ownerEntry;
+  callXref.To = coldEntry;
+  callXref.Kind = NativeXrefKind::Call;
+  callXref.Source = "gtirb-ddisasm-call";
+  state.addXref(std::move(callXref));
+
+  NativeAnalysisManager manager;
+  manager.addAnalyzer(createFlowFactNormalizer());
+  manager.run(state);
+
+  const NativeFunction *ownerAfter = state.functionAt(ownerEntry);
+  const NativeFunction *coldAfter = state.functionAt(coldEntry);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 2,
+                   "fallback target with call xref changed function count");
+  ok &= expectTrue(coldAfter != nullptr &&
+                       coldAfter->Source == "gtirb-seed-range-fallback",
+                   "fallback target with call xref was folded");
+  ok &= expectTrue(ownerAfter != nullptr && ownerAfter->Blocks.size() == 2,
+                   "fallback owner changed despite call xref guard");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1952,5 +3020,21 @@ int main(int argc, char **argv) {
   ok &= testEhFrameTailSplitSkipsFdeStartInsideBlock(argv[0]);
   ok &= testEhFrameTailSplitConfirmsIndependentGtirbFdeFunction(argv[0]);
   ok &= testEhFrameTailSplitDoesNotConfirmConditionalColdTarget(argv[0]);
+  ok &= testFlowNormalizerFoldsColdFdeWithInternalBidirectionalFlow(argv[0]);
+  ok &= testFlowNormalizerFoldsColdFdeReturningToOwnerInterior(argv[0]);
+  ok &= testEhFrameTailSplitKeepsColdFragmentWithInternalFlowInMergedFunction(
+      argv[0]);
+  ok &= testEhFrameTailSplitConfirmsUnidirectionalTailTargetWithInternalBlocks(
+      argv[0]);
+  ok &= testEhFrameTailSplitKeepsMergedColdBlockReachedByConditionalBranch(
+      argv[0]);
+  ok &= testEhFrameTailSplitKeepsMergedColdBlockReturningToOwnerEntry(argv[0]);
+  ok &= testEhFrameTailSplitMergedUnconditionalTailPreservesFlowXref(argv[0]);
+  ok &= testEhFrameTailSplitKeepsMergedColdBlockWithExternalInteriorFlow(
+      argv[0]);
+  ok &= testEhFrameTailSplitOverlapDoesNotMissCrossRegionConflict(argv[0]);
+  ok &= testFlowNormalizerFoldsColdFdeReturningToOwnerEntry(argv[0]);
+  ok &= testFlowNormalizerFoldsTransitiveChainIntoRoot(argv[0]);
+  ok &= testFlowNormalizerFallbackTailFlowRejectsCallTarget(argv[0]);
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

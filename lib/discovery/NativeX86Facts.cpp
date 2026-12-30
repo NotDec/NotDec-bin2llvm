@@ -328,8 +328,110 @@ private:
     }
   }
 
+  struct FoldFlowEdge {
+    uint64_t From = 0;
+    uint64_t To = 0;
+    uint64_t SourceOwner = 0;
+    uint64_t TargetOwner = 0;
+  };
+
+  struct FoldFlowIndex {
+    std::set<uint64_t> TargetsWithCall;
+    std::set<uint64_t> TargetsWithUnknownFlowOwner;
+    std::map<uint64_t, std::set<uint64_t>> FlowOwnersByTarget;
+    std::map<uint64_t, std::vector<FoldFlowEdge>> FlowXrefsBySource;
+    std::map<uint64_t, std::vector<FoldFlowEdge>> FlowXrefsByTarget;
+  };
+
+  static FoldFlowIndex buildFoldFlowIndex(const NativeProgramState &state) {
+    FoldFlowIndex index;
+    for (const NativeXref &xref : state.xrefs()) {
+      if (xref.Kind == NativeXrefKind::Call) {
+        const NativeFunction *targetFunction =
+            state.functionContaining(xref.To);
+        if (targetFunction == nullptr) {
+          targetFunction = state.functionAt(xref.To);
+        }
+        if (targetFunction != nullptr) {
+          index.TargetsWithCall.insert(targetFunction->Entry);
+        }
+        continue;
+      }
+      if (xref.Kind != NativeXrefKind::Flow) {
+        continue;
+      }
+      const NativeFunction *targetFunction =
+          state.functionContaining(xref.To);
+      if (targetFunction == nullptr) {
+        targetFunction = state.functionAt(xref.To);
+      }
+      if (targetFunction == nullptr) {
+        continue;
+      }
+      const NativeFunction *sourceFunction =
+          state.functionContaining(xref.From);
+      FoldFlowEdge edge;
+      edge.From = xref.From;
+      edge.To = xref.To;
+      edge.SourceOwner =
+          sourceFunction == nullptr ? 0 : sourceFunction->Entry;
+      edge.TargetOwner = targetFunction->Entry;
+      if (sourceFunction != nullptr) {
+        index.FlowXrefsBySource[sourceFunction->Entry].push_back(edge);
+      }
+      index.FlowXrefsByTarget[targetFunction->Entry].push_back(edge);
+      if (sourceFunction != nullptr &&
+          sourceFunction->Entry == targetFunction->Entry) {
+        continue;
+      }
+      if (sourceFunction == nullptr) {
+        index.TargetsWithUnknownFlowOwner.insert(targetFunction->Entry);
+      } else {
+        index.FlowOwnersByTarget[targetFunction->Entry].insert(
+            sourceFunction->Entry);
+      }
+    }
+    return index;
+  }
+
+  static uint64_t resolveCurrentOwner(
+      std::map<uint64_t, uint64_t> &foldedInto, uint64_t entry) {
+    uint64_t root = entry;
+    std::set<uint64_t> visited;
+    while (visited.insert(root).second) {
+      auto iterator = foldedInto.find(root);
+      if (iterator == foldedInto.end() || iterator->second == root) {
+        break;
+      }
+      root = iterator->second;
+    }
+    uint64_t current = entry;
+    while (current != root) {
+      auto iterator = foldedInto.find(current);
+      if (iterator == foldedInto.end()) {
+        break;
+      }
+      const uint64_t next = iterator->second;
+      iterator->second = root;
+      current = next;
+    }
+    return root;
+  }
+
   static void foldEhFrameOnlyBranchTargets(NativeProgramState &state) {
-    std::vector<std::pair<uint64_t, uint64_t>> folds;
+    const FoldFlowIndex flowIndex = buildFoldFlowIndex(state);
+    std::map<std::pair<uint64_t, uint64_t>, bool> folds;
+    auto addFold = [&](uint64_t ownerEntry, uint64_t targetEntry,
+                       bool reachedEntry) {
+      if (ownerEntry == targetEntry) {
+        return;
+      }
+      auto key = std::make_pair(ownerEntry, targetEntry);
+      auto [iterator, inserted] = folds.emplace(key, reachedEntry);
+      if (!inserted) {
+        iterator->second = iterator->second || reachedEntry;
+      }
+    };
     for (const auto &[entry, function] : state.functions()) {
       for (const NativeBasicBlock &block : function.Blocks) {
         const NativeInstruction *terminator = nullptr;
@@ -351,10 +453,21 @@ private:
           if (target == entry || functionHasBlockStartingAt(function, target)) {
             continue;
           }
-          if (!isFoldableEhFrameBranchTarget(state, entry, target)) {
+          uint64_t targetEntry = target;
+          if (state.functionAt(target) == nullptr) {
+            const NativeFunction *targetFunction =
+                state.functionContaining(target);
+            if (targetFunction == nullptr ||
+                targetFunction->Entry == entry) {
+              continue;
+            }
+            targetEntry = targetFunction->Entry;
+          }
+          if (!isFoldableEhFrameBranchTarget(state, entry, targetEntry,
+                                             flowIndex)) {
             continue;
           }
-          folds.push_back({entry, target});
+          addFold(entry, targetEntry, target == targetEntry);
         }
       }
     }
@@ -363,11 +476,27 @@ private:
         continue;
       }
       const NativeFunction *owner = state.functionContaining(xref.From);
-      if (owner == nullptr ||
-          !isFoldableEhFrameBranchTarget(state, owner->Entry, xref.To)) {
+      if (owner == nullptr) {
         continue;
       }
-      folds.push_back({owner->Entry, xref.To});
+      uint64_t targetEntry = xref.To;
+      if (state.functionAt(xref.To) == nullptr) {
+        const NativeFunction *targetFunction =
+            state.functionContaining(xref.To);
+        if (targetFunction == nullptr ||
+            targetFunction->Entry == owner->Entry) {
+          continue;
+        }
+        targetEntry = targetFunction->Entry;
+      }
+      if (targetEntry == owner->Entry) {
+        continue;
+      }
+      if (!isFoldableEhFrameBranchTarget(state, owner->Entry, targetEntry,
+                                         flowIndex)) {
+        continue;
+      }
+      addFold(owner->Entry, targetEntry, xref.To == targetEntry);
     }
     for (const auto &[entry, function] : state.functions()) {
       auto seedIterator = state.functionSeeds().find(entry);
@@ -392,43 +521,120 @@ private:
         }
         for (uint64_t target : terminator->TailFlowTargets) {
           const NativeFunction *owner = state.functionContaining(target);
-          if (owner != nullptr && owner->Entry != entry) {
-            folds.push_back({owner->Entry, entry});
+          if (owner != nullptr && owner->Entry != entry &&
+              isFoldableEhFrameBranchTarget(state, owner->Entry, entry,
+                                             flowIndex)) {
+            addFold(owner->Entry, entry, true);
           }
         }
       }
     }
 
-    for (const auto &[ownerEntry, targetEntry] : folds) {
-      const NativeFunction *targetFunction = state.functionAt(targetEntry);
-      if (targetFunction == nullptr) {
+    std::map<uint64_t, uint64_t> foldedInto;
+    for (const auto &[key, reachedEntry] : folds) {
+      const uint64_t ownerEntry =
+          resolveCurrentOwner(foldedInto, key.first);
+      const uint64_t targetEntry = key.second;
+      if (ownerEntry == targetEntry) {
         continue;
+      }
+      auto reverseIterator =
+          folds.find(std::make_pair(targetEntry, ownerEntry));
+      if (reverseIterator != folds.end()) {
+        // Prefer the fold whose edge reaches the target's exact entry; when
+        // both directions are equally qualified, keep both functions instead
+        // of folding them into each other.
+        if (!reachedEntry || reverseIterator->second) {
+          continue;
+        }
+      }
+      const NativeFunction *targetFunction = state.functionAt(targetEntry);
+      if (targetFunction == nullptr ||
+          state.functionAt(ownerEntry) == nullptr) {
+        continue;
+      }
+      std::vector<FoldFlowEdge> foldedFlowEdges;
+      auto addFoldFlowEdge = [&](const FoldFlowEdge &edge) {
+        for (const FoldFlowEdge &existing : foldedFlowEdges) {
+          if (existing.From == edge.From && existing.To == edge.To &&
+              existing.SourceOwner == edge.SourceOwner &&
+              existing.TargetOwner == edge.TargetOwner) {
+            return;
+          }
+        }
+        foldedFlowEdges.push_back(edge);
+      };
+      auto appendFlowXrefs = [&](
+          const std::map<uint64_t, std::vector<FoldFlowEdge>> &groups,
+          uint64_t keyEntry) {
+        auto iterator = groups.find(keyEntry);
+        if (iterator == groups.end()) {
+          return;
+        }
+        for (const FoldFlowEdge &edge : iterator->second) {
+          addFoldFlowEdge(edge);
+        }
+      };
+      appendFlowXrefs(flowIndex.FlowXrefsByTarget, targetEntry);
+      appendFlowXrefs(flowIndex.FlowXrefsBySource, targetEntry);
+      for (const NativeXref &xref : state.xrefs()) {
+        if (xref.Kind != NativeXrefKind::Flow ||
+            xref.To != targetEntry) {
+          continue;
+        }
+        FoldFlowEdge edge;
+        edge.From = xref.From;
+        edge.To = xref.To;
+        const NativeFunction *sourceFunction =
+            state.functionContaining(xref.From);
+        edge.SourceOwner =
+            sourceFunction == nullptr ? 0 : sourceFunction->Entry;
+        edge.TargetOwner = targetEntry;
+        addFoldFlowEdge(edge);
       }
       std::vector<NativeBasicBlock> blocks = targetFunction->Blocks;
       for (NativeBasicBlock &block : blocks) {
         state.addBasicBlock(ownerEntry, std::move(block));
       }
-      restoreFoldedEhFrameFlowTargets(state, ownerEntry, targetEntry);
+      restoreFoldedEhFrameFlowTargets(state, ownerEntry, targetEntry,
+                                      foldedFlowEdges, foldedInto);
       state.demoteFunctionSeedToRangeHint(targetEntry);
       state.removeFunction(targetEntry);
+      foldedInto[targetEntry] = ownerEntry;
     }
     restoreIntraFunctionFlowXrefSuccessors(state);
   }
 
-  static bool isFoldableEhFrameBranchTarget(const NativeProgramState &state,
-                                            uint64_t ownerEntry,
-                                            uint64_t target) {
-    const NativeFunction *targetFunction = state.functionAt(target);
+  static bool isFoldableEhFrameBranchTarget(
+      const NativeProgramState &state, uint64_t ownerEntry,
+      uint64_t targetEntry, const FoldFlowIndex &flowIndex) {
+    const NativeFunction *targetFunction = state.functionAt(targetEntry);
     if (targetFunction == nullptr) {
       return false;
     }
-    auto seedIterator = state.functionSeeds().find(target);
+    auto seedIterator = state.functionSeeds().find(targetEntry);
     if (seedIterator == state.functionSeeds().end() ||
         !hasSource(seedIterator->second, "eh-frame")) {
       return false;
     }
+    // ddisasm may split compiler generated cold blocks into separate
+    // functions when .eh_frame has a separate FDE for the block.  Treat such a
+    // range as a function boundary hint only when there is no real call edge
+    // to any of its blocks and every external flow xref reaches it from the
+    // single owner (including flows into interior cold blocks).
+    if (flowIndex.TargetsWithCall.count(targetEntry) != 0 ||
+        flowIndex.TargetsWithUnknownFlowOwner.count(targetEntry) != 0) {
+      return false;
+    }
     if (targetFunction->Source == "gtirb-seed-range-fallback" &&
         seedIterator->second.Sources.size() == 1) {
+      auto flowOwnersIterator =
+          flowIndex.FlowOwnersByTarget.find(targetEntry);
+      if (flowOwnersIterator != flowIndex.FlowOwnersByTarget.end() &&
+          (flowOwnersIterator->second.size() != 1 ||
+           *flowOwnersIterator->second.begin() != ownerEntry)) {
+        return false;
+      }
       return true;
     }
     if (targetFunction->Source != "gtirb-ddisasm") {
@@ -438,32 +644,20 @@ private:
       return false;
     }
 
-    // ddisasm may split compiler generated cold blocks into separate
-    // functions when .eh_frame has a separate FDE for the block.  Treat such a
-    // range as a function boundary hint only when there is no real call edge to
-    // the entry; otherwise it may be an address-taken function.
-    std::optional<uint64_t> flowOwner;
-    for (const NativeXref *xref : state.xrefsTo(target)) {
-      if (xref->Kind == NativeXrefKind::Call) {
-        return false;
-      }
-      if (xref->Kind == NativeXrefKind::Flow) {
-        const NativeFunction *owner = state.functionContaining(xref->From);
-        if (owner == nullptr) {
-          return false;
-        }
-        if (flowOwner && *flowOwner != owner->Entry) {
-          return false;
-        }
-        flowOwner = owner->Entry;
-      }
+    auto flowOwnersIterator =
+        flowIndex.FlowOwnersByTarget.find(targetEntry);
+    if (flowOwnersIterator == flowIndex.FlowOwnersByTarget.end() ||
+        flowOwnersIterator->second.size() != 1 ||
+        *flowOwnersIterator->second.begin() != ownerEntry) {
+      return false;
     }
-    return flowOwner && *flowOwner == ownerEntry;
+    return true;
   }
 
-  static void restoreFoldedEhFrameFlowTargets(NativeProgramState &state,
-                                              uint64_t ownerEntry,
-                                              uint64_t foldedEntry) {
+  static void restoreFoldedEhFrameFlowTargets(
+      NativeProgramState &state, uint64_t ownerEntry, uint64_t foldedEntry,
+      const std::vector<FoldFlowEdge> &foldedFlowEdges,
+      std::map<uint64_t, uint64_t> &foldedInto) {
     const NativeFunction *owner = state.functionAt(ownerEntry);
     if (owner == nullptr) {
       return;
@@ -493,18 +687,42 @@ private:
         edges.push_back({terminator->Address, target, true});
       }
     }
-    for (const FoldedEdge &edge : edges) {
-      if (edge.Target != foldedEntry) {
-        ensureFunctionBlockStartsAt(state, ownerEntry, edge.Target);
+    // Collect flow xrefs touching the folded function (both entry and
+    // interior targets, and flows back into the owner's interior blocks).
+    // Only edges whose source function belongs to this fold (owner, folded,
+    // or a chain target already folded into owner) may add successors or
+    // split blocks; unrelated overlapping-function edges are ignored.
+    std::vector<FoldFlowEdge> flowEdges;
+    auto addFlowEdge = [&](const FoldFlowEdge &edge) {
+      if (edge.SourceOwner != ownerEntry &&
+          edge.SourceOwner != foldedEntry &&
+          resolveCurrentOwner(foldedInto, edge.SourceOwner) != ownerEntry) {
+        return;
       }
+      for (const FoldFlowEdge &existing : flowEdges) {
+        if (existing.From == edge.From && existing.To == edge.To &&
+            existing.SourceOwner == edge.SourceOwner &&
+            existing.TargetOwner == edge.TargetOwner) {
+          return;
+        }
+      }
+      flowEdges.push_back(edge);
+    };
+    for (const FoldFlowEdge &edge : foldedFlowEdges) {
+      addFlowEdge(edge);
+    }
+    for (const FoldedEdge &edge : edges) {
+      ensureFunctionBlockStartsAt(state, ownerEntry, edge.Target);
+    }
+    for (const FoldFlowEdge &edge : flowEdges) {
+      ensureFunctionBlockStartsAt(state, ownerEntry, edge.To);
     }
     owner = state.functionAt(ownerEntry);
     if (owner == nullptr) {
       return;
     }
     for (const FoldedEdge &edge : edges) {
-      if (edge.Target != foldedEntry &&
-          !functionHasBlockStartingAt(*owner, edge.Target)) {
+      if (!functionHasBlockStartingAt(*owner, edge.Target)) {
         continue;
       }
       const NativeBasicBlock *sourceBlock =
@@ -519,21 +737,15 @@ private:
       state.addBasicBlockSuccessors(ownerEntry, sourceBlock->Start,
                                     {edge.Target});
     }
-    for (const NativeXref *xref : state.xrefsTo(foldedEntry)) {
-      if (xref->Kind != NativeXrefKind::Flow) {
-        continue;
-      }
-      const NativeFunction *sourceOwner = state.functionContaining(xref->From);
-      if (sourceOwner == nullptr || sourceOwner->Entry != ownerEntry) {
-        continue;
-      }
+    for (const FoldFlowEdge &edge : flowEdges) {
       const NativeBasicBlock *sourceBlock =
-          functionBlockContaining(*owner, xref->From);
-      if (sourceBlock == nullptr) {
+          functionBlockContaining(*owner, edge.From);
+      if (sourceBlock == nullptr ||
+          !functionHasBlockStartingAt(*owner, edge.To)) {
         continue;
       }
       state.addBasicBlockSuccessors(ownerEntry, sourceBlock->Start,
-                                    {foldedEntry});
+                                    {edge.To});
     }
   }
 
