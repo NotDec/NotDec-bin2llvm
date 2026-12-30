@@ -6,6 +6,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/APInt.h"
@@ -500,12 +501,6 @@ void attachNativeFrameKeepAlive(llvm::Function &function,
 }
 
 llvm::AllocaInst *stackAllocaBase(llvm::Value *value);
-
-bool isNativeStackAllocaName(llvm::StringRef name) {
-  return name.starts_with("notdec_stack.native") ||
-         name.starts_with("notdec_stack.aligned") ||
-         name.starts_with("notdec_stack.shadow");
-}
 
 struct AlignedStackBaseInfo {
   uint64_t Alignment = 0;

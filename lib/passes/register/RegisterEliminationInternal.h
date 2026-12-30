@@ -17,6 +17,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterValueSourceAudit.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
@@ -941,12 +942,6 @@ void inferIndirectCallInputs(
     const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>> &out);
-
-// Peel a lossless bit-reassembly `Or` tree back to its single source value:
-// every leaf must copy a disjoint contiguous bit segment of the same
-// width-matching source and the union must cover all bits of `value`.  Returns
-// `nullptr` unless `value` is provably identical to that source value.
-const llvm::Value *peelLosslessBitReassembly(const llvm::Value *value);
 
 bool signatureHasReturnForRegister(const SignatureShape &shape,
                                    const RegisterUnit &unit);

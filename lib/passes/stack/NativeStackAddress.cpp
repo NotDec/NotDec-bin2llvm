@@ -1,5 +1,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
+
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -79,13 +81,6 @@ std::optional<int64_t> subtractionOffset(int64_t offset) {
     return std::nullopt;
   }
   return -offset;
-}
-
-bool isNativeStackAlloca(const llvm::AllocaInst &alloca) {
-  return alloca.hasName() &&
-         (alloca.getName().starts_with("notdec_stack.native") ||
-          alloca.getName().starts_with("notdec_stack.aligned") ||
-          alloca.getName().starts_with("notdec_stack.shadow"));
 }
 
 std::optional<NativeStackAddress>

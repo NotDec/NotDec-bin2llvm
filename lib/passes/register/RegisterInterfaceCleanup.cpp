@@ -1,6 +1,7 @@
 #include "RegisterInterfaceRewriteInternal.h"
 
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 namespace notdec::bin2llvm {
 
@@ -10,105 +11,15 @@ namespace interface_rewrite_detail {
 // 计算"alloca 指针 + 常量偏移"的字节偏移；解析不出来返回 false。
 // 整数形态的帧地址（lifter 的 `ptrtoint(gep)` 链）：`add/sub` 常量偏移、
 // `ptrtoint(帧指针)` 都能折回 (frame, offset)。用于穿透 ptrtoint/inttoptr。
-
+// 具体解析规则统一委托公共底座 NativeFrameUtils。
 bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
                           int64_t &offset) {
-  offset = 0;
-  llvm::Value *current = pointer;
-  for (unsigned depth = 0; depth < 16; ++depth) {
-    if (current == alloca) {
-      return true;
-    }
-    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current)) {
-      if (gep->getPointerOperandType() !=
-          llvm::PointerType::get(alloca->getContext(), 0)) {
-        return false;
-      }
-      llvm::APInt accumulated(alloca->getModule()
-                                  ->getDataLayout()
-                                  .getIndexTypeSizeInBits(gep->getType()),
-                              0);
-      llvm::APInt variable;
-      if (!gep->accumulateConstantOffset(alloca->getModule()->getDataLayout(),
-                                         accumulated)) {
-        return false;
-      }
-      offset += static_cast<int64_t>(accumulated.getSExtValue());
-      current = gep->getPointerOperand();
-      continue;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(current)) {
-      current = cast->getOperand(0);
-      continue;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(current)) {
-      current = cast->getOperand(0);
-      continue;
-    }
-    if (auto *toPtr = llvm::dyn_cast<llvm::IntToPtrInst>(current)) {
-      return integerFrameOffset(toPtr->getOperand(0), alloca, offset);
-    }
-    return false;
-  }
-  return false;
+  return resolveConstantAllocaOffset(pointer, alloca, offset);
 }
 
 bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
                         int64_t &offset) {
-  offset = 0;
-  llvm::Value *current = value;
-  for (unsigned depth = 0; depth < 16; ++depth) {
-    if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(current)) {
-      return constantAllocaOffset(toInt->getPointerOperand(), alloca, offset);
-    }
-    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(current)) {
-      int64_t base = 0;
-      if (!integerFrameOffset(zext->getOperand(0), alloca, base)) {
-        return false;
-      }
-      unsigned bits = zext->getOperand(0)->getType()->getIntegerBitWidth();
-      if (bits < 64) {
-        base &= static_cast<int64_t>((1ULL << bits) - 1ULL);
-      }
-      offset = base;
-      return true;
-    }
-    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(current)) {
-      int64_t base = 0;
-      if (!integerFrameOffset(trunc->getOperand(0), alloca, base)) {
-        return false;
-      }
-      unsigned bits = trunc->getType()->getIntegerBitWidth();
-      if (bits < 64) {
-        base &= static_cast<int64_t>((1ULL << bits) - 1ULL);
-      }
-      offset = base;
-      return true;
-    }
-    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(current)) {
-      if (bin->getOpcode() == llvm::Instruction::Add ||
-          bin->getOpcode() == llvm::Instruction::Sub ||
-          bin->getOpcode() == llvm::Instruction::Or) {
-        int64_t base = 0;
-        if (integerFrameOffset(bin->getOperand(0), alloca, base)) {
-          if (auto *constant =
-                  llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1))) {
-            int64_t delta = static_cast<int64_t>(constant->getSExtValue());
-            if (bin->getOpcode() == llvm::Instruction::Add) {
-              offset = base + delta;
-            } else if (bin->getOpcode() == llvm::Instruction::Sub) {
-              offset = base - delta;
-            } else {
-              offset = base | delta;
-            }
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-  return false;
+  return resolveIntegerFrameOffset(value, alloca, offset);
 }
 
 // 已证保留的 callee-saved 寄存器：ABI 声明为 unaffected，且 Phase 2 的

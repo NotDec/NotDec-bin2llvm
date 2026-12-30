@@ -1,5 +1,6 @@
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -38,127 +39,16 @@ struct FrameSlot {
   }
 };
 
-// 未逃逸 native frame 的识别。帧对象的地址一旦交给 callee、存进内存或返回，
-// 整个函数就不能按未逃逸帧做前向。判定必须沿整数派生的地址链完整走到叶子：
-// 允许穿透常量地址派生（cast/GEP/ptrtoint/inttoptr/zext/trunc/add/sub/or），
-// 只接受 load/store 的指针操作数与 native_frame.keep 作为终端使用。
-// 与 NativeRegisterDemandAnalysis.cpp 的 nativeFrameEscapes() 保持一致。
-bool frameEscapes(llvm::AllocaInst &frame) {
-  llvm::SmallVector<llvm::Value *, 16> worklist{&frame};
-  llvm::SmallPtrSet<llvm::Value *, 16> seen;
-  while (!worklist.empty()) {
-    llvm::Value *value = worklist.pop_back_val();
-    if (!seen.insert(value).second) {
-      continue;
-    }
-    for (llvm::User *user : value->users()) {
-      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-        if (gep->getPointerOperand() != value) {
-          return true;
-        }
-        worklist.push_back(gep);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
-        // 只允许与常量做 add/sub/or：非常量二元运算可能把帧地址与任意值
-        // 混合，无法再证明它仍是帧内偏移。
-        bool constantDerived = false;
-        if (binary->getOperand(0) == value) {
-          constantDerived =
-              llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
-        } else if (binary->getOperand(1) == value) {
-          constantDerived =
-              llvm::isa<llvm::ConstantInt>(binary->getOperand(0));
-        }
-        if (!constantDerived ||
-            (binary->getOpcode() != llvm::Instruction::Add &&
-             binary->getOpcode() != llvm::Instruction::Sub &&
-             binary->getOpcode() != llvm::Instruction::Or)) {
-          return true;
-        }
-        worklist.push_back(binary);
-        continue;
-      }
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-        if (load->getPointerOperand() != value) {
-          return true;
-        }
-        continue;
-      }
-      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
-        // 作为 value 存进内存就是逃逸；只有 pointer 操作数是允许的终端使用。
-        if (store->getPointerOperand() != value ||
-            store->getValueOperand() == value) {
-          return true;
-        }
-        continue;
-      }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep" &&
-            llvm::is_contained(call->args(), value)) {
-          continue;
-        }
-        return true;
-      }
-      // ret / phi / select / 普通 call / 其他内建：一律逃逸。
-      return true;
-    }
-  }
-  return false;
-}
-
 bool frameObjectEscapes(llvm::Function &function) {
   for (llvm::Instruction &instruction : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-    if (alloca == nullptr || !alloca->hasName() ||
-        !alloca->getName().starts_with("notdec_stack.native")) {
+    if (alloca == nullptr ||
+        !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                             /*includeShadow=*/false)) {
       continue;
     }
-    if (frameEscapes(*alloca)) {
+    if (nativeFrameEscapes(*alloca, {/*AllowICmp=*/false,
+                                     /*AllowCallsiteSpHelper=*/false})) {
       return true;
     }
   }

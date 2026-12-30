@@ -59,11 +59,7 @@ bool nativeFrameEscapes(llvm::AllocaInst &frame);
 // 逃逸帧安全低区：沿与 nativeFrameEscapes 一致的派生链追踪每个值相对
 // frame 的唯一常量字节偏移。逃逸点全部有精确常量偏移、且最小逃逸偏移
 // 大于 0 时，低于该下界的槽位不可能被逃逸对象正向访问，可按局部槽处理。
-struct FrameEscapeInfo {
-  bool Escapes = false;
-  bool HasSafeLowBound = false;
-  int64_t SafeLowBound = 0;
-};
+using FrameEscapeInfo = NativeFrameEscapeInfo;
 FrameEscapeInfo computeFrameEscapeInfo(llvm::AllocaInst &frame,
                                        const llvm::DataLayout &DL);
 bool nativeFrameObjectEscapes(llvm::Function &function);

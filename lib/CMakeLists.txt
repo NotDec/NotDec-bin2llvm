@@ -52,6 +52,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/rodata/NativeRodataMaterialize.cpp
   passes/stack/NativeStackAddress.cpp
   passes/stack/NativeStackCanaryCleanup.cpp
+  passes/stack/NativeFrameUtils.cpp
   passes/stack/NativeSpillReloadForward.cpp
   passes/stack/NativeStackFrame.cpp
   passes/stack/NativeStackPadSlot.cpp

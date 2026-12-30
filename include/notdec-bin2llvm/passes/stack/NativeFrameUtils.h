@@ -1,0 +1,83 @@
+#pragma once
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+namespace llvm {
+class AllocaInst;
+class DataLayout;
+class Value;
+} // namespace llvm
+
+namespace notdec::bin2llvm {
+
+inline constexpr unsigned NativeFrameOffsetMaxDepth = 32;
+
+// Native frame alloca name/object classification.  The three recognized
+// prefix families are notdec_stack.native, notdec_stack.aligned, and
+// notdec_stack.shadow; native is always included.
+bool isNativeStackAllocaName(llvm::StringRef name, bool includeAligned = true,
+                             bool includeShadow = true);
+bool isNativeStackAlloca(const llvm::AllocaInst &alloca,
+                         bool includeAligned = true,
+                         bool includeShadow = true);
+
+// Sound, read-only peel of the lossless bit-reassembly tree emitted by the
+// pre-InstCombine local register SSA builder when a value is split into bit
+// ranges and rebuilt before use:
+//   `or (shl (zext (trunc (lshr x, k)) to iW) to iWidth, k),
+//       (zext (trunc x to iW0) to iWidth)`
+// including nested `or` trees and `and x, mask` leaf forms.  Every leaf must
+// describe a disjoint contiguous bit segment of the same width-wide source and
+// the union must cover all bits.  Any missing, overlapping, non-contiguous
+// (`and` with holes), `ashr`, or mixed-source leaf returns nullptr.
+const llvm::Value *peelLosslessBitReassembly(const llvm::Value *value);
+llvm::Value *peelLosslessBitReassembly(llvm::Value *value);
+
+// Resolve a constant byte offset relative to a native frame alloca, including
+// GEP chains, ptrtoint/inttoptr round-trips, constant add/sub, and lossless
+// bit reassembly.
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveNativeFrameConstantOffset(llvm::Value *value,
+                                 const llvm::DataLayout &layout,
+                                 bool includeAligned = true,
+                                 bool includeShadow = false);
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveNativeFrameIntegerConstantOffset(llvm::Value *value,
+                                        const llvm::DataLayout &layout,
+                                        bool includeAligned = true,
+                                        bool includeShadow = false);
+
+// Target-alloca constant offset resolution: pointer and integer forms.
+bool resolveConstantAllocaOffset(llvm::Value *pointer,
+                                 const llvm::AllocaInst *alloca,
+                                 int64_t &offset);
+bool resolveIntegerFrameOffset(llvm::Value *value,
+                               const llvm::AllocaInst *alloca,
+                               int64_t &offset);
+
+// Native frame escape classification and safe-low-bound / derived-frame
+// collection helpers.
+struct NativeFrameEscapeInfo {
+  bool Escapes = false;
+  bool HasSafeLowBound = false;
+  int64_t SafeLowBound = 0;
+};
+
+struct NativeFrameEscapeOptions {
+  bool AllowICmp = true;
+  bool AllowCallsiteSpHelper = true;
+};
+
+bool nativeFrameEscapes(llvm::AllocaInst &frame,
+                        NativeFrameEscapeOptions options = {});
+NativeFrameEscapeInfo computeNativeFrameEscapeInfo(
+    llvm::AllocaInst &frame, const llvm::DataLayout &DL);
+bool collectDerivedNativeFrameAllocas(
+    const llvm::Value *ptr, llvm::SmallVectorImpl<llvm::AllocaInst *> &out);
+
+} // namespace notdec::bin2llvm

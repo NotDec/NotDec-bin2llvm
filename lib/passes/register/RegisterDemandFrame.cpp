@@ -1,409 +1,26 @@
 #include "RegisterDemandInternal.h"
 
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
+
 namespace notdec::bin2llvm {
 
 namespace demand_detail {
 
-// 未逃逸 native frame 的识别。Phase 2 的未逃逸帧槽 store 不是观察点，只有
-// 同帧存在被观察的 load、或该槽是某个可分析调用点的传出栈实参时，store 的
-// value 才进入使用闭包。所以逃逸判定必须沿整数派生的地址链完整走到叶子：
-// 只要帧地址可能交给 callee、存进内存或返回，整个函数就不能按未逃逸帧处理。
-// 允许穿透常量地址派生（cast/GEP/ptrtoint/inttoptr/zext/trunc/add/sub/or），
-// 只接受 load/store 的指针操作数与 native_frame.keep 作为终端使用。
 bool nativeFrameEscapes(llvm::AllocaInst &frame) {
-  llvm::SmallVector<llvm::Value *, 16> worklist{&frame};
-  llvm::SmallPtrSet<llvm::Value *, 16> seen;
-  while (!worklist.empty()) {
-    llvm::Value *value = worklist.pop_back_val();
-    if (!seen.insert(value).second) {
-      continue;
-    }
-    for (llvm::User *user : value->users()) {
-      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-        if (gep->getPointerOperand() != value) {
-          return true;
-        }
-        worklist.push_back(gep);
-        continue;
-      }
-      if (llvm::isa<llvm::ICmpInst>(user)) {
-        // 比较只产生 i1，既不捕获指针，也不会经该指针写内存。
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          return true;
-        }
-        worklist.push_back(cast);
-        continue;
-      }
-      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
-        // 只允许与常量做 add/sub/or：非常量二元运算可能把帧地址与任意值
-        // 混合，无法再证明它仍是帧内偏移。
-        bool constantDerived = false;
-        if (binary->getOperand(0) == value) {
-          constantDerived =
-              llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
-        } else if (binary->getOperand(1) == value) {
-          constantDerived =
-              llvm::isa<llvm::ConstantInt>(binary->getOperand(0));
-        }
-        if (!constantDerived ||
-            (binary->getOpcode() != llvm::Instruction::Add &&
-             binary->getOpcode() != llvm::Instruction::Sub &&
-             binary->getOpcode() != llvm::Instruction::Or)) {
-          return true;
-        }
-        worklist.push_back(binary);
-        continue;
-      }
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-        if (load->getPointerOperand() != value) {
-          return true;
-        }
-        continue;
-      }
-      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
-        // 作为 value 存进内存就是逃逸；只有 pointer 操作数是允许的终端使用。
-        if (store->getPointerOperand() != value ||
-            store->getValueOperand() == value) {
-          return true;
-        }
-        continue;
-      }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            ((callee->getName() == "notdec.register.native_frame.keep" &&
-              llvm::is_contained(call->args(), value)) ||
-             isNativeCallsiteSpName(callee->getName()))) {
-          continue;
-        }
-        return true;
-      }
-      // ret / phi / select / call_in / 普通 call / 其他内建：一律逃逸。
-      return true;
-    }
-  }
-  return false;
+  return ::notdec::bin2llvm::nativeFrameEscapes(frame);
 }
 
 FrameEscapeInfo computeFrameEscapeInfo(llvm::AllocaInst &frame,
                                        const llvm::DataLayout &DL) {
-  FrameEscapeInfo info;
-  bool hasEscape = false;
-  bool unboundedEscape = false;
-  std::optional<int64_t> minEscapedOffset;
-
-  auto recordEscape = [&](std::optional<int64_t> escapedOffset) {
-    hasEscape = true;
-    if (!escapedOffset) {
-      unboundedEscape = true;
-      return;
-    }
-    if (!minEscapedOffset || *escapedOffset < *minEscapedOffset) {
-      minEscapedOffset = escapedOffset;
-    }
-  };
-
-  // exact: 指针语义的精确偏移（GEP/Add/Sub/trunc 指针宽等保持）；
-  // origin: 位操作派生值的来源帧偏移（trunc/lshr/ZExt/Or 等只降级
-  // exact，来源不变）。逃逸点优先用 exact，无 exact 时用 origin；
-  // 多路径冲突或非常量混合使两者分别降级，动态 GEP 使 origin 也未知。
-  std::map<llvm::Value *, std::optional<int64_t>> offsetByValue;
-  std::map<llvm::Value *, std::optional<int64_t>> originByValue;
-  llvm::SmallVector<llvm::Value *, 16> worklist;
-  offsetByValue[&frame] = 0;
-  originByValue[&frame] = 0;
-  worklist.push_back(&frame);
-
-  auto enqueueDerived = [&](llvm::Value *derived,
-                            std::optional<int64_t> newExact,
-                            std::optional<int64_t> newOrigin) {
-    auto exactIt = offsetByValue.find(derived);
-    auto originIt = originByValue.find(derived);
-    if (exactIt == offsetByValue.end()) {
-      offsetByValue.emplace(derived, newExact);
-      originByValue.emplace(derived, newOrigin);
-      worklist.push_back(derived);
-      return;
-    }
-    bool degraded = false;
-    if (exactIt->second != newExact && exactIt->second.has_value()) {
-      exactIt->second = std::nullopt;
-      degraded = true;
-    }
-    if (originIt->second != newOrigin && originIt->second.has_value()) {
-      originIt->second = std::nullopt;
-      degraded = true;
-    }
-    if (degraded) {
-      worklist.push_back(derived);
-    }
-  };
-
-  auto addOffset = [](std::optional<int64_t> base,
-                      int64_t delta) -> std::optional<int64_t> {
-    if (!base) {
-      return std::nullopt;
-    }
-    if ((delta > 0 &&
-         *base > std::numeric_limits<int64_t>::max() - delta) ||
-        (delta < 0 &&
-         *base < std::numeric_limits<int64_t>::min() - delta)) {
-      return std::nullopt;
-    }
-    return *base + delta;
-  };
-
-  auto constOffsetOf = [](llvm::Value *operand, int64_t &result) -> bool {
-    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(operand);
-    if (constant == nullptr || constant->getBitWidth() > 64) {
-      return false;
-    }
-    result = constant->getSExtValue();
-    return true;
-  };
-
-  while (!worklist.empty()) {
-    llvm::Value *value = worklist.pop_back_val();
-    auto offsetIt = offsetByValue.find(value);
-    std::optional<int64_t> exactOffset =
-        offsetIt == offsetByValue.end() ? std::nullopt : offsetIt->second;
-    auto originIt = originByValue.find(value);
-    std::optional<int64_t> originOffset =
-        originIt == originByValue.end() ? std::nullopt : originIt->second;
-    std::optional<int64_t> escapeOffset =
-        exactOffset ? exactOffset : originOffset;
-    for (llvm::User *user : value->users()) {
-      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-        } else {
-          enqueueDerived(cast, exactOffset, originOffset);
-        }
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-        } else {
-          enqueueDerived(cast, exactOffset, originOffset);
-        }
-        continue;
-      }
-      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-        if (gep->getPointerOperand() != value) {
-          recordEscape(std::nullopt);
-          continue;
-        }
-        std::optional<int64_t> newOffset;
-        if (exactOffset) {
-          llvm::APInt apOff(DL.getIndexSizeInBits(
-                                gep->getPointerAddressSpace()),
-                            0);
-          if (gep->accumulateConstantOffset(DL, apOff) &&
-              apOff.getBitWidth() <= 64) {
-            newOffset = addOffset(exactOffset, apOff.getSExtValue());
-          }
-        }
-        enqueueDerived(gep, newOffset, newOffset);
-        continue;
-      }
-      if (llvm::isa<llvm::ICmpInst>(user)) {
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-        } else {
-          enqueueDerived(cast, exactOffset, originOffset);
-        }
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-        } else {
-          enqueueDerived(cast, exactOffset, originOffset);
-        }
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-        } else {
-          enqueueDerived(cast, exactOffset, originOffset);
-        }
-        continue;
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(user)) {
-        if (cast->getOperand(0) != value) {
-          recordEscape(std::nullopt);
-          continue;
-        }
-        unsigned destBits = 0;
-        if (auto *destInt =
-                llvm::dyn_cast<llvm::IntegerType>(cast->getType())) {
-          destBits = destInt->getBitWidth();
-        }
-        unsigned pointerBits = DL.getIndexSizeInBits(0);
-        enqueueDerived(cast,
-                       destBits == pointerBits ? exactOffset : std::nullopt,
-                       originOffset);
-        continue;
-      }
-      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
-        bool valueIsOp0 = binary->getOperand(0) == value;
-        bool valueIsOp1 = binary->getOperand(1) == value;
-        llvm::Value *other = nullptr;
-        if (valueIsOp0 && !valueIsOp1) {
-          other = binary->getOperand(1);
-        } else if (valueIsOp1 && !valueIsOp0) {
-          other = binary->getOperand(0);
-        }
-        int64_t constVal = 0;
-        if (!constOffsetOf(other, constVal)) {
-          // 同源分段的 Or 重组只保留来源，不记未知逃逸；其余非常量
-          // 混合视为未知偏移逃逸。
-          auto otherOriginIt =
-              other != nullptr ? originByValue.find(other)
-                               : originByValue.end();
-          if (binary->getOpcode() == llvm::Instruction::Or &&
-               otherOriginIt != originByValue.end() &&
-               otherOriginIt->second.has_value() &&
-               originOffset.has_value() &&
-               *otherOriginIt->second == *originOffset) {
-            enqueueDerived(binary, std::nullopt, originOffset);
-          } else {
-            recordEscape(std::nullopt);
-          }
-          continue;
-        }
-        if (binary->getOpcode() == llvm::Instruction::Add) {
-          std::optional<int64_t> newExact = addOffset(exactOffset, constVal);
-          enqueueDerived(binary, newExact, newExact);
-        } else if (binary->getOpcode() == llvm::Instruction::Sub) {
-          if (valueIsOp0 &&
-              constVal != std::numeric_limits<int64_t>::min()) {
-            std::optional<int64_t> newExact =
-                addOffset(exactOffset, -constVal);
-            enqueueDerived(binary, newExact, newExact);
-          } else {
-            enqueueDerived(binary, std::nullopt, std::nullopt);
-          }
-        } else if (binary->getOpcode() == llvm::Instruction::Or) {
-          enqueueDerived(binary, std::nullopt, originOffset);
-        } else if (binary->getOpcode() == llvm::Instruction::LShr ||
-                   binary->getOpcode() == llvm::Instruction::Shl ||
-                   binary->getOpcode() == llvm::Instruction::And) {
-          // 常量移位/掩码等位切片操作本身是逃逸点，按来源偏移记录，并把
-          // 来源继续传给分段派生值。
-          recordEscape(escapeOffset);
-          enqueueDerived(binary, std::nullopt, originOffset);
-        } else {
-          // 其余算术/位运算（如 Mul/UDiv/SDiv/Xor）：结果与来源帧无
-          // 可靠偏移关系，按未知偏移逃逸且不传播 originOffset。
-          recordEscape(std::nullopt);
-          enqueueDerived(binary, std::nullopt, std::nullopt);
-        }
-        continue;
-      }
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-        if (load->getPointerOperand() != value) {
-          recordEscape(std::nullopt);
-        } else if (!exactOffset) {
-          unboundedEscape = true;
-        }
-        continue;
-      }
-      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
-        if (store->getPointerOperand() == value &&
-            store->getValueOperand() != value) {
-          if (!exactOffset) {
-            unboundedEscape = true;
-          }
-        } else {
-          recordEscape(escapeOffset);
-        }
-        continue;
-      }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            ((callee->getName() == "notdec.register.native_frame.keep" &&
-              llvm::is_contained(call->args(), value)) ||
-             isNativeCallsiteSpName(callee->getName()))) {
-          continue;
-        }
-        if (call->getCalledOperand() == value) {
-          recordEscape(std::nullopt);
-        } else {
-          recordEscape(escapeOffset);
-        }
-        continue;
-      }
-      if (llvm::isa<llvm::PHINode>(user) ||
-          llvm::isa<llvm::SelectInst>(user) ||
-          llvm::isa<llvm::FreezeInst>(user) ||
-          llvm::isa<llvm::ReturnInst>(user)) {
-        recordEscape(escapeOffset);
-      } else {
-        recordEscape(std::nullopt);
-      }
-    }
-  }
-
-  info.Escapes = hasEscape;
-  if (hasEscape && !unboundedEscape && minEscapedOffset &&
-      *minEscapedOffset > 0) {
-    info.HasSafeLowBound = true;
-    info.SafeLowBound = *minEscapedOffset;
-  }
-  return info;
+  return ::notdec::bin2llvm::computeNativeFrameEscapeInfo(frame, DL);
 }
 
 bool nativeFrameObjectEscapes(llvm::Function &function) {
   for (llvm::Instruction &instruction : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-    if (alloca == nullptr || !alloca->hasName() ||
-        !(alloca->getName().starts_with("notdec_stack.native") ||
-          alloca->getName().starts_with("notdec_stack.shadow"))) {
+    if (alloca == nullptr ||
+        !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                             /*includeShadow=*/true)) {
       continue;
     }
     if (nativeFrameEscapes(*alloca)) {
@@ -463,70 +80,7 @@ bool loadOnlyFeedsPreservedExit(llvm::LoadInst &load,
 
 bool collectDerivedFrameAllocas(
     const llvm::Value *ptr, llvm::SmallVectorImpl<llvm::AllocaInst *> &out) {
-  constexpr unsigned kMaxNodes = 64;
-  if (ptr == nullptr) {
-    return true;
-  }
-  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
-  llvm::SmallVector<const llvm::Value *, 16> worklist;
-  worklist.push_back(ptr);
-  auto enqueue = [&](const llvm::Value *operand) {
-    if (operand != nullptr) {
-      worklist.push_back(operand);
-    }
-  };
-  while (!worklist.empty()) {
-    const llvm::Value *value = worklist.pop_back_val();
-    if (!visited.insert(value).second) {
-      continue;
-    }
-    if (visited.size() > kMaxNodes) {
-      return false;
-    }
-    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
-      out.push_back(const_cast<llvm::AllocaInst *>(alloca));
-      continue;
-    }
-    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
-      enqueue(gep->getPointerOperand());
-      continue;
-    }
-    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-      for (const llvm::Use &use : phi->operands()) {
-        enqueue(use.get());
-      }
-      continue;
-    }
-    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      enqueue(select->getCondition());
-      enqueue(select->getTrueValue());
-      enqueue(select->getFalseValue());
-      continue;
-    }
-    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
-      enqueue(freeze->getOperand(0));
-      continue;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-      // 覆盖 BitCast/AddrSpaceCast/PtrToInt/IntToPtr/ZExt/SExt/Trunc 等。
-      enqueue(cast->getOperand(0));
-      continue;
-    }
-    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-      // 整数地址算术（Add/Sub/And/Or/Shl/LShr 等）都按双向可达保守回溯。
-      enqueue(binary->getOperand(0));
-      enqueue(binary->getOperand(1));
-      continue;
-    }
-    if (auto *constant = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
-      // 常量表达式同样可能承载 GEP/cast/地址算术派生的指针或整数。
-      for (const llvm::Use &use : constant->operands()) {
-        enqueue(use.get());
-      }
-      continue;
-    }
-  }
-  return true;
+  return ::notdec::bin2llvm::collectDerivedNativeFrameAllocas(ptr, out);
 }
 
 } // namespace demand_detail
@@ -694,10 +248,7 @@ void DemandAnalyzer::indexLoadAccess(llvm::LoadInst &load,
       if (function != nullptr) {
         for (llvm::Instruction &instruction : llvm::instructions(*function)) {
           auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-          if (alloca != nullptr && alloca->hasName() &&
-              (alloca->getName().starts_with("notdec_stack.native") ||
-               alloca->getName().starts_with("notdec_stack.shadow") ||
-               alloca->getName().starts_with("notdec_stack.aligned"))) {
+          if (alloca != nullptr && isNativeStackAlloca(*alloca)) {
             FrameAccessIndexes[alloca].HasUnresolvedLoad = true;
             touchedBases.insert(alloca);
           }
@@ -1392,9 +943,9 @@ void DemandAnalyzer::indexFrameAccesses() {
     std::vector<llvm::AllocaInst *> frames;
     for (llvm::Instruction &instruction : llvm::instructions(function)) {
       auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-      if (alloca != nullptr && alloca->hasName() &&
-          (alloca->getName().starts_with("notdec_stack.native") ||
-           alloca->getName().starts_with("notdec_stack.shadow"))) {
+      if (alloca != nullptr &&
+          isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                              /*includeShadow=*/true)) {
         frames.push_back(alloca);
       }
     }
