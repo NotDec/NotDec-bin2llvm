@@ -3091,9 +3091,10 @@ private:
     if (proto != nullptr && proto->NoReturn) {
       return true;
     }
-    // `error`/`error_at_line` 只有在 status(@RDI) 为非零常量时才 noreturn：
-    // status == 0 时会正常返回。只在同基本块内反向找最近一次 @RDI 写，
-    // 遇到非 lifter helper 调用、块首或无法解析的 @RDI 写就保守放弃。
+    // `error`/`error_at_line` 只有在 status(@RDI) 的低 32 位（C `int`）为非零
+    // 常量时才 noreturn：低 32 位为 0 时会正常返回（即使高 32 位非零）。
+    // 只在同基本块内反向找最近一次 @RDI 写，遇到非 lifter helper 调用、块首
+    // 或无法解析的 @RDI 写就保守放弃。
     if (callee->getName() != "error" &&
         callee->getName() != "error_at_line") {
       return false;
@@ -3111,12 +3112,13 @@ private:
           if (parsed->Global != nullptr &&
               isRegisterGlobal(parsed->Global) &&
               registerNameOf(parsed->Global) == "RDI") {
-            if (parsed->BitOffset != 0) {
+            if (parsed->BitOffset != 0 || parsed->WriteWidth < 32) {
               return false;
             }
             auto *constant =
                 llvm::dyn_cast<llvm::ConstantInt>(parsed->Value);
-            return constant != nullptr && !constant->isZero();
+            return constant != nullptr &&
+                   (constant->getZExtValue() & 0xffffffffULL) != 0;
           }
           continue;
         }
@@ -3137,7 +3139,8 @@ private:
             registerNameOf(store->getPointerOperand()) == "RDI") {
           auto *constant =
               llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
-          return constant != nullptr && !constant->isZero();
+          return constant != nullptr &&
+                 (constant->getZExtValue() & 0xffffffffULL) != 0;
         }
         continue;
       }
@@ -3157,6 +3160,32 @@ private:
       }
     }
     return false;
+  }
+
+  // 不可恢复中止 / 立即退出类外部调用白名单：调用后不返回、不栈展开、不跨
+  // 帧跳转，也不执行用户 atexit / C++ 析构 / error_print_progname 回调；
+  // 标准 SysV x86-64 ABI 下这些函数也不以 callee-saved 寄存器传参。用于
+  // callee-saved pop 死值判定：仅当所有前向路径先本地全宽覆写该寄存器，或
+  // 终结于这类调用时，才允许把该 pop 视为死回收。该中止截断模型与
+  // NativeStackCanaryCleanup 及 truncateKnownAndDerivedNoReturnCalls 的既有
+  // 模型一致。`exit`/`quick_exit` 会运行用户 atexit/析构回调，
+  // `err`/`errx`/`verr`/`verrx`/`error`/`error_at_line` 可能调用用户
+  // error_print_progname 回调，`_Unwind_Resume`/`__cxa_*`/`longjmp` 会栈展开
+  // 或跨帧恢复，均不放行。全部条目都必须在
+  // defaultNativeExternalPrototypes() 中带 `NoReturn=true` 原型。
+  bool isTerminatingNoReturnExternalCall(const llvm::CallBase &call) const {
+    if (!isKnownNoReturnExternalCall(call)) {
+      return false;
+    }
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr || !callee->isDeclaration() ||
+        isNonStandardAbiStubName(callee->getName())) {
+      return false;
+    }
+    llvm::StringRef name = callee->getName();
+    return name == "__stack_chk_fail" || name == "abort" ||
+           name == "_exit" || name == "__assert_fail" ||
+           name == "__assert_perror_fail" || name == "__assert";
   }
 
   // 确定不读栈实参的调用：内部函数 D 已知为 0，或已知原型非变参外部
@@ -3293,7 +3322,7 @@ private:
     ForwardLayoutOptions()
         : InitialDelta(-8), PadLow(-8), PadHigh(0), IsFp80Pair(false),
           RequireKnownCalleeD(false), TrustedReclaimLoads(nullptr),
-          IgnoredReads(nullptr) {}
+          RejectedReclaimLoads(nullptr), IgnoredReads(nullptr) {}
     int64_t InitialDelta;
     int64_t PadLow;
     int64_t PadHigh;
@@ -3304,6 +3333,9 @@ private:
     // 共归纳不动点中已收集、待确认的回收 pop load：临时信任其死值，
     // 最终由不动点收缩保证（见 identifyClobberedCallsitePads）。
     const llvm::SmallPtrSetImpl<llvm::LoadInst *> *TrustedReclaimLoads;
+    // 被 badOffsets / PrologueSaveSlots 过滤掉的 pop load：禁止在
+    // isDeadPadReclaim 中经本地覆写/终止路径回退重新放行。
+    const llvm::SmallPtrSetImpl<llvm::LoadInst *> *RejectedReclaimLoads;
     const llvm::SmallPtrSetImpl<const llvm::LoadInst *> *IgnoredReads;
   };
 
@@ -3432,21 +3464,25 @@ private:
             // 已知的内部函数（或带调用点提示钉死 D 的调用），且栈实参
             // 字节数与当前 outgoing 区布局逐字节对齐。
             bool calleeMatches = false;
+            bool exactInternalCallee = false;
             if (callee != nullptr && !callee->isDeclaration()) {
               auto found = CalleeInfo.find(callee);
-              if (found != CalleeInfo.end()) {
+              if (found != CalleeInfo.end() &&
+                  found->second.ExactUpperBound) {
+                exactInternalCallee = true;
                 const CalleeStackInfo &info = found->second;
                 calleeMatches =
-                    info.Known && !info.Variadic && !info.Escaped &&
-                    !info.Incomplete && info.Bytes % 16 == 8 &&
+                    info.Bytes % 16 == 8 &&
                     info.Bytes ==
                         static_cast<uint64_t>(-currentDelta - 8);
               }
             }
-            if (!calleeMatches) {
-              // 调用点提示给出精确 D（含变参调用点）：D 必须是 8 字节
-              // 对齐补位形状且与当前 outgoing 区布局精确相等，
-              // 否则不匹配、保守拒绝，绝不误删真实栈实参。
+            if (!exactInternalCallee) {
+              // 仅对未证 ExactUpperBound 的调用（外部/间接/变参/逃逸/不完整）
+              // 查询调用点提示；已证精确的内部 callee 以静态 info.Bytes 为准，
+              // 冲突 hint 不能静默覆盖静态精确值。提示给出的 D 必须是 8 字节
+              // 对齐补位形状且与当前 outgoing 区布局精确相等，否则不匹配、
+              // 保守拒绝，绝不误删真实栈实参。
               if (std::optional<uint64_t> hintD =
                       hintedCallsiteStackBytes(*call, Options)) {
                 calleeMatches =
@@ -3636,6 +3672,10 @@ private:
       llvm::LoadInst &load,
       llvm::SmallPtrSetImpl<llvm::LoadInst *> &verified,
       const ForwardLayoutOptions &options = ForwardLayoutOptions()) {
+    if (options.RejectedReclaimLoads != nullptr &&
+        options.RejectedReclaimLoads->count(&load) != 0) {
+      return false;
+    }
     if (load.isVolatile() || load.isAtomic() || !load.hasOneUse() ||
         !load.getType()->isIntegerTy(64)) {
       return false;
@@ -3682,6 +3722,15 @@ private:
     }
     const bool requireLocalOverwriteOnly =
         CalleeSaved.count(popRegister) != 0;
+    // callee-saved pop 在 clobbered 候选校验里只能凭已被收集进
+    // TrustedReclaimLoads 的回收 load 放行；否则 badOffsets/PrologueSaveSlots
+    // 逐掉的 pop 会被本地覆写或终止路径回退重新放行（如 push %rbx / pop %rbx
+    // 同槽的真实保存恢复）。
+    if (requireLocalOverwriteOnly &&
+        options.TrustedReclaimLoads != nullptr &&
+        options.TrustedReclaimLoads->count(&load) == 0) {
+      return false;
+    }
     if (!isRegisterDeadAfter(*store, popRegister, options.IgnoredReads,
                              requireLocalOverwriteOnly)) {
       return false;
@@ -3973,6 +4022,12 @@ private:
             continue;
           }
           if (RequireLocalOverwriteOnly) {
+            if (isTerminatingNoReturnExternalCall(*call) &&
+                CalleeSaved.count(registerName.str()) != 0 &&
+                gpArgIndex(registerName) < 0) {
+              terminatedPath = true;
+              break;
+            }
             return false;
           }
           if (calledFn != nullptr &&
@@ -4222,12 +4277,15 @@ private:
   bool validateClobberedPushCandidate(
       CandPush &cand,
       const llvm::SmallPtrSet<llvm::LoadInst *, 32> &trustedLoads,
-      const llvm::SmallPtrSetImpl<const llvm::LoadInst *> *ignoredReads) {
+      const llvm::SmallPtrSetImpl<const llvm::LoadInst *> *ignoredReads,
+      const llvm::SmallPtrSetImpl<llvm::LoadInst *> *rejectedLoads =
+          nullptr) {
     ValueDeltaMap shifted = cand.Shifted;
     llvm::SmallPtrSet<llvm::LoadInst *, 8> verified;
     ForwardLayoutOptions options;
     options.RequireKnownCalleeD = cand.RequireKnownCalleeD;
     options.TrustedReclaimLoads = &trustedLoads;
+    options.RejectedReclaimLoads = rejectedLoads;
     options.IgnoredReads = ignoredReads;
     if (!validateForwardLayout(*cand.Store, shifted, verified, options)) {
       return false;
@@ -4293,6 +4351,7 @@ private:
       int64_t currentDelta, llvm::StoreInst *lastSPStore,
       std::optional<int64_t> lastSPStep, bool lastSPStoreCanPad,
       const llvm::SmallPtrSet<llvm::LoadInst *, 32> &trustedLoads,
+      const llvm::SmallPtrSetImpl<llvm::LoadInst *> *rejectedLoads,
       std::vector<CandPush> &out) {
     if (PadPushSet.count(&store) != 0 ||
         CallsitePadPushes.count(&store) != 0 ||
@@ -4357,7 +4416,8 @@ private:
     // 走 clobber 路径。
     {
       cand.RequireKnownCalleeD = true;
-      if (validateClobberedPushCandidate(cand, trustedLoads, nullptr) &&
+      if (validateClobberedPushCandidate(cand, trustedLoads, nullptr,
+                                         rejectedLoads) &&
           knownDHitAllowsPadStore(store)) {
         out.push_back(cand);
         return true;
@@ -4367,7 +4427,8 @@ private:
     if (!isClobberCandidateForPush(registerName)) {
       return false;
     }
-    if (!validateClobberedPushCandidate(cand, trustedLoads, nullptr)) {
+    if (!validateClobberedPushCandidate(cand, trustedLoads, nullptr,
+                                        rejectedLoads)) {
       return false;
     }
     out.push_back(cand);
@@ -4945,7 +5006,9 @@ private:
   // 对标准外部调用 C 前向收集紧邻的 outgoing 回收 pop 序列，再做前置
   // outgoing 区校验与逐 pop 过滤，合格者加入候选。
   void collectClobberedPopsForCall(llvm::CallBase &call,
-                                   std::vector<CandPop> &out) {
+                                   std::vector<CandPop> &out,
+                                   llvm::SmallPtrSetImpl<llvm::LoadInst *>
+                                       &rejectedLoads) {
     ValueDeltaMap deltas;
     int64_t currentDelta = 0;
     llvm::Instruction *inst = call.getNextNode();
@@ -5093,13 +5156,18 @@ private:
       return;
     }
     for (const CandPop &pop : pops) {
-      if (!isClobberEligibleRegister(pop.Register) ||
-          badOffsets.count(pop.Offset) != 0) {
+      if (badOffsets.count(pop.Offset) != 0) {
+        rejectedLoads.insert(pop.Load);
         continue;
       }
       std::optional<NativeStackAddress> address =
           Addresses.addressForPointer(pop.Load->getPointerOperand());
       if (address && PrologueSaveSlots.count(slotKey(*address)) != 0) {
+        rejectedLoads.insert(pop.Load);
+        continue;
+      }
+      if (!isClobberEligibleRegister(pop.Register) &&
+          CalleeSaved.count(pop.Register) == 0) {
         continue;
       }
       bool duplicate = false;
@@ -5117,10 +5185,16 @@ private:
 
   void identifyClobberedCallsitePads() {
     std::vector<CandPop> candPops;
+    llvm::SmallPtrSet<llvm::LoadInst *, 32> rejectedPopLoads;
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call != nullptr && isStandardExternalClobber(*call)) {
-        collectClobberedPopsForCall(*call, candPops);
+      if (call == nullptr) {
+        continue;
+      }
+      if (isStandardExternalClobber(*call) ||
+          (!isLifterHelper(*call) &&
+           hintedCallsiteStackBytes(*call, Options).has_value())) {
+        collectClobberedPopsForCall(*call, candPops, rejectedPopLoads);
       }
     }
     llvm::SmallPtrSet<llvm::LoadInst *, 32> candPopLoads;
@@ -5180,7 +5254,7 @@ private:
             collectClobberedPushCandidate(*store, deltas, *currentDelta,
                                           lastSPStore, lastSPStep,
                                           lastSPStoreCanPad, candPopLoads,
-                                          candPushes);
+                                          &rejectedPopLoads, candPushes);
           }
           continue;
         }
@@ -5210,8 +5284,10 @@ private:
       }
       std::vector<CandPop> nextPops;
       for (const CandPop &pop : activePops) {
+        const bool requireLocalOverwriteOnly =
+            CalleeSaved.count(pop.Register) != 0;
         if (isRegisterDeadAfter(*pop.RegStore, pop.Register,
-                                &ignoredReads)) {
+                                &ignoredReads, requireLocalOverwriteOnly)) {
           nextPops.push_back(pop);
         } else {
           changed = true;
@@ -5235,7 +5311,8 @@ private:
                                              &ignoredWrites);
         if (!pushOk ||
             !validateClobberedPushCandidate(push, activePopLoads,
-                                            &ignoredReads)) {
+                                            &ignoredReads,
+                                            &rejectedPopLoads)) {
           changed = true;
           continue;
         }
