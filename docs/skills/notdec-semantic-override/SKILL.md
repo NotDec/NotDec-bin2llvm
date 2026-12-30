@@ -64,20 +64,25 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 - **`semantic override hints:`（reads>0 且找到候选时才出现，优先处理）**：
   沿寄存器读的因果图（已建好的 provenance 图）追到能真正解释该读的调用点，而不是
   盲目取同块/同函数最近的变参调用；链路中途只到 `control`/`address`/`abi_return`/
-  `no_direct_caller`/`dead`/`cycle` 等 sink 的读不再伪造 `variadic_callsite` hint。
-  sink 含 `indirect`、或读直接流向间接调用实参时一并列出该间接调用点。两种行格式：
+  `no_direct_caller`/`dead`/`cycle` 等 sink 的读不再伪造 `variadic_callsite` hint，
+  且自动排除 lifter 内部伪声明（`notdec.*`/`llvm.*`/`notdec_native_*`/`notdec_pcode_*`）。
+  输出按 `reads` 降序排列，包含三类行格式（先符号级外部原型聚合，再调用点级候选）：
 
   ```text
+    external_prototype callee=av_tx_init callsites=4 reads=13 causal=store_before_call
     variadic_callsite caller=FUN_9563 block=bb_968b callee=__snprintf_chk occurrence=0 reads=4 func_occurrence=0 causal=store_before_call
     indirect_callsite caller=<FN> block=<基本块名> occurrence=0 reads=N func_occurrence=<k> causal=arg_flow
   ```
 
-  - `caller`/`block`/`callee`/`occurrence` 可原样抄进 hints 的 `callsites[]`
-    （`occurrence` 是**块内**同身份调用的 0 起序号）；`reads` 是该候选关联的读数（聚合后可能重复计同一读）。
-  - `func_occurrence=<k>`：该调用在 `caller` **全函数**范围内的同身份调用 0 起序号。
-    跨 stage 时最终 IR 的 `block` 可能因基本块合并/重命名而与起点快照不一致，此时用
-    `func_occurrence` 在起点快照中定位同一调用并核对真实 `block`（见 §4 的
-    `SNAPSHOT_BLOCK_DIFF` 与 `agent/evidence.md`），多调用点时不要靠猜。
+  - `external_prototype`：不在内建标准库原型表中的第三方/私有外部符号聚合（去重 `reads` 与
+    关联 `callsites` 数）。优先在 `external_prototypes` 中声明其原型（若该符号本身也是变参，
+    例如 `av_log`，再配合下方的 `variadic_callsite` 写各调用点的 `stack_arg_bytes`）。
+  - `caller`/`block`/`callee`/`occurrence`/`func_occurrence` 可原样抄进 hints 的 `callsites[]`
+    （`occurrence` 是**块内**同身份调用的 0 起序号，`func_occurrence` 是**全函数**同身份调用
+    0 起序号）；`reads` 是该候选关联的读数（聚合后可能重复计同一读）。
+  - 强烈建议在 `callsites[]` 中同时写入 `func_occurrence`：跨 stage 时最终 IR 的 `block` 可能因
+    基本块合并/重命名而与起点快照不一致，`notdec-native-llvm` 会用 `func_occurrence` 实现跨
+    stage 稳定锚定，避免触发 `unmatched callsite semantic hint` 告警。
   - `causal=arg_flow|store_before_call`：因果类型。`arg_flow` 表示读的值直接流向该
     变参/未知外部/内部变参/间接调用的实参终端；`store_before_call` 表示读到达该调用前
     的栈 `store`（如 `push %rdx` 补位/真实栈实参的写栈）终端，再由所在块向前找到最近的
@@ -131,6 +136,7 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 | `caller` / `callee` / `block` | 调用方函数名 / 被调方名（`indirect` 时可省）/ 基本块名，均取自 IR 或 audit hint |
 | `indirect` | bool，该调用点是间接调用 |
 | `occurrence` | 块内同身份调用的 0 起序号（audit hint 直接给出），缺省 0 |
+| `func_occurrence` | 可选，全函数范围内同身份调用的 0 起序号（audit hint 直接给出）；建议填写，跨 stage 基本块合并/重命名时用于稳定锚定 |
 | `stack_arg_bytes` | 该调用点栈实参区精确字节数 D，**非负且须为 8 的倍数**；写了则优先于下面的变参计数推导 |
 | `vararg_int_args` / `vararg_float_args` | 变参中整型 / 浮点实参个数（无符号）；未写 `stack_arg_bytes` 时工具按 SysV 推导 D（前提：原型是变参、无 `param_slots`、调用约定为 sysv/cdecl，固定 GP/XMM 数由原型 `params` 类型或 `fixed_args` 给出） |
 | `params` / `returns` | 该调用点的寄存器槽数组（格式同上） |
