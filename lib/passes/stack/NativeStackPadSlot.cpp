@@ -4163,71 +4163,129 @@ private:
     return true;
   }
 
-  // 反向有界 CFG 搜索：padStore 的值是否能不经同槽完整覆写到达 load。
-  // 任一路遇到 &padStore 即返回 true；某路遇到同槽 >=8B 的其它
-  // 非 volatile/非 atomic StoreInst 时该路截断；全部路径截断或抵达
-  // 无前驱入口块仍未见 padStore 则返回 false；超出上限保守返回 true。
+  // padStore 的值是否能不经同槽完整覆写到达 load：优先从 padStore
+  // 做前向有界精确搜索，超预算时回退既有的反向有界搜索。
+  // 前向有效路径遇到同槽 >=8B 的非 volatile/非 atomic StoreInst（含
+  // 循环回到块首后再次执行的 &padStore 自身）即截断；队列清空未见
+  // &load 则严格证明不可达；超块/指令预算时才回退反向搜索，反向在
+  // 预算内证明不可达返回 false，否则保守返回 true。
   bool canStoreReachLoadWithoutOverwrite(
       llvm::StoreInst &padStore, const NativeStackAddress &slot,
       llvm::LoadInst &load) {
+    enum class ReachResult { Reachable, Unreachable, BudgetExceeded };
     struct WorkItem {
       llvm::BasicBlock *Block = nullptr;
       llvm::Instruction *Stop = nullptr;
       bool FullBlock = false;
     };
-    std::vector<WorkItem> work;
-    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
-    work.push_back({load.getParent(), load.getPrevNode(), false});
     constexpr size_t MaxBlocks = 256;
     constexpr size_t MaxInsts = 32768;
-    size_t scanned = 0;
-    while (!work.empty()) {
-      WorkItem item = work.back();
-      work.pop_back();
-      if (item.Block == nullptr) {
-        return true;
+    auto isSameSlotFullOverwrite = [&](llvm::StoreInst *store) {
+      if (store == nullptr || store->isVolatile() || store->isAtomic()) {
+        return false;
       }
-      if (item.FullBlock) {
-        if (!visited.insert(item.Block).second) {
-          continue;
+      std::optional<NativeStackAddress> address =
+          Addresses.addressForPointer(store->getPointerOperand());
+      return address && *address == slot &&
+             storeSizeOf(store->getValueOperand()->getType()) >= 8;
+    };
+    auto forwardSearch = [&]() -> ReachResult {
+      std::vector<WorkItem> work;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+      work.push_back({padStore.getParent(), padStore.getNextNode(), false});
+      size_t scanned = 0;
+      while (!work.empty()) {
+        WorkItem item = work.back();
+        work.pop_back();
+        if (item.FullBlock) {
+          if (!visited.insert(item.Block).second) {
+            continue;
+          }
+          if (visited.size() > MaxBlocks) {
+            return ReachResult::BudgetExceeded;
+          }
         }
-        if (visited.size() > MaxBlocks) {
-          return true;
-        }
-      }
-      llvm::Instruction *inst =
-          item.FullBlock ? item.Block->getTerminator() : item.Stop;
-      bool blocked = false;
-      for (; inst != nullptr; inst = inst->getPrevNode()) {
-        if (++scanned > MaxInsts) {
-          return true;
-        }
-        if (inst == &padStore) {
-          return true;
-        }
-        auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
-        if (store != nullptr && store != &padStore && !store->isVolatile() &&
-            !store->isAtomic()) {
-          std::optional<NativeStackAddress> address =
-              Addresses.addressForPointer(store->getPointerOperand());
-          if (address && *address == slot &&
-              storeSizeOf(store->getValueOperand()->getType()) >= 8) {
+        llvm::Instruction *inst =
+            item.FullBlock ? &item.Block->front() : item.Stop;
+        bool blocked = false;
+        for (; inst != nullptr; inst = inst->getNextNode()) {
+          if (++scanned > MaxInsts) {
+            return ReachResult::BudgetExceeded;
+          }
+          if (inst == &load) {
+            return ReachResult::Reachable;
+          }
+          if (isSameSlotFullOverwrite(
+                  llvm::dyn_cast<llvm::StoreInst>(inst))) {
             blocked = true;
             break;
           }
         }
+        if (blocked) {
+          continue;
+        }
+        llvm::Instruction *terminator = item.Block->getTerminator();
+        for (unsigned successor = 0; successor < terminator->getNumSuccessors();
+             ++successor) {
+          work.push_back(
+              {terminator->getSuccessor(successor), nullptr, true});
+        }
       }
-      if (blocked) {
-        continue;
+      return ReachResult::Unreachable;
+    };
+    auto reverseSearch = [&]() -> ReachResult {
+      std::vector<WorkItem> work;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+      work.push_back({load.getParent(), load.getPrevNode(), false});
+      size_t scanned = 0;
+      while (!work.empty()) {
+        WorkItem item = work.back();
+        work.pop_back();
+        if (item.Block == nullptr) {
+          return ReachResult::Reachable;
+        }
+        if (item.FullBlock) {
+          if (!visited.insert(item.Block).second) {
+            continue;
+          }
+          if (visited.size() > MaxBlocks) {
+            return ReachResult::BudgetExceeded;
+          }
+        }
+        llvm::Instruction *inst =
+            item.FullBlock ? item.Block->getTerminator() : item.Stop;
+        bool blocked = false;
+        for (; inst != nullptr; inst = inst->getPrevNode()) {
+          if (++scanned > MaxInsts) {
+            return ReachResult::BudgetExceeded;
+          }
+          if (inst == &padStore) {
+            return ReachResult::Reachable;
+          }
+          if (isSameSlotFullOverwrite(
+                  llvm::dyn_cast<llvm::StoreInst>(inst)) &&
+              inst != &padStore) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) {
+          continue;
+        }
+        if (llvm::pred_empty(item.Block)) {
+          continue;
+        }
+        for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+          work.push_back({predecessor, nullptr, true});
+        }
       }
-      if (llvm::pred_empty(item.Block)) {
-        continue;
-      }
-      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
-        work.push_back({predecessor, nullptr, true});
-      }
+      return ReachResult::Unreachable;
+    };
+    ReachResult forward = forwardSearch();
+    if (forward != ReachResult::BudgetExceeded) {
+      return forward == ReachResult::Reachable;
     }
-    return false;
+    return reverseSearch() != ReachResult::Unreachable;
   }
 
   bool slotHasOnlyVerifiedReaders(

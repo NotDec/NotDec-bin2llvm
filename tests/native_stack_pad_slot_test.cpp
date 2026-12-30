@@ -7766,6 +7766,190 @@ void testExactUpperBoundInternalCalleeIgnoresConflictingHint() {
         "exact-callee hint-conflict module verifies after the pass");
 }
 
+// 正例：>270 块的大 CFG 中部有一条同槽未验证 load，补位 push %r10
+// 位于独立错误出口分支（2-3 块即到达 ret / __stack_chk_fail），与中部
+// load 无前向路径。反向搜索从 load 回溯会超过 256 块预算，前向搜索只需
+// 扫描错误出口分支即可严格证明不可达，从而消除 push %r10 与 pop %rbx。
+void testLargeCfgExitPadEliminatedByForwardSearch() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-large-cfg-forward-exit", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *avLog = declareExternalVoid(module, "av_log");
+  llvm::Function *stackChkFail =
+      declareExternalVoid(module, "__stack_chk_fail");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0),
+      "large_cfg_load_sink");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage,
+      "large_cfg_forward_exit_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *errorEntry =
+      llvm::BasicBlock::Create(context, "error_entry", caller);
+  llvm::BasicBlock *errorEpilogue =
+      llvm::BasicBlock::Create(context, "error_epilogue", caller);
+  llvm::BasicBlock *errorFail =
+      llvm::BasicBlock::Create(context, "error_fail", caller);
+  llvm::BasicBlock *errorRet =
+      llvm::BasicBlock::Create(context, "error_ret", caller);
+  llvm::BasicBlock *mainFirst =
+      llvm::BasicBlock::Create(context, "main_0", caller);
+  llvm::BasicBlock *mainRet =
+      llvm::BasicBlock::Create(context, "main_ret", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCondBr(builder.getInt1(false), errorEntry, mainFirst);
+
+  builder.SetInsertPoint(errorEntry);
+  pushRegister(builder, rsp, r10);
+  pushRegister(builder, rsp, rbp);
+  builder.CreateCall(avLog);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  builder.CreateCondBr(builder.getInt1(false), errorEpilogue, errorFail);
+
+  builder.SetInsertPoint(errorEpilogue);
+  builder.CreateStore(builder.getInt64(1), rbx);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(errorFail);
+  builder.CreateCall(stackChkFail);
+  builder.CreateBr(errorRet);
+
+  builder.SetInsertPoint(errorRet);
+  builder.CreateRetVoid();
+
+  constexpr unsigned MainBlocks = 560;
+  constexpr unsigned MidBlock = MainBlocks / 2;
+  llvm::BasicBlock *current = mainFirst;
+  for (unsigned index = 0; index < MainBlocks; ++index) {
+    builder.SetInsertPoint(current);
+    if (index == MidBlock) {
+      llvm::Value *sp = builder.CreateLoad(builder.getInt64Ty(), rsp);
+      llvm::Value *slot = builder.CreateAdd(sp, builder.getInt64(-8));
+      llvm::Value *pointer =
+          builder.CreateIntToPtr(slot, llvm::PointerType::get(context, 0));
+      llvm::Value *loaded =
+          builder.CreateLoad(builder.getInt64Ty(), pointer);
+      builder.CreateStore(loaded, sink);
+    }
+    llvm::BasicBlock *next =
+        index + 1 == MainBlocks
+            ? mainRet
+            : llvm::BasicBlock::Create(
+                  context, "main_" + std::to_string(index + 1), caller);
+    builder.CreateBr(next);
+    current = next;
+  }
+  builder.SetInsertPoint(mainRet);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "large-cfg forward-exit module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "large_cfg_forward_exit_caller";
+  hint.Callee = "av_log";
+  hint.Block = "error_entry";
+  hint.Occurrence = 0;
+  hint.StackArgBytes = 8;
+  options.CallsiteHints = {hint};
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "forward search proves mid-CFG load unreachable from error exit pad");
+  check(countLoadsOf(*caller, r10) == 0,
+        "large-cfg pad push %r10 register read removed");
+  check(countLoadsOf(*caller, rbp) == 1,
+        "large-cfg real stack arg push %rbp kept");
+  check(countStoresTo(*caller, rbx) == 1,
+        "large-cfg pop %rbx store removed, local overwrite kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "large-cfg forward-exit module verifies after the pass");
+}
+
+// 负例：循环块首有同槽未验证 load，块尾补位 push %r10 后经调用/回收
+// 回跳块首，中间无同槽完整覆写。前向搜索回到块首必须命中该 load 并
+// 保守保留 padStore，绝不能因把初始块预先标 visited 而漏掉回边误删。
+void testLoopBackedgeSameSlotLoadKeepsPad() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-loop-backedge-same-slot-load", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *avLog = declareExternalVoid(module, "av_log");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0),
+      "loop_backedge_load_sink");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage,
+      "loop_backedge_same_slot_pad", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", caller);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  llvm::Value *sp = builder.CreateLoad(builder.getInt64Ty(), rsp);
+  llvm::Value *slot = builder.CreateAdd(sp, builder.getInt64(-8));
+  llvm::Value *pointer =
+      builder.CreateIntToPtr(slot, llvm::PointerType::get(context, 0));
+  llvm::Value *loaded = builder.CreateLoad(builder.getInt64Ty(), pointer);
+  builder.CreateStore(loaded, sink);
+  pushRegister(builder, rsp, r10);
+  pushRegister(builder, rsp, rbp);
+  builder.CreateCall(avLog);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  builder.CreateStore(builder.getInt64(1), rbx);
+  builder.CreateCondBr(builder.getInt1(false), loop, exit);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "loop-backedge same-slot-load module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "loop_backedge_same_slot_pad";
+  hint.Callee = "av_log";
+  hint.Block = "loop";
+  hint.Occurrence = 0;
+  hint.StackArgBytes = 8;
+  options.CallsiteHints = {hint};
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "forward search follows loop backedge to block-head same-slot load");
+  check(countLoadsOf(*caller, r10) == 1,
+        "loop-backedge pad push %r10 register read kept conservatively");
+  check(countLoadsOf(*caller, rbp) == 1,
+        "loop-backedge real stack arg push %rbp kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "loop-backedge same-slot-load module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -7899,6 +8083,8 @@ int main() {
   testNonEntryCalleeSavedSameRegPushPopKeptByBadOffsets();
   testCalleeSavedPopMixedOverwriteAndDirectRetKept();
   testExactUpperBoundInternalCalleeIgnoresConflictingHint();
+  testLargeCfgExitPadEliminatedByForwardSearch();
+  testLoopBackedgeSameSlotLoadKeepsPad();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
