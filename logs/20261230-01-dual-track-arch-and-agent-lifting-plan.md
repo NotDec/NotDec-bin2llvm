@@ -103,4 +103,60 @@
 
 ---
 
-## 4. 执行与验收记录（持续补充）
+## 4. 执行与验收记录（2026-12-30）
+
+全部改动均遵循“独立 worktree → `dsh` 执行 → Reviewer 二次审计与独立复测 → 独立只读 `dsh` 复审（收口至 0 Blocker / 0 Major）→ `worktrees/MERGE-LOCK` 线性快进合流 → 释放 worktree”闭环，主工作区保持干净（仅留既有未提交的 `Prompts.md` 与 `oom`）。
+
+### 4.1 边界收口与待决策项重分类
+
+- **`db0bdf7`** (`docs: formalize static analysis vs agent semantic override boundary`)：单独提交 `AGENTS.md` 中的静态分析与 Agent 语义交互硬性分工边界。
+- **`55d9c3a`** (`docs(logs): plan dual-track architecture refactoring and agent interactive lifting`)：建档双轨路线规划，并将 `worktrees/messages.md` 原 4 项提案按新分工重分类归档（提案 1/3/4b/4c 归属 Agent 交互闭环，提案 4a 并入线 A 架构重构 Cut 1A，提案 2 静态软拦截继续暂缓）。
+
+### 4.2 线 B（Agent 交互式 Lifting）— Cut 2A + Cut 2B + 端到端实测闭环
+
+1. **工具侧基础设施（`650e64c` + `3f209e8`）**：
+   - 文件：`include/notdec-bin2llvm/abi/NativeExternalPrototype.h`、`include/notdec-bin2llvm/core/NativePipelineSpec.h`、`lib/core/NativePipelineSpec.cpp`、`lib/passes/stack/NativeStackPadSlot.cpp`、`lib/passes/register/{NativeLocalRegisterSSA,NativeRegisterDemandAnalysis,RegisterInterfaceCleanup,RegisterReadProvenance}.cpp`、`lib/passes/register/{RegisterDemandInternal,RegisterInterfaceRewriteInternal}.h`、3 个单测文件与 `docs/skills/notdec-semantic-override/SKILL.md`（13 个代码/测试文件 `+843/-604`，净消除 4 处 `findCallsiteHint` / 3 处 `warnUnmatchedCallsiteHints` 重复实现）。
+   - 核心能力：`NativeCallsiteHint` 新增 `func_occurrence` 跨 stage 稳定锚定（`readUnsigned`/`readOptionalUnsigned` 校验 `<= UINT_MAX`；当 `block` 与 `func_occurrence` 冲突时优先 `func_occurrence` 防止同名块复用错配）；`RegisterReadProvenance` 新增符号级去重 `external_prototype` 根因聚合与按 `reads` 降序排序，并经独立只读复审收口 Major #1——统一排除 lifter 内部伪声明 `notdec.`/`llvm.`/`notdec_native_`/`notdec_pcode_`。
+   - 验收：6 个受影响单测二进制（`native_pipeline_config_test`、`native_register_read_provenance_test`、`native_stack_pad_slot_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_interface_test`）6/6 独立复跑通过。
+
+2. **Bench 侧脚本升级（非 git 目录 `/sn640/NotDec-bin2llvm-Bench/scripts/`）**：
+   - 修改文件：`run_agent_override.py`（1008 → 1145 行）、`agent_evidence.py`（900 → 1152 行）、`verify_agent_hints.py`（274 → 288 行）；经 `py_compile` 与实测抽检通过。
+   - 核心能力：新增 `--suite {auto,coreutils,bench2-large}` 与 `--reuse-snapshot`；`agent_evidence.py` 解析并优先展示 `external_prototype` 根因簇、提示 `func_occurrence` 稳定锚定，对大二进制（>2 MiB）改用 `llvm-extract` 按需抽取 hinted callers + `readelf -S` 直接读取 ELF `.rodata` + 窗口化 `objdump`（`tmux` 约 1.0s、`ffmpeg-libavformat` 约 1.7s 完成证据包生成）；`verify_agent_hints.py` 改为流式扫描大 IR。
+
+3. **`bench2-large/ffmpeg-libavformat` 端到端 Agent 交互式 lifting 实跑验收**：
+   - 命令：`HEAVY_MEMORY_MAX=10G HEAVY_MEMORY_HIGH=8G /sn640/run-heavy.sh python3 /sn640/NotDec-bin2llvm-Bench/scripts/run_agent_override.py --run-id latest-bench2large --suite bench2-large --cases ffmpeg-libavformat --reuse-snapshot --jobs 1`
+   - 产物：`/sn640/NotDec-bin2llvm-Bench/runs/latest-bench2large/cases/bench2-large/ffmpeg-libavformat/agent/{semantic-hints.json,status.json,audit.txt,out.ll,rerun.log}`
+   - 实测结果：**`baseline_reads = 89 → agent_reads = 43`（`-46` / `-51.7%`）**、**`verify_ok = true`**（LLVM 22 `llvm-as` + `opt -passes=verify` + `metrics.json` 全过）、**`unmatched_hints = 0`**、`dsh_reason = completed`（11 条 `external_prototypes` + 5 条含 `func_occurrence` 的 `callsites[]` + 2 条 `functions[]`；`R8`/`R9`/`RAX`/`RCX`/`RDX`/`RSI`/`indirect`/`av_malloc`/`amqp_*` 全部清零）。
+   - **反向暴露的高价值静态线索（供下轮线 A 推进）**：即使 Agent 已在 `FUN_100090` `bb_1031df`（`func_occurrence=34`）准确给出 `av_log` 的 `stack_arg_bytes=8`，其 17 条 `R10` 读仍未消除，原因在于调用后对齐补位槽被 `pop` 到后续再被覆盖/消费链未识别为可安全清理的补位（`NativeStackPadSlot` 活跃 `pop` 补位处理限制）。
+
+### 4.3 线 A（架构重构）— Cut 1A（`.cold` 分离块函数边界恢复）
+
+- **提交**：**`3030aa4`** (`fix(discovery): keep cold FDE fragments with cross-block/return flow folded in owner`)
+- **文件**：`lib/discovery/NativeGtirbFacts.cpp`、`lib/discovery/NativeX86Facts.cpp`、`tests/native_analysis_facts_test.cpp`（3 文件 `+1718/-95`）。
+- **两轮独立只读复审收口**：首轮复审精准捕获 1 个 Blocker（`importGtirb` 原先在 `importCfgEdges` 之前先调用第一次 split，导致 Phase 1 守卫在真实 GTIRB 导入时序空跑）与 4 个 Major（`A<B<C` 链式折叠顺序依赖、重叠块 `regionContaining` 漏判、条件跳入入口/冷块跳回 owner 入口未守卫、fallback `TailFlowTargets` 绕过校验）及值拷贝替代原始 `const NativeXref *` 指针；全部收口后二轮只读复审结论 **0 Blocker / 0 Major**。
+- **验收结果**：
+  1. `native_analysis_facts_test` 100% 通过；`O2/dir`（`0xf600`/`0xf780`）真跨 FDE 尾调用保持独立。
+  2. **`vim` 全量端到端重 lift（`/tmp/notdec-native-llvm-3030aa4`）**：
+     - **`declare @notdec_native_*`：`515 → 0`**（100% 清零，175 个误切 `.cold` 分片全部准确折回所属热函数，`FUN_2954b0` 完整吸收 `0x4db66..0x4dc3b` 全部 15 块及双向边）；
+     - **残留寄存器读：`109 → 48`（`-61` / `-56.0%`）**，其中 **`RDX`：`62 → 0`**、`control`：`51 → 2`、`external`：`50 → 1`、`unknown = 0`、LLVM 22 `llvm-as` + `opt -passes=verify` 通过。
+  3. **`php-ffi` 全量端到端重 lift**：**`declare @notdec_native_*`：`42 → 0`**（100% 清零）、`reads = 3`、Verify OK。
+
+### 4.4 全量 `clang22` 428 语义护栏与 `alive2_cache` 性能缺陷修复
+
+1. **全量 `clang22` 428 验收（`20261230-3030aa4-clang22-all428-lift`）**：
+   - 使用 `/tmp/notdec-native-llvm-3030aa4` 跑完全部 428/428 `clang22` coreutils 完整 lift + LLVM 22 verify + audit（耗时 3m42s）：**`428/428 Verify OK`**、**`unknown = 0`**、**`audit_reads = 291`**。
+   - 逐 case 对全部 428 份 `out.ll` 与已过全量 Alive2 验证的 `20261229-8ac1e98-clang22-all428-sem-equiv` 基线做 SHA-256 比对：**`changed_cases = 0 / 428`（428/428 字节完全一致）**，数学等价锁定全部 28,226 函数 **`EQ = 10,745`、`0` 例 `EQ → NEQ` 回归**。
+2. **`alive2_cache` 缓存命中率 0% 缺陷根因修复（`23f5fd5`）**：
+   - 排查发现 `lifted_canonical.ll` / `gt_canonical.ll` 首行含随机临时路径 `; ModuleID = '/tmp/tmp<rand>_*.ll'`，导致 `verify_alive2.py::pair_cache_key` 跨运行 0% 命中。
+   - `23f5fd5`（经独立只读复审收口 1 个 Major：仅剥离文件首行 `; ModuleID = ` 头而不扫全文，避免误删跨行字符串/内联汇编中的语义字节；同步升级 `schema_version = 2` 并显式校验；`sem_equiv_verify_alive2_test.py` 22/22 通过）彻底修复该问题，为后续全量 `clang22` 428 增量 `sem-equiv` 提供真正的内容寻址缓存加速。
+
+### 4.5 后续推进建议（下轮高价值切口）
+
+- **线 A（架构重构）下轮切口**：
+  1. 排查 `ffmpeg-libavformat::FUN_100090` 在已给精确 `stack_arg_bytes=8` 情况下 `NativeStackPadSlot` 仍保留 17 条 `R10` 读的根因（补齐精确 `D` 已知场景下的补位 `pop` 识别，消除 Agent 标定后静态传播断层）；
+  2. 抽取 `lib/passes/stack/` 与 `lib/passes/register/` 共享的无损位重组 / 帧偏移与逃逸分析公共底座，收敛重复实现；
+  3. 结合 `3030aa4` 重刷 `bench2-large` 18 件快照基线（消除 `vim` 515、`libavcodec` 47、`php-ffi` 42、`libavfilter` 15 处冷块伪 stub）。
+- **线 B（Agent 交互式 Lifting）下轮切口**：
+  1. 在 `3030aa4` 新基线上对 `ffmpeg-libavfilter`、`vim`（仅剩 48 读，主要为内部变参 `FUN_53698`/`FUN_53561` 与导出 `RAX`）、`tmux` 跑端到端 Agent 闭环；
+  2. 补齐 `semantic-hints` 静态冲突检测与多文件/库级可复用第三方原型包（如 `ffmpeg-prototypes.json`），让跨二进制（`libavcodec`/`libavformat`/`libavfilter`）共享一次 Agent 标定成果。
+
