@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -216,6 +217,9 @@ struct NativeConfig {
   std::vector<NativeFunctionConfig> Functions;
   // --config 顶层或 --semantic-hints 合并进来的内联外部原型。
   std::optional<NativeExternalPrototypeMap> InlineExternalPrototypes;
+  // 顶层 external_prototypes 从文件加载的原型：(绝对路径, sha256)，
+  // 按加载顺序记录，供 manifest / !notdec.config 去重登记。
+  std::vector<std::pair<std::string, std::string>> ExternalPrototypeFiles;
   // 逐调用点语义覆盖。
   std::vector<NativeCallsiteHint> Callsites;
 };
@@ -233,13 +237,20 @@ std::optional<NativeConfig> loadNativeConfig(llvm::StringRef Path,
 
 // 读取独立的语义提示 JSON（顶层可含 external_prototypes/functions/callsites，
 // 均可选），并合并进 Config：
-//   - external_prototypes 可以是内联映射对象，也可以是原型文件路径字符串；
+//   - external_prototypes 可以是内联映射对象、原型文件路径字符串，或由路径
+//     字符串/内联对象组成的有序数组（从左到右按符号覆盖）；
 //   - functions 与 --config 的 functions[] 同 schema（支持 "name" 简写）；
 //   - callsites 追加到 Config.Callsites。
 // 相对路径按提示文件所在目录解析。成功返回 true；失败时 Error 带 JSON 路径。
 bool loadNativeSemanticHintsIntoConfig(llvm::StringRef Path,
                                        NativeConfig &Config,
                                        std::string &Error);
+
+// 加载一份外部原型文件并合并进 Config.InlineExternalPrototypes，同时把
+// (绝对路径, sha256) 登记到 Config.ExternalPrototypeFiles。成功返回 true。
+bool loadNativeExternalPrototypesFileIntoConfig(llvm::StringRef Path,
+                                                NativeConfig &Config,
+                                                std::string &Error);
 
 // 调用点语义提示的确定性匹配（精确块内 → func_occurrence 跨 stage 锚定 →
 // 无 block 全函数 occurrence → 单调用点唯一回退）。

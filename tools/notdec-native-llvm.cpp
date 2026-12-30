@@ -84,11 +84,12 @@ struct CliOptions {
   // 改变 module 的配置全部走 --config；CLI 只负责输入、输出、诊断。
   std::string ConfigPath;
   // 外部函数原型 JSON（与 pipeline 里寄存器 stage 的 external_prototypes
-  // 是同一个键/同一套 schema）。命令行给的路径覆盖配置里的对应项，便于交互式迭代：
-  std::string ExternalPrototypesPath;
+  // 是同一个键/同一套 schema）。可重复出现，按顺序加载并合并进
+  // Config.InlineExternalPrototypes；单文件仍兼容写回寄存器 stage 字段。
+  std::vector<std::string> ExternalPrototypesPaths;
   // 轻量语义提示 JSON：顶层 external_prototypes/functions/callsites 均可选，
-  // 合并进配置，不需要复制整份 pipeline JSON。
-  std::string SemanticHintsPath;
+  // 合并进配置，不需要复制整份 pipeline JSON。可重复出现，按顺序加载。
+  std::vector<std::string> SemanticHintsPaths;
   bool HasPrintConfig = false;
   std::string PrintConfigPath;
   bool ListStages = false;
@@ -152,8 +153,8 @@ void printUsage(const char *argv0) {
                "-o <output.ll> [--summary-json-out <path>] "
                "[--register-ssa-warning-out <path>] "
                "[--config <pipeline.json>] "
-               "[--external-prototypes <prototypes.json>] "
-               "[--semantic-hints <hints.json>] "
+               "[--external-prototypes <prototypes.json>]... "
+               "[--semantic-hints <hints.json>]... "
                "[--dump-stages <dir>] [--dump-stage-bitcode] [--start-stage <name>] "
                "[--manifest-out <path>] [--metrics-json <path>] "
                "[--register-ssa-summary] "
@@ -320,9 +321,9 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     } else if (flag == "--config") {
       options.ConfigPath = std::move(value);
     } else if (flag == "--external-prototypes") {
-      options.ExternalPrototypesPath = std::move(value);
+      options.ExternalPrototypesPaths.push_back(std::move(value));
     } else if (flag == "--semantic-hints") {
-      options.SemanticHintsPath = std::move(value);
+      options.SemanticHintsPaths.push_back(std::move(value));
     } else if (flag == "--dump-stages") {
       options.DumpStagesDir = std::move(value);
     } else if (flag == "--start-stage") {
@@ -1377,16 +1378,49 @@ void applyStartStage(notdec::bin2llvm::NativeConfig &config,
 // 命令行 --external-prototypes：覆盖配置里所有寄存器 stage 的
 // external_prototypes。交互式迭代只需要改这份原型 JSON 重跑，不必再复制/
 // 编辑一份 pipeline 配置。
+std::string normalizeAbsoluteCliPath(const std::string &path) {
+  std::string result = std::filesystem::absolute(std::filesystem::path(path))
+                           .lexically_normal()
+                           .string();
+  while (result.size() > 1 &&
+         result.back() ==
+             static_cast<char>(std::filesystem::path::preferred_separator)) {
+    result.pop_back();
+  }
+  return result;
+}
+
+void clearRegisterStageExternalPrototypes(
+    notdec::bin2llvm::NativeConfig &config) {
+  for (notdec::bin2llvm::NativeStageConfig &stage : config.Pipeline) {
+    switch (stage.Kind) {
+    case notdec::bin2llvm::NativeStageKind::LocalRegisterSSA:
+      stage.LocalRegisterSSA.ExternalPrototypes.clear();
+      stage.LocalRegisterSSA.ResolvedExternalPrototypes.clear();
+      stage.LocalRegisterSSA.ExternalPrototypesSha256.clear();
+      break;
+    case notdec::bin2llvm::NativeStageKind::RegisterDemandAnalysis:
+      stage.RegisterDemand.ExternalPrototypes.clear();
+      stage.RegisterDemand.ResolvedExternalPrototypes.clear();
+      stage.RegisterDemand.ExternalPrototypesSha256.clear();
+      break;
+    case notdec::bin2llvm::NativeStageKind::RegisterInterfaceRewrite:
+      stage.RegisterInterfaceRewrite.ExternalPrototypesJsonPath.clear();
+      stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes.clear();
+      stage.RegisterInterfaceRewrite.ExternalPrototypesSha256.clear();
+      break;
+    default:
+      break;
+    }
+  }
+}
+
 void applyExternalPrototypesPath(notdec::bin2llvm::NativeConfig &config,
                                  const std::string &prototypesPath) {
   if (prototypesPath.empty()) {
     return;
   }
-  std::string path = prototypesPath;
-  llvm::SmallString<256> absolutePath;
-  if (!llvm::sys::fs::real_path(prototypesPath, absolutePath)) {
-    path = absolutePath.str().str();
-  }
+  std::string path = normalizeAbsoluteCliPath(prototypesPath);
   std::string sha256;
   if (llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
           llvm::MemoryBuffer::getFile(path)) {
@@ -1394,34 +1428,64 @@ void applyExternalPrototypesPath(notdec::bin2llvm::NativeConfig &config,
     hash.update((*buffer)->getBuffer());
     sha256 = llvm::toHex(hash.final(), /*LowerCase=*/true);
   }
-  bool applied = false;
   for (notdec::bin2llvm::NativeStageConfig &stage : config.Pipeline) {
     switch (stage.Kind) {
     case notdec::bin2llvm::NativeStageKind::LocalRegisterSSA:
       stage.LocalRegisterSSA.ExternalPrototypes = path;
       stage.LocalRegisterSSA.ResolvedExternalPrototypes = path;
       stage.LocalRegisterSSA.ExternalPrototypesSha256 = sha256;
-      applied = true;
       break;
     case notdec::bin2llvm::NativeStageKind::RegisterDemandAnalysis:
       stage.RegisterDemand.ExternalPrototypes = path;
       stage.RegisterDemand.ResolvedExternalPrototypes = path;
       stage.RegisterDemand.ExternalPrototypesSha256 = sha256;
-      applied = true;
       break;
     case notdec::bin2llvm::NativeStageKind::RegisterInterfaceRewrite:
       stage.RegisterInterfaceRewrite.ExternalPrototypesJsonPath = path;
       stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes = path;
       stage.RegisterInterfaceRewrite.ExternalPrototypesSha256 = sha256;
-      applied = true;
       break;
     default:
       break;
     }
   }
-  if (!applied) {
-    std::cerr << "warning: --external-prototypes had no register stage\n";
+}
+
+// 按确定性顺序加载命令行配置输入：
+//   1. 所有 --external-prototypes（按出现顺序合并进 InlineExternalPrototypes）；
+//   2. 所有 --semantic-hints（后加载，按符号覆盖库级原型）；
+//   3. --start-stage；
+//   4. 单文件 --external-prototypes 仍写回寄存器 stage 字段以保持兼容；
+//      多文件由 InlineExternalPrototypes + ExternalPrototypeFiles 承载。
+bool loadCliConfigInputs(const CliOptions &options,
+                         notdec::bin2llvm::NativeConfig &config) {
+  if (!options.ExternalPrototypesPaths.empty()) {
+    // 命令行原型输入完整接管寄存器 stage：先清掉 --config 里旧的
+    // external_prototypes 路径与哈希，避免旧文件泄漏到 Phase 1/2/3 或 manifest。
+    clearRegisterStageExternalPrototypes(config);
   }
+  for (const std::string &path : options.ExternalPrototypesPaths) {
+    std::string error;
+    if (!notdec::bin2llvm::loadNativeExternalPrototypesFileIntoConfig(
+            path, config, error)) {
+      std::cerr << "failed to load external prototypes: " << error << '\n';
+      return false;
+    }
+  }
+  for (const std::string &path : options.SemanticHintsPaths) {
+    std::string error;
+    if (!notdec::bin2llvm::loadNativeSemanticHintsIntoConfig(path, config,
+                                                              error)) {
+      std::cerr << "failed to load semantic hints: " << error << '\n';
+      return false;
+    }
+  }
+  applyStartStage(config, options.StartStage);
+  if (options.ExternalPrototypesPaths.size() == 1) {
+    applyExternalPrototypesPath(config,
+                                options.ExternalPrototypesPaths.front());
+  }
+  return true;
 }
 
 int main(int argc, char **argv) {
@@ -1475,16 +1539,9 @@ int main(int argc, char **argv) {
         }
         config = std::move(*loaded);
       }
-      if (!options->SemanticHintsPath.empty()) {
-        std::string error;
-        if (!notdec::bin2llvm::loadNativeSemanticHintsIntoConfig(
-                options->SemanticHintsPath, config, error)) {
-          std::cerr << "failed to load semantic hints: " << error << '\n';
-          return 1;
-        }
+      if (!loadCliConfigInputs(*options, config)) {
+        return 1;
       }
-      applyStartStage(config, options->StartStage);
-      applyExternalPrototypesPath(config, options->ExternalPrototypesPath);
       std::string text;
       llvm::raw_string_ostream stream(text);
       notdec::bin2llvm::printNativeConfig(config, stream);
@@ -1509,16 +1566,9 @@ int main(int argc, char **argv) {
       }
       config = std::move(*loaded);
     }
-    if (!options->SemanticHintsPath.empty()) {
-      std::string error;
-      if (!notdec::bin2llvm::loadNativeSemanticHintsIntoConfig(
-              options->SemanticHintsPath, config, error)) {
-        std::cerr << "failed to load semantic hints: " << error << '\n';
-        return 1;
-      }
+    if (!loadCliConfigInputs(*options, config)) {
+      return 1;
     }
-    applyStartStage(config, options->StartStage);
-    applyExternalPrototypesPath(config, options->ExternalPrototypesPath);
 
     if (isIRInputPath(options->ElfPath)) {
       llvm::LLVMContext context;

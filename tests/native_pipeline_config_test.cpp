@@ -1,7 +1,10 @@
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
 
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
@@ -52,6 +55,42 @@ std::string printConfig(const NativeConfig &Config) {
 
 bool contains(const std::string &Text, const std::string &Needle) {
   return Text.find(Needle) != std::string::npos;
+}
+
+std::string sha256File(const std::string &Path) {
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
+      llvm::MemoryBuffer::getFile(Path);
+  if (!Buffer) {
+    return {};
+  }
+  llvm::SHA256 Hash;
+  Hash.update((*Buffer)->getBuffer());
+  return llvm::toHex(Hash.final(), /*LowerCase=*/true);
+}
+
+bool sameRegisterSlots(const std::vector<NativeRegisterSlotSpec> &Lhs,
+                       const std::vector<NativeRegisterSlotSpec> &Rhs) {
+  if (Lhs.size() != Rhs.size()) {
+    return false;
+  }
+  for (size_t I = 0; I < Lhs.size(); ++I) {
+    if (Lhs[I].Register != Rhs[I].Register || Lhs[I].Width != Rhs[I].Width) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool samePrototype(const NativeExternalPrototype &Lhs,
+                   const NativeExternalPrototype &Rhs) {
+  return Lhs.FixedArgs == Rhs.FixedArgs && Lhs.VarArg == Rhs.VarArg &&
+         Lhs.NoReturn == Rhs.NoReturn &&
+         Lhs.MaxReturnRegisters == Rhs.MaxReturnRegisters &&
+         Lhs.TypedParams == Rhs.TypedParams &&
+         Lhs.TypedReturn == Rhs.TypedReturn && Lhs.MaxArgs == Rhs.MaxArgs &&
+         sameRegisterSlots(Lhs.ReturnSlots, Rhs.ReturnSlots) &&
+         Lhs.CallingConvention == Rhs.CallingConvention &&
+         sameRegisterSlots(Lhs.ParamSlots, Rhs.ParamSlots);
 }
 
 bool testRoundTrip(const std::string &Dir) {
@@ -593,6 +632,756 @@ bool testFuncOccurrenceHints(const std::string &Dir) {
   return Ok;
 }
 
+bool testSemanticHintsExternalPrototypesArray(const std::string &Dir) {
+  bool Ok = true;
+  const std::string LibAPath = Dir + "/lib_a.json";
+  const std::string LibBPath = Dir + "/lib_b.json";
+  writeFile(LibAPath, R"({
+    "sym_a": {"fixed_args": 1, "noreturn": true},
+    "sym_b": {"fixed_args": 1},
+    "sym_shared": {"fixed_args": 1}
+  })");
+  writeFile(LibBPath, R"({
+    "sym_b": {"fixed_args": 2},
+    "sym_shared": {"fixed_args": 2}
+  })");
+  const std::string HintsPath = Dir + "/hints-array.json";
+  writeFile(HintsPath, R"({
+    "external_prototypes": [
+      "lib_a.json",
+      "lib_b.json",
+      {"sym_b": {"fixed_args": 3},
+       "sym_local": {"fixed_args": 4, "noreturn": true}}
+    ]
+  })");
+  NativeConfig Config;
+  std::string Error;
+  if (!expect(loadNativeSemanticHintsIntoConfig(HintsPath, Config, Error),
+              "semantic hints array external_prototypes loads: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config.InlineExternalPrototypes.has_value(),
+               "array external_prototypes populates inline prototypes");
+  if (Config.InlineExternalPrototypes) {
+    const NativeExternalPrototypeMap &Prototypes =
+        *Config.InlineExternalPrototypes;
+    Ok &= expect(Prototypes.count("sym_a") == 1 &&
+                     Prototypes.at("sym_a").FixedArgs == 1 &&
+                     Prototypes.at("sym_a").NoReturn,
+                 "first library file contributes its prototypes");
+    Ok &= expect(Prototypes.count("sym_shared") == 1 &&
+                     Prototypes.at("sym_shared").FixedArgs == 2,
+                 "later library file overrides earlier by symbol");
+    Ok &= expect(Prototypes.count("sym_b") == 1 &&
+                     Prototypes.at("sym_b").FixedArgs == 3,
+                 "inline object overrides library files by symbol");
+    Ok &= expect(Prototypes.count("sym_local") == 1 &&
+                     Prototypes.at("sym_local").FixedArgs == 4 &&
+                     Prototypes.at("sym_local").NoReturn,
+                 "inline object contributes local prototypes");
+  }
+  const std::string ExpectedA =
+      (std::filesystem::path(Dir) / "lib_a.json").string();
+  const std::string ExpectedB =
+      (std::filesystem::path(Dir) / "lib_b.json").string();
+  Ok &= expect(Config.ExternalPrototypeFiles.size() == 2,
+               "array loader records both library files");
+  if (Config.ExternalPrototypeFiles.size() == 2) {
+    Ok &= expect(Config.ExternalPrototypeFiles[0].first == ExpectedA &&
+                     Config.ExternalPrototypeFiles[1].first == ExpectedB,
+                 "array loader resolves relative paths against hints dir");
+    Ok &= expect(Config.ExternalPrototypeFiles[0].second ==
+                         sha256File(LibAPath) &&
+                     Config.ExternalPrototypeFiles[1].second ==
+                         sha256File(LibBPath),
+                 "array loader records each library file sha256");
+  }
+  llvm::json::Object Manifest = nativeConfigManifest(Config);
+  const llvm::json::Array *Files = Manifest.getArray("files");
+  Ok &= expect(Files != nullptr && Files->size() == 2,
+               "manifest records all library prototype files");
+  if (Files != nullptr && Files->size() == 2) {
+    auto checkFile = [&](size_t Index, const std::string &ExpectedPath,
+                         const std::string &ExpectedSha) {
+      const llvm::json::Object *File = (*Files)[Index].getAsObject();
+      if (File == nullptr) {
+        return expect(false, "manifest file entry is an object");
+      }
+      std::optional<llvm::StringRef> Role = File->getString("role");
+      std::optional<llvm::StringRef> FilePath = File->getString("path");
+      std::optional<llvm::StringRef> Sha = File->getString("sha256");
+      return expect(Role && *Role == "external_prototypes",
+                    "manifest library role is external_prototypes") &&
+             expect(FilePath && *FilePath == ExpectedPath,
+                    "manifest records the resolved library path") &&
+             expect(Sha && *Sha == ExpectedSha,
+                    "manifest records the library sha256");
+    };
+    Ok &= checkFile(0, ExpectedA, sha256File(LibAPath));
+    Ok &= checkFile(1, ExpectedB, sha256File(LibBPath));
+  }
+  return Ok;
+}
+
+bool testPipelineConfigExternalPrototypesForms(const std::string &Dir) {
+  bool Ok = true;
+  const std::string SubDir = Dir + "/sub";
+  std::filesystem::create_directories(SubDir);
+  const std::string PipeAPath = SubDir + "/pipe_a.json";
+  const std::string PipeBPath = SubDir + "/pipe_b.json";
+  writeFile(PipeAPath, R"({
+    "pipe_shared": {"fixed_args": 1},
+    "pipe_only_a": {"noreturn": true}
+  })");
+  writeFile(PipeBPath, R"({"pipe_shared": {"fixed_args": 2}})");
+
+  // 数组形式：相对路径按 Config.RootPath 解析。
+  std::string Error;
+  std::string ArrayPath = Dir + "/pipeline-array.json";
+  std::string ArrayText = R"({
+    "schema_version": 1,
+    "root": "sub",
+    "pipeline": [],
+    "external_prototypes": [
+      "pipe_a.json",
+      "pipe_b.json",
+      {"pipe_shared": {"fixed_args": 3},
+       "pipe_inline": {"fixed_args": 4}}
+    ]
+  })";
+  auto ArrayConfig = parseText(ArrayText, ArrayPath, Error);
+  if (!expect(ArrayConfig.has_value(),
+              "pipeline top-level external_prototypes array parses: " +
+                  Error)) {
+    return false;
+  }
+  Ok &= expect(ArrayConfig->InlineExternalPrototypes.has_value(),
+               "pipeline array populates inline prototypes");
+  if (ArrayConfig->InlineExternalPrototypes) {
+    const NativeExternalPrototypeMap &Prototypes =
+        *ArrayConfig->InlineExternalPrototypes;
+    Ok &= expect(Prototypes.count("pipe_shared") == 1 &&
+                     Prototypes.at("pipe_shared").FixedArgs == 3,
+                 "pipeline array overlays files then inline object");
+    Ok &= expect(Prototypes.count("pipe_only_a") == 1 &&
+                     Prototypes.at("pipe_only_a").NoReturn,
+                 "pipeline array keeps file-only prototype");
+    Ok &= expect(Prototypes.count("pipe_inline") == 1 &&
+                     Prototypes.at("pipe_inline").FixedArgs == 4,
+                 "pipeline array merges inline prototype");
+  }
+  const std::string ExpectedPipeA =
+      (std::filesystem::path(SubDir) / "pipe_a.json").string();
+  const std::string ExpectedPipeB =
+      (std::filesystem::path(SubDir) / "pipe_b.json").string();
+  Ok &= expect(ArrayConfig->ExternalPrototypeFiles.size() == 2,
+               "pipeline array records both prototype files");
+  if (ArrayConfig->ExternalPrototypeFiles.size() == 2) {
+    Ok &= expect(ArrayConfig->ExternalPrototypeFiles[0].first == ExpectedPipeA &&
+                     ArrayConfig->ExternalPrototypeFiles[1].first ==
+                         ExpectedPipeB,
+                 "pipeline top-level paths resolve against RootPath");
+    Ok &= expect(ArrayConfig->ExternalPrototypeFiles[0].second ==
+                         sha256File(PipeAPath) &&
+                     ArrayConfig->ExternalPrototypeFiles[1].second ==
+                         sha256File(PipeBPath),
+                 "pipeline array records file sha256");
+  }
+  llvm::json::Object ArrayManifest = nativeConfigManifest(*ArrayConfig);
+  const llvm::json::Array *ArrayFiles =
+      ArrayManifest.getArray("files");
+  Ok &= expect(ArrayFiles != nullptr && ArrayFiles->size() == 2,
+               "pipeline array manifest records both library files");
+  if (ArrayFiles != nullptr && ArrayFiles->size() == 2) {
+    auto checkFile = [&](size_t Index, const std::string &ExpectedPath,
+                         const std::string &ExpectedSha) {
+      const llvm::json::Object *File = (*ArrayFiles)[Index].getAsObject();
+      if (File == nullptr) {
+        return expect(false, "manifest file entry is an object");
+      }
+      std::optional<llvm::StringRef> Role = File->getString("role");
+      std::optional<llvm::StringRef> FilePath = File->getString("path");
+      std::optional<llvm::StringRef> Sha = File->getString("sha256");
+      return expect(Role && *Role == "external_prototypes",
+                    "pipeline manifest role is external_prototypes") &&
+             expect(FilePath && *FilePath == ExpectedPath,
+                    "pipeline manifest path is resolved") &&
+             expect(Sha && *Sha == ExpectedSha,
+                    "pipeline manifest sha256 matches file");
+    };
+    Ok &= checkFile(0, ExpectedPipeA, sha256File(PipeAPath));
+    Ok &= checkFile(1, ExpectedPipeB, sha256File(PipeBPath));
+  }
+
+  // 与 stage 原型文件重名时去重登记，且 !notdec.config 同步登记。
+  std::string DedupePath = Dir + "/pipeline-dedupe.json";
+  std::string DedupeText = R"({
+    "schema_version": 1,
+    "root": "sub",
+    "pipeline": [
+      {"stage": "local-register-ssa", "options": {
+        "external_prototypes": "pipe_a.json"}}
+    ],
+    "external_prototypes": ["pipe_a.json", "pipe_b.json"]
+  })";
+  Error.clear();
+  auto DedupeConfig = parseText(DedupeText, DedupePath, Error);
+  if (!expect(DedupeConfig.has_value(),
+              "pipeline with stage + top-level prototypes parses: " + Error)) {
+    return false;
+  }
+  llvm::json::Object DedupeManifest = nativeConfigManifest(*DedupeConfig);
+  const llvm::json::Array *DedupeFiles =
+      DedupeManifest.getArray("files");
+  Ok &= expect(DedupeFiles != nullptr && DedupeFiles->size() == 2,
+               "manifest deduplicates top-level and stage prototype file");
+  llvm::LLVMContext DedupeContext;
+  llvm::Module DedupeModule("dedupe-metadata", DedupeContext);
+  attachNativeConfigMetadata(DedupeModule, *DedupeConfig);
+  llvm::NamedMDNode *DedupeNode =
+      DedupeModule.getNamedMetadata("notdec.config");
+  Ok &= expect(DedupeNode != nullptr && DedupeNode->getNumOperands() == 3,
+               "metadata deduplicates top-level and stage prototype file");
+
+  // 字符串形式。
+  std::string StringPath = Dir + "/pipeline-string.json";
+  std::string StringText = R"({
+    "schema_version": 1,
+    "root": "sub",
+    "pipeline": [],
+    "external_prototypes": "pipe_a.json"
+  })";
+  Error.clear();
+  auto StringConfig = parseText(StringText, StringPath, Error);
+  if (!expect(StringConfig.has_value(),
+              "pipeline top-level external_prototypes string parses: " +
+                  Error)) {
+    return false;
+  }
+  Ok &= expect(StringConfig->InlineExternalPrototypes.has_value() &&
+                   StringConfig->InlineExternalPrototypes->count("pipe_only_a") ==
+                       1 &&
+                   StringConfig->InlineExternalPrototypes->at("pipe_only_a")
+                       .NoReturn &&
+                   StringConfig->InlineExternalPrototypes->count("pipe_shared") ==
+                       1 &&
+                   StringConfig->InlineExternalPrototypes->at("pipe_shared")
+                           .FixedArgs == 1,
+               "pipeline string form loads and merges prototypes");
+  Ok &= expect(StringConfig->ExternalPrototypeFiles.size() == 1 &&
+                   StringConfig->ExternalPrototypeFiles[0].first ==
+                       ExpectedPipeA &&
+                   StringConfig->ExternalPrototypeFiles[0].second ==
+                       sha256File(PipeAPath),
+               "pipeline string form records resolved path and sha256");
+  return Ok;
+}
+
+bool testExternalPrototypeFileAndSemanticHintsOverlay(const std::string &Dir) {
+  bool Ok = true;
+  const std::string Lib1Path = Dir + "/overlay-lib1.json";
+  const std::string Lib2Path = Dir + "/overlay-lib2.json";
+  writeFile(Lib1Path, R"({
+    "overlay_sym": {"fixed_args": 1},
+    "lib_only": {"fixed_args": 2}
+  })");
+  writeFile(Lib2Path, R"({
+    "overlay_sym": {"fixed_args": 5}
+  })");
+  NativeConfig Config;
+  std::string Error;
+  if (!expect(loadNativeExternalPrototypesFileIntoConfig(Lib1Path, Config,
+                                                         Error),
+              "first external prototypes file loads: " + Error)) {
+    return false;
+  }
+  if (!expect(loadNativeExternalPrototypesFileIntoConfig(Lib2Path, Config,
+                                                         Error),
+              "second external prototypes file loads: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config.InlineExternalPrototypes.has_value(),
+               "file loader populates inline prototypes");
+  if (Config.InlineExternalPrototypes) {
+    const NativeExternalPrototypeMap &Prototypes =
+        *Config.InlineExternalPrototypes;
+    Ok &= expect(Prototypes.count("overlay_sym") == 1 &&
+                     Prototypes.at("overlay_sym").FixedArgs == 5,
+                 "later library file overrides earlier symbol");
+    Ok &= expect(Prototypes.count("lib_only") == 1 &&
+                     Prototypes.at("lib_only").FixedArgs == 2,
+                 "earlier library-only symbol survives merge");
+  }
+  Ok &= expect(Config.ExternalPrototypeFiles.size() == 2 &&
+                   Config.ExternalPrototypeFiles[0].first == Lib1Path &&
+                   Config.ExternalPrototypeFiles[1].first == Lib2Path,
+               "file loader records library paths in load order");
+
+  const std::string HintsPath = Dir + "/overlay-hints.json";
+  writeFile(HintsPath, R"({
+    "external_prototypes": {
+      "overlay_sym": {"fixed_args": 9, "noreturn": true}
+    }
+  })");
+  Error.clear();
+  if (!expect(loadNativeSemanticHintsIntoConfig(HintsPath, Config, Error),
+              "overlay semantic hints load: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config.InlineExternalPrototypes.has_value(),
+               "hint overlay keeps inline prototypes");
+  if (Config.InlineExternalPrototypes) {
+    const NativeExternalPrototypeMap &Prototypes =
+        *Config.InlineExternalPrototypes;
+    Ok &= expect(Prototypes.count("overlay_sym") == 1 &&
+                     Prototypes.at("overlay_sym").FixedArgs == 9 &&
+                     Prototypes.at("overlay_sym").NoReturn,
+                 "semantic hints override a single library symbol");
+    Ok &= expect(Prototypes.count("lib_only") == 1 &&
+                     Prototypes.at("lib_only").FixedArgs == 2,
+                 "semantic hints keep other library prototypes");
+  }
+  Ok &= expect(Config.ExternalPrototypeFiles.size() == 2,
+               "inline semantic hints do not add prototype files");
+  llvm::json::Object Manifest = nativeConfigManifest(Config);
+  const llvm::json::Array *Files = Manifest.getArray("files");
+  Ok &= expect(Files != nullptr && Files->size() == 2,
+               "manifest keeps both library files after hint overlay");
+  if (Files != nullptr && Files->size() == 2) {
+    auto checkFile = [&](size_t Index, const std::string &ExpectedPath,
+                         const std::string &ExpectedSha) {
+      const llvm::json::Object *File = (*Files)[Index].getAsObject();
+      if (File == nullptr) {
+        return expect(false, "manifest file entry is an object");
+      }
+      std::optional<llvm::StringRef> FilePath = File->getString("path");
+      std::optional<llvm::StringRef> Sha = File->getString("sha256");
+      return expect(FilePath && *FilePath == ExpectedPath,
+                    "manifest records library path after hint overlay") &&
+             expect(Sha && *Sha == ExpectedSha,
+                    "manifest records library sha256 after hint overlay");
+    };
+    Ok &= checkFile(0, Lib1Path, sha256File(Lib1Path));
+    Ok &= checkFile(1, Lib2Path, sha256File(Lib2Path));
+  }
+  return Ok;
+}
+
+bool testBuiltinPrototypeOverlayAndExplicitOnly(const std::string &Dir) {
+  bool Ok = true;
+  const std::string LibAPath = Dir + "/builtin-overlay-a.json";
+  const std::string LibBPath = Dir + "/builtin-overlay-b.json";
+  writeFile(LibAPath, R"({
+    "printf": {"fixed_args": 3, "noreturn": true, "return": "void"}
+  })");
+  writeFile(LibBPath, R"({
+    "printf": {"fixed_args": 1, "vararg": true, "return": "i32"}
+  })");
+  const NativeExternalPrototype *DefaultPrintf =
+      lookupNativeExternalPrototype(defaultNativeExternalPrototypes(),
+                                    "printf");
+  if (!expect(DefaultPrintf != nullptr, "default table contains printf")) {
+    return false;
+  }
+
+  std::string Error;
+  auto ExplicitA = loadNativeExternalPrototypesFileJson(LibAPath, Error);
+  Ok &= expect(ExplicitA.has_value(),
+               "explicit file loader reads file A: " + Error);
+  if (ExplicitA) {
+    Ok &= expect(ExplicitA->size() == 1 &&
+                     ExplicitA->count("printf") == 1,
+                 "explicit file loader returns only declared file entries");
+    Ok &= expect(!ExplicitA->count("strlen") && !ExplicitA->count("malloc"),
+                 "explicit file loader does not prefill built-in defaults");
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*ExplicitA, "printf");
+    Ok &= expect(Printf != nullptr && Printf->FixedArgs == 3 &&
+                     Printf->NoReturn && !Printf->TypedReturn.has_value(),
+                 "file A overrides printf with a custom prototype");
+  }
+  Error.clear();
+  auto ExplicitB = loadNativeExternalPrototypesFileJson(LibBPath, Error);
+  Ok &= expect(ExplicitB.has_value(),
+               "explicit file loader reads file B: " + Error);
+  if (ExplicitB) {
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*ExplicitB, "printf");
+    Ok &= expect(ExplicitB->size() == 1 && Printf != nullptr &&
+                     samePrototype(*Printf, *DefaultPrintf),
+                 "file B explicitly restores the default printf prototype");
+    Ok &= expect(!ExplicitB->count("strlen") && !ExplicitB->count("malloc"),
+                 "explicit file loader keeps unmentioned built-ins out");
+  }
+
+  Error.clear();
+  auto Legacy = loadNativeExternalPrototypesJson(LibBPath, Error);
+  Ok &= expect(Legacy.has_value(),
+               "legacy file loader reads file B: " + Error);
+  if (Legacy) {
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*Legacy, "printf");
+    Ok &= expect(Printf != nullptr && samePrototype(*Printf, *DefaultPrintf),
+                 "legacy loader keeps default table plus explicit entries");
+    Ok &= expect(Legacy->count("strlen") == 1 && Legacy->count("malloc") == 1,
+                 "legacy loader still includes built-in defaults");
+  }
+
+  NativeConfig Config;
+  Error.clear();
+  if (!expect(loadNativeExternalPrototypesFileIntoConfig(LibAPath, Config,
+                                                         Error),
+              "overlay file A loads into config: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config.InlineExternalPrototypes.has_value() &&
+                   Config.InlineExternalPrototypes->size() == 1 &&
+                   Config.InlineExternalPrototypes->count("printf") == 1,
+               "file A contributes only its explicit printf entry");
+  if (Config.InlineExternalPrototypes) {
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*Config.InlineExternalPrototypes,
+                                      "printf");
+    Ok &= expect(Printf != nullptr && Printf->FixedArgs == 3 &&
+                     Printf->NoReturn && !Printf->TypedReturn.has_value(),
+                 "file A custom printf is visible in inline prototypes");
+    Ok &= expect(!Config.InlineExternalPrototypes->count("strlen") &&
+                     !Config.InlineExternalPrototypes->count("malloc"),
+                 "unmentioned built-ins stay out of inline prototypes");
+  }
+  Error.clear();
+  if (!expect(loadNativeExternalPrototypesFileIntoConfig(LibBPath, Config,
+                                                         Error),
+              "overlay file B loads into config: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config.InlineExternalPrototypes.has_value() &&
+                   Config.InlineExternalPrototypes->size() == 1 &&
+                   Config.InlineExternalPrototypes->count("printf") == 1,
+               "file B overlays file A without adding unmentioned built-ins");
+  if (Config.InlineExternalPrototypes) {
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*Config.InlineExternalPrototypes,
+                                      "printf");
+    Ok &= expect(Printf != nullptr &&
+                     samePrototype(*Printf, *DefaultPrintf),
+                 "file B strictly overrides file A and restores default printf");
+    Ok &= expect(!Config.InlineExternalPrototypes->count("strlen") &&
+                     !Config.InlineExternalPrototypes->count("malloc"),
+                 "unmentioned built-ins remain absent after file B");
+  }
+
+  const std::string HintsPath = Dir + "/builtin-overlay-hints.json";
+  writeFile(HintsPath, R"({
+    "external_prototypes": [
+      "builtin-overlay-a.json",
+      "builtin-overlay-b.json"
+    ]
+  })");
+  NativeConfig HintsConfig;
+  Error.clear();
+  if (!expect(loadNativeSemanticHintsIntoConfig(HintsPath, HintsConfig,
+                                                Error),
+              "builtin overlay hints load: " + Error)) {
+    return false;
+  }
+  Ok &= expect(HintsConfig.InlineExternalPrototypes.has_value() &&
+                   HintsConfig.InlineExternalPrototypes->size() == 1 &&
+                   HintsConfig.InlineExternalPrototypes->count("printf") == 1,
+               "semantic hints array overlays files without built-in defaults");
+  if (HintsConfig.InlineExternalPrototypes) {
+    const NativeExternalPrototype *Printf =
+        lookupNativeExternalPrototype(*HintsConfig.InlineExternalPrototypes,
+                                      "printf");
+    Ok &= expect(Printf != nullptr &&
+                     samePrototype(*Printf, *DefaultPrintf),
+                 "semantic hints array restores default printf from file B");
+    Ok &= expect(!HintsConfig.InlineExternalPrototypes->count("strlen") &&
+                     !HintsConfig.InlineExternalPrototypes->count("malloc"),
+                 "semantic hints array excludes unmentioned built-ins");
+  }
+  return Ok;
+}
+
+bool testConfigMutationAtomicity(const std::string &Dir) {
+  bool Ok = true;
+  const std::string BaseLibPath = Dir + "/atomic-base-lib.json";
+  const std::string OkLibPath = Dir + "/atomic-ok-lib.json";
+  writeFile(BaseLibPath, R"({"atomic_base": {"fixed_args": 2}})");
+  writeFile(OkLibPath, R"({"atomic_loaded": {"fixed_args": 1}})");
+  const std::string BasePath = Dir + "/atomic-base.json";
+  std::string Error;
+  auto Base = parseText(R"({
+    "schema_version": 1,
+    "pipeline": [
+      {"stage": "local-register-ssa", "options": {
+        "external_prototypes": "atomic-base-lib.json"}}
+    ],
+    "external_prototypes": ["atomic-base-lib.json"],
+    "functions": [{"name": "FUN_EXISTING", "abi": "external"}],
+    "callsites": [
+      {"caller": "FUN_EXISTING", "callee": "FUN_CALLEE", "occurrence": 0}
+    ]
+  })",
+                         BasePath, Error);
+  if (!expect(Base.has_value(),
+              "atomicity base config parses: " + Error)) {
+    return false;
+  }
+  const NativeConfig Snapshot = *Base;
+  Ok &= expect(Snapshot.InlineExternalPrototypes.has_value() &&
+                   Snapshot.InlineExternalPrototypes->count("atomic_base") == 1 &&
+                   Snapshot.ExternalPrototypeFiles.size() == 1 &&
+                   Snapshot.Functions.size() == 1 &&
+                   Snapshot.Callsites.size() == 1,
+               "atomicity base config has prototypes, files, functions, callsites");
+
+  auto expectUnchanged = [&](const NativeConfig &Before,
+                             const NativeConfig &After,
+                             const std::string &Label) {
+    bool Same = Before.SchemaVersion == After.SchemaVersion &&
+                Before.SourcePath == After.SourcePath &&
+                Before.RootPath == After.RootPath &&
+                Before.ExternalPrototypeFiles ==
+                    After.ExternalPrototypeFiles &&
+                Before.Functions.size() == After.Functions.size() &&
+                Before.Callsites.size() == After.Callsites.size() &&
+                printConfig(Before) == printConfig(After);
+    return expect(Same, Label);
+  };
+
+  const std::string MissingHintsPath =
+      Dir + "/atomic-hints-missing-lib.json";
+  writeFile(MissingHintsPath, R"({
+    "external_prototypes": ["atomic-ok-lib.json", "missing.json"]
+  })");
+  {
+    NativeConfig Config = Snapshot;
+    Error.clear();
+    bool Loaded =
+        loadNativeSemanticHintsIntoConfig(MissingHintsPath, Config, Error);
+    Ok &= expect(!Loaded && contains(Error, "external_prototypes[1]") &&
+                     contains(Error, "missing.json"),
+                 "hints with missing second prototype file is rejected (got: " +
+                     Error + ")");
+    Ok &= expectUnchanged(
+        Snapshot, Config,
+        "failed hints external_prototypes leaves config entirely unchanged");
+  }
+
+  const std::string BadFunctionsPath =
+      Dir + "/atomic-hints-bad-functions.json";
+  writeFile(BadFunctionsPath, R"({
+    "external_prototypes": ["atomic-ok-lib.json"],
+    "functions": [{"name": "FUN_BAD", "abi": "bogus"}]
+  })");
+  {
+    NativeConfig Config = Snapshot;
+    Error.clear();
+    bool Loaded =
+        loadNativeSemanticHintsIntoConfig(BadFunctionsPath, Config, Error);
+    Ok &= expect(!Loaded && contains(Error, "abi"),
+                 "hints with invalid functions is rejected (got: " + Error +
+                     ")");
+    Ok &= expectUnchanged(
+        Snapshot, Config,
+        "failed hints functions leaves config entirely unchanged");
+  }
+
+  const std::string BadCallsitesPath =
+      Dir + "/atomic-hints-bad-callsites.json";
+  writeFile(BadCallsitesPath, R"({
+    "external_prototypes": ["atomic-ok-lib.json"],
+    "functions": [{"name": "FUN_NEW", "abi": "external"}],
+    "callsites": [
+      {"caller": "FUN_NEW", "callee": "FUN_CALLEE", "stack_arg_bytes": 3}
+    ]
+  })");
+  {
+    NativeConfig Config = Snapshot;
+    Error.clear();
+    bool Loaded =
+        loadNativeSemanticHintsIntoConfig(BadCallsitesPath, Config, Error);
+    Ok &= expect(!Loaded && contains(Error, "stack_arg_bytes"),
+                 "hints with invalid callsites is rejected (got: " + Error +
+                     ")");
+    Ok &= expectUnchanged(
+        Snapshot, Config,
+        "failed hints callsites leaves config, prototypes, and functions "
+        "unchanged");
+  }
+
+  const std::string MissingLibPath = Dir + "/atomic-missing-lib.json";
+  {
+    NativeConfig Config = Snapshot;
+    Error.clear();
+    bool Loaded =
+        loadNativeExternalPrototypesFileIntoConfig(MissingLibPath, Config,
+                                                   Error);
+    Ok &= expect(!Loaded && contains(Error, "atomic-missing-lib.json"),
+                 "missing prototype file is rejected (got: " + Error + ")");
+    Ok &= expectUnchanged(
+        Snapshot, Config,
+        "failed external prototype file load leaves config unchanged");
+  }
+
+  const std::string BadLibPath = Dir + "/atomic-bad-lib.json";
+  writeFile(BadLibPath, R"({"bad": {"calling_convention": "bogus"}})");
+  {
+    NativeConfig Config = Snapshot;
+    Error.clear();
+    bool Loaded = loadNativeExternalPrototypesFileIntoConfig(BadLibPath,
+                                                             Config, Error);
+    Ok &= expect(!Loaded && contains(Error, "calling_convention"),
+                 "malformed prototype file is rejected (got: " + Error + ")");
+    Ok &= expectUnchanged(
+        Snapshot, Config,
+        "malformed external prototype file leaves config unchanged");
+  }
+  return Ok;
+}
+
+bool testEmptyExternalPrototypesArray(const std::string &Dir) {
+  bool Ok = true;
+  std::string Error;
+  const std::string ConfigPath = Dir + "/empty-prototypes-array.json";
+  auto Config = parseText(
+      R"({"schema_version": 1, "pipeline": [],
+          "external_prototypes": []})",
+      ConfigPath, Error);
+  Ok &= expect(Config.has_value(),
+               "empty external_prototypes array parses: " + Error);
+  if (Config) {
+    Ok &= expect(Config->InlineExternalPrototypes.has_value() &&
+                     Config->InlineExternalPrototypes->empty(),
+                 "empty external_prototypes array yields empty inline map");
+    Ok &= expect(Config->ExternalPrototypeFiles.empty(),
+                 "empty external_prototypes array records no files");
+  }
+
+  NativeConfig HintsConfig;
+  NativeExternalPrototype Keep;
+  Keep.FixedArgs = 1;
+  HintsConfig.InlineExternalPrototypes.emplace();
+  (*HintsConfig.InlineExternalPrototypes)["keep"] = Keep;
+  HintsConfig.ExternalPrototypeFiles.emplace_back("/keep/protos.json",
+                                                  "deadbeef");
+  const std::string HintsPath = Dir + "/empty-prototypes-array-hints.json";
+  writeFile(HintsPath, R"({"external_prototypes": []})");
+  Error.clear();
+  bool Loaded =
+      loadNativeSemanticHintsIntoConfig(HintsPath, HintsConfig, Error);
+  Ok &= expect(Loaded,
+               "empty external_prototypes array in hints loads: " + Error);
+  Ok &= expect(HintsConfig.InlineExternalPrototypes.has_value() &&
+                   HintsConfig.InlineExternalPrototypes->size() == 1 &&
+                   HintsConfig.InlineExternalPrototypes->count("keep") == 1,
+               "empty hints external_prototypes array keeps inline prototypes");
+  Ok &= expect(HintsConfig.ExternalPrototypeFiles.size() == 1 &&
+                   HintsConfig.ExternalPrototypeFiles[0].first ==
+                       "/keep/protos.json",
+               "empty hints external_prototypes array keeps loaded files");
+  return Ok;
+}
+
+bool testExternalPrototypesValueErrors(const std::string &Dir) {
+  bool Ok = true;
+  auto expectHintsError = [&](const std::string &Text,
+                              const std::string &Needle,
+                              const std::string &Label) {
+    std::string HintsPath = Dir + "/bad-hints.json";
+    writeFile(HintsPath, Text);
+    NativeConfig Config;
+    std::string Error;
+    bool Loaded = loadNativeSemanticHintsIntoConfig(HintsPath, Config, Error);
+    return expect(!Loaded && contains(Error, HintsPath) &&
+                      contains(Error, Needle),
+                  Label + " (got: " + Error + ")");
+  };
+  Ok &= expectHintsError(
+      R"({"external_prototypes": [123]})",
+      "external_prototypes[0]: expected object or string path",
+      "integer array element is rejected with index prefix");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": [["lib_a.json"]]})",
+      "external_prototypes[0]: expected object or string path",
+      "nested array element is rejected with index prefix");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": ""})",
+      "external_prototypes: expected non-empty string path",
+      "empty direct string path is rejected");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": ["lib_a.json", ""]})",
+      "external_prototypes[1]: expected non-empty string path",
+      "empty array string path is rejected with index prefix");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": "missing-lib.json"})",
+      "external_prototypes: failed to read",
+      "missing direct prototype file is rejected");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": ["missing-lib.json"]})",
+      "external_prototypes[0]: failed to read",
+      "missing array prototype file is rejected with index prefix");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": 42})",
+      "external_prototypes: expected object, string path, or array",
+      "wrong external_prototypes type is rejected");
+  Ok &= expectHintsError(
+      R"({"external_prototypes": [{"sym": {"calling_convention": "pascal"}}]})",
+      "external_prototypes[0]: sym:",
+      "invalid inline object in array keeps index prefix");
+
+  auto expectPipelineError = [&](const std::string &Text,
+                                 const std::string &Needle,
+                                 const std::string &Label) {
+    std::string ConfigPath = Dir + "/bad-pipeline-protos.json";
+    std::string Error;
+    auto Parsed = parseText(Text, ConfigPath, Error);
+    return expect(!Parsed.has_value() && contains(Error, Needle),
+                  Label + " (got: " + Error + ")");
+  };
+  Ok &= expectPipelineError(
+      R"({"schema_version": 1, "pipeline": [], "external_prototypes": 123})",
+      "external_prototypes: expected object, string path, or array",
+      "pipeline wrong external_prototypes type is rejected");
+  Ok &= expectPipelineError(
+      R"({"schema_version": 1, "pipeline": [], "external_prototypes": [1]})",
+      "external_prototypes[0]: expected object or string path",
+      "pipeline integer array element is rejected");
+  Ok &= expectPipelineError(
+      R"({"schema_version": 1, "pipeline": [], "external_prototypes": [[]]})",
+      "external_prototypes[0]: expected object or string path",
+      "pipeline nested array element is rejected");
+  Ok &= expectPipelineError(
+      R"({"schema_version": 1, "pipeline": [], "external_prototypes": ""})",
+      "external_prototypes: expected non-empty string path",
+      "pipeline empty string path is rejected");
+  Ok &= expectPipelineError(
+      R"({"schema_version": 1, "pipeline": [],
+          "external_prototypes": "missing-lib.json"})",
+      "external_prototypes: failed to read",
+      "pipeline missing prototype file is rejected");
+
+  NativeConfig MissingConfig;
+  std::string FileError;
+  Ok &= expect(
+      !loadNativeExternalPrototypesFileIntoConfig("", MissingConfig, FileError) &&
+          contains(FileError, "external_prototypes"),
+      "empty CLI prototype path is rejected (got: " + FileError + ")");
+  FileError.clear();
+  const std::string MissingPath = Dir + "/missing-cli-lib.json";
+  Ok &= expect(
+      !loadNativeExternalPrototypesFileIntoConfig(MissingPath, MissingConfig,
+                                                  FileError) &&
+          contains(FileError, MissingPath),
+      "missing CLI prototype file is rejected with path (got: " + FileError +
+          ")");
+  Ok &= expect(!MissingConfig.InlineExternalPrototypes.has_value() &&
+                   MissingConfig.ExternalPrototypeFiles.empty(),
+               "failed CLI prototype load leaves config unchanged");
+  return Ok;
+}
+
 } // namespace
 
 int main() {
@@ -607,6 +1396,13 @@ int main() {
   Ok &= testInlinePrototypesAndCallsites(Dir);
   Ok &= testSemanticHintsMerge(Dir);
   Ok &= testFuncOccurrenceHints(Dir);
+  Ok &= testSemanticHintsExternalPrototypesArray(Dir);
+  Ok &= testPipelineConfigExternalPrototypesForms(Dir);
+  Ok &= testExternalPrototypeFileAndSemanticHintsOverlay(Dir);
+  Ok &= testBuiltinPrototypeOverlayAndExplicitOnly(Dir);
+  Ok &= testConfigMutationAtomicity(Dir);
+  Ok &= testEmptyExternalPrototypesArray(Dir);
+  Ok &= testExternalPrototypesValueErrors(Dir);
   std::filesystem::remove_all(Dir);
   if (!Ok) {
     return EXIT_FAILURE;

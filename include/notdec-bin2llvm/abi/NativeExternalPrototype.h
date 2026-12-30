@@ -99,6 +99,12 @@ std::optional<NativeExternalPrototypeMap>
 loadNativeExternalPrototypesJson(llvm::StringRef path,
                                  std::string &errorMessage);
 
+// 仅加载 JSON 文件本身显式声明的外部原型条目（不预填内置默认表），
+// 用于按顺序叠加多个库级原型文件及内联覆盖。
+std::optional<NativeExternalPrototypeMap>
+loadNativeExternalPrototypesFileJson(llvm::StringRef path,
+                                     std::string &errorMessage);
+
 // 解析内联的外部原型映射（JSON object 的 key 是符号名，value 是原型对象），
 // 结果合并进 prototypes（同名条目覆盖）。失败时 errorMessage 带符号名前缀。
 bool parseNativeExternalPrototypesObject(

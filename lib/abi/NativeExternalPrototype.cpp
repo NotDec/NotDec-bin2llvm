@@ -271,6 +271,52 @@ bool loadPrototypeArray(const llvm::json::Array &array,
   return true;
 }
 
+std::optional<NativeExternalPrototypeMap>
+loadPrototypeJsonFile(llvm::StringRef path,
+                      NativeExternalPrototypeMap prototypes,
+                      std::string &errorMessage) {
+  auto buffer = llvm::MemoryBuffer::getFile(path);
+  if (!buffer) {
+    errorMessage = "failed to read " + path.str() + ": " +
+                   buffer.getError().message();
+    return std::nullopt;
+  }
+
+  auto parsed = llvm::json::parse(buffer.get()->getBuffer());
+  if (!parsed) {
+    std::string message;
+    llvm::raw_string_ostream os(message);
+    llvm::logAllUnhandledErrors(parsed.takeError(), os, "");
+    errorMessage = "failed to parse " + path.str() + ": " + message;
+    return std::nullopt;
+  }
+
+  if (const llvm::json::Object *root = parsed->getAsObject()) {
+    if (const llvm::json::Array *array = root->getArray("prototypes")) {
+      if (!loadPrototypeArray(*array, prototypes, errorMessage)) {
+        errorMessage = path.str() + ": " + errorMessage;
+        return std::nullopt;
+      }
+      return prototypes;
+    }
+    if (!loadPrototypeMap(*root, prototypes, errorMessage)) {
+      errorMessage = path.str() + ": " + errorMessage;
+      return std::nullopt;
+    }
+    return prototypes;
+  }
+  if (const llvm::json::Array *array = parsed->getAsArray()) {
+    if (!loadPrototypeArray(*array, prototypes, errorMessage)) {
+      errorMessage = path.str() + ": " + errorMessage;
+      return std::nullopt;
+    }
+    return prototypes;
+  }
+
+  errorMessage = path.str() + ": root must be object or array";
+  return std::nullopt;
+}
+
 } // namespace
 
 const NativeExternalPrototypeMap &defaultNativeExternalPrototypes() {
@@ -1706,47 +1752,15 @@ std::string mapLegacyX86ReturnRegisterForAbi(
 std::optional<NativeExternalPrototypeMap>
 loadNativeExternalPrototypesJson(llvm::StringRef path,
                                  std::string &errorMessage) {
-  auto buffer = llvm::MemoryBuffer::getFile(path);
-  if (!buffer) {
-    errorMessage = "failed to read " + path.str() + ": " +
-                   buffer.getError().message();
-    return std::nullopt;
-  }
+  return loadPrototypeJsonFile(path, defaultNativeExternalPrototypes(),
+                               errorMessage);
+}
 
-  auto parsed = llvm::json::parse(buffer.get()->getBuffer());
-  if (!parsed) {
-    std::string message;
-    llvm::raw_string_ostream os(message);
-    llvm::logAllUnhandledErrors(parsed.takeError(), os, "");
-    errorMessage = "failed to parse " + path.str() + ": " + message;
-    return std::nullopt;
-  }
-
-  NativeExternalPrototypeMap prototypes = defaultNativeExternalPrototypes();
-  if (const llvm::json::Object *root = parsed->getAsObject()) {
-    if (const llvm::json::Array *array = root->getArray("prototypes")) {
-      if (!loadPrototypeArray(*array, prototypes, errorMessage)) {
-        errorMessage = path.str() + ": " + errorMessage;
-        return std::nullopt;
-      }
-      return prototypes;
-    }
-    if (!loadPrototypeMap(*root, prototypes, errorMessage)) {
-      errorMessage = path.str() + ": " + errorMessage;
-      return std::nullopt;
-    }
-    return prototypes;
-  }
-  if (const llvm::json::Array *array = parsed->getAsArray()) {
-    if (!loadPrototypeArray(*array, prototypes, errorMessage)) {
-      errorMessage = path.str() + ": " + errorMessage;
-      return std::nullopt;
-    }
-    return prototypes;
-  }
-
-  errorMessage = path.str() + ": root must be object or array";
-  return std::nullopt;
+std::optional<NativeExternalPrototypeMap>
+loadNativeExternalPrototypesFileJson(llvm::StringRef path,
+                                     std::string &errorMessage) {
+  return loadPrototypeJsonFile(path, NativeExternalPrototypeMap{},
+                               errorMessage);
 }
 
 bool parseNativeExternalPrototypesObject(

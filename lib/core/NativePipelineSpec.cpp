@@ -496,6 +496,92 @@ bool resolveExternalPrototypesPath(const std::string &RawPath,
   return true;
 }
 
+// 按 key 覆写合并原型映射（后加载者覆盖先加载者）。
+void mergeExternalPrototypeMap(NativeExternalPrototypeMap &Out,
+                               NativeExternalPrototypeMap &In) {
+  for (auto &Entry : In) {
+    Out[Entry.first] = std::move(Entry.second);
+  }
+}
+
+bool loadResolvedExternalPrototypesFile(
+    const std::string &ResolvedPath, StringRef ErrorPrefix,
+    NativeExternalPrototypeMap &Out,
+    std::vector<std::pair<std::string, std::string>> *LoadedFiles,
+    std::string &Error) {
+  std::string PrototypeError;
+  std::optional<NativeExternalPrototypeMap> Loaded =
+      loadNativeExternalPrototypesFileJson(ResolvedPath, PrototypeError);
+  if (!Loaded) {
+    Error = (ErrorPrefix + ": " + PrototypeError).str();
+    return false;
+  }
+  std::string Sha256;
+  std::string HashError;
+  if (!hashFile(ResolvedPath, Sha256, HashError)) {
+    Error = (ErrorPrefix + ": " + HashError).str();
+    return false;
+  }
+  if (LoadedFiles != nullptr) {
+    LoadedFiles->emplace_back(ResolvedPath, Sha256);
+  }
+  // 只合并文件显式声明的条目并按 key 覆写：既不会把未提及的内置符号带进
+  // InlineExternalPrototypes，也能让后加载文件把内置符号显式改回默认值。
+  mergeExternalPrototypeMap(Out, *Loaded);
+  return true;
+}
+
+bool loadExternalPrototypesValue(
+    const Value &Val, StringRef BaseDir, StringRef ErrorPrefix,
+    NativeExternalPrototypeMap &Out,
+    std::vector<std::pair<std::string, std::string>> *LoadedFiles,
+    std::string &Error) {
+  if (const Object *ExternalObject = Val.getAsObject()) {
+    NativeExternalPrototypeMap Parsed;
+    std::string PrototypeError;
+    if (!parseNativeExternalPrototypesObject(*ExternalObject, Parsed,
+                                             PrototypeError)) {
+      Error = (ErrorPrefix + ": " + PrototypeError).str();
+      return false;
+    }
+    mergeExternalPrototypeMap(Out, Parsed);
+    return true;
+  }
+  if (std::optional<StringRef> PathString = Val.getAsString()) {
+    if (PathString->empty()) {
+      Error = (ErrorPrefix + ": expected non-empty string path").str();
+      return false;
+    }
+    std::string Base =
+        BaseDir.empty()
+            ? std::string(".")
+            : normalizePath(fs::absolute(fs::path(BaseDir.str())));
+    std::string ResolvedPath =
+        resolveAgainstRoot(Base, PathString->str());
+    return loadResolvedExternalPrototypesFile(
+        ResolvedPath, ErrorPrefix, Out, LoadedFiles, Error);
+  }
+  if (const Array *Items = Val.getAsArray()) {
+    for (size_t I = 0; I < Items->size(); ++I) {
+      const Value &Element = (*Items)[I];
+      std::string ElementPrefix =
+          (ErrorPrefix + "[" + llvm::Twine(I) + "]").str();
+      if (Element.getAsObject() == nullptr &&
+          !Element.getAsString().has_value()) {
+        Error = ElementPrefix + ": expected object or string path";
+        return false;
+      }
+      if (!loadExternalPrototypesValue(Element, BaseDir, ElementPrefix, Out,
+                                       LoadedFiles, Error)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  Error = (ErrorPrefix + ": expected object, string path, or array").str();
+  return false;
+}
+
 // --- 各 stage 的 options ----------------------------------------------------
 
 bool parseInstCombineOptions(const Object &Options, StringRef Path,
@@ -1078,18 +1164,17 @@ std::optional<NativeConfig> parseNativeConfig(StringRef Text,
   }
 
   if (const Value *ExternalPrototypes = Root->get("external_prototypes")) {
-    const Object *ExternalObject = ExternalPrototypes->getAsObject();
-    if (ExternalObject == nullptr) {
-      Error = "external_prototypes: expected inline object";
-      return std::nullopt;
-    }
     NativeExternalPrototypeMap Prototypes;
-    if (!parseNativeExternalPrototypesObject(*ExternalObject, Prototypes,
-                                             Error)) {
-      Error = "external_prototypes: " + Error;
+    if (!loadExternalPrototypesValue(
+            *ExternalPrototypes, Config.RootPath, "external_prototypes",
+            Prototypes,
+            &Config.ExternalPrototypeFiles, Error)) {
       return std::nullopt;
     }
-    Config.InlineExternalPrototypes = std::move(Prototypes);
+    if (!Config.InlineExternalPrototypes) {
+      Config.InlineExternalPrototypes.emplace();
+    }
+    mergeExternalPrototypeMap(*Config.InlineExternalPrototypes, Prototypes);
   }
 
   if (const Value *Functions = Root->get("functions")) {
@@ -1153,65 +1238,83 @@ bool loadNativeSemanticHintsIntoConfig(StringRef Path, NativeConfig &Config,
   std::string BaseDir =
       normalizePath(fs::path(AbsoluteHintsPath).parent_path());
 
+  bool HasExternalPrototypes = false;
+  NativeExternalPrototypeMap ParsedPrototypes;
+  std::vector<std::pair<std::string, std::string>> LoadedFiles;
   if (const Value *ExternalPrototypes = Root->get("external_prototypes")) {
-    NativeExternalPrototypeMap ParsedPrototypes;
-    if (const Object *ExternalObject = ExternalPrototypes->getAsObject()) {
-      std::string PrototypeError;
-      if (!parseNativeExternalPrototypesObject(
-              *ExternalObject, ParsedPrototypes, PrototypeError)) {
-        Error = Path.str() + ": external_prototypes: " + PrototypeError;
-        return false;
-      }
-    } else if (std::optional<StringRef> PrototypePath =
-                   ExternalPrototypes->getAsString()) {
-      std::string ResolvedPath =
-          resolveAgainstRoot(BaseDir, PrototypePath->str());
-      std::string PrototypeError;
-      std::optional<NativeExternalPrototypeMap> Loaded =
-          loadNativeExternalPrototypesJson(ResolvedPath, PrototypeError);
-      if (!Loaded) {
-        Error = Path.str() + ": external_prototypes: " + PrototypeError;
-        return false;
-      }
-      ParsedPrototypes = std::move(*Loaded);
-    } else {
-      Error = Path.str() +
-              ": external_prototypes: expected object or string path";
+    if (!loadExternalPrototypesValue(*ExternalPrototypes, BaseDir,
+                                     "external_prototypes", ParsedPrototypes,
+                                     &LoadedFiles, Error)) {
+      Error = Path.str() + ": " + Error;
       return false;
     }
-    if (!Config.InlineExternalPrototypes) {
-      Config.InlineExternalPrototypes.emplace();
-    }
-    for (auto &Entry : ParsedPrototypes) {
-      (*Config.InlineExternalPrototypes)[Entry.first] =
-          std::move(Entry.second);
-    }
+    HasExternalPrototypes = true;
   }
 
+  std::vector<NativeFunctionConfig> ParsedFunctions;
   if (const Value *Functions = Root->get("functions")) {
-    std::vector<NativeFunctionConfig> ParsedFunctions;
     if (!parseFunctionArray(*Functions, "functions", ParsedFunctions, Error)) {
       Error = Path.str() + ": " + Error;
       return false;
     }
-    Config.Functions.insert(
-        Config.Functions.end(),
-        std::make_move_iterator(ParsedFunctions.begin()),
-        std::make_move_iterator(ParsedFunctions.end()));
   }
 
+  std::vector<NativeCallsiteHint> ParsedCallsites;
   if (const Value *Callsites = Root->get("callsites")) {
-    std::vector<NativeCallsiteHint> ParsedCallsites;
     if (!parseCallsites(*Callsites, "callsites", ParsedCallsites, Error)) {
       Error = Path.str() + ": " + Error;
       return false;
     }
-    Config.Callsites.insert(
-        Config.Callsites.end(),
-        std::make_move_iterator(ParsedCallsites.begin()),
-        std::make_move_iterator(ParsedCallsites.end()));
   }
 
+  // 整份文件全部校验通过后一次性提交，保证任何一步失败时 Config 保持原样。
+  if (HasExternalPrototypes) {
+    if (!Config.InlineExternalPrototypes) {
+      Config.InlineExternalPrototypes.emplace();
+    }
+    mergeExternalPrototypeMap(*Config.InlineExternalPrototypes,
+                              ParsedPrototypes);
+  }
+  Config.ExternalPrototypeFiles.insert(
+      Config.ExternalPrototypeFiles.end(),
+      std::make_move_iterator(LoadedFiles.begin()),
+      std::make_move_iterator(LoadedFiles.end()));
+  Config.Functions.insert(
+      Config.Functions.end(),
+      std::make_move_iterator(ParsedFunctions.begin()),
+      std::make_move_iterator(ParsedFunctions.end()));
+  Config.Callsites.insert(
+      Config.Callsites.end(),
+      std::make_move_iterator(ParsedCallsites.begin()),
+      std::make_move_iterator(ParsedCallsites.end()));
+  return true;
+}
+
+bool loadNativeExternalPrototypesFileIntoConfig(StringRef Path,
+                                                NativeConfig &Config,
+                                                std::string &Error) {
+  if (Path.empty()) {
+    Error = "external_prototypes: expected non-empty string path";
+    return false;
+  }
+  std::string ResolvedPath =
+      normalizePath(fs::absolute(fs::path(Path.str())));
+  NativeExternalPrototypeMap ParsedPrototypes;
+  std::vector<std::pair<std::string, std::string>> LoadedFiles;
+  if (!loadResolvedExternalPrototypesFile(
+          ResolvedPath, "external_prototypes", ParsedPrototypes,
+          &LoadedFiles, Error)) {
+    return false;
+  }
+  if (!Config.InlineExternalPrototypes) {
+    Config.InlineExternalPrototypes.emplace();
+  }
+  mergeExternalPrototypeMap(*Config.InlineExternalPrototypes,
+                            ParsedPrototypes);
+  Config.ExternalPrototypeFiles.insert(
+      Config.ExternalPrototypeFiles.end(),
+      std::make_move_iterator(LoadedFiles.begin()),
+      std::make_move_iterator(LoadedFiles.end()));
   return true;
 }
 
@@ -1904,6 +2007,9 @@ llvm::json::Object nativeConfigManifest(const NativeConfig &Config) {
     File["sha256"] = Sha256;
     Files.push_back(std::move(File));
   };
+  for (const auto &Entry : Config.ExternalPrototypeFiles) {
+    addExternalPrototypeFile(Entry.first, Entry.second);
+  }
   for (const NativeStageConfig &Stage : Config.Pipeline) {
     switch (Stage.Kind) {
     case NativeStageKind::LocalRegisterSSA:
@@ -1968,6 +2074,9 @@ void attachNativeConfigMetadata(llvm::Module &Module,
     };
     Node->addOperand(llvm::MDNode::get(Context, Fields));
   };
+  for (const auto &Entry : Config.ExternalPrototypeFiles) {
+    addExternalPrototypeNode(Entry.first, Entry.second);
+  }
   for (const NativeStageConfig &Stage : Config.Pipeline) {
     switch (Stage.Kind) {
     case NativeStageKind::LocalRegisterSSA:
