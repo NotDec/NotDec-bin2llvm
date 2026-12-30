@@ -176,10 +176,10 @@ ELF / PE 机器码
 | `fortune` x86_64 | `2cb048e` | 1/1 verify OK | **0** | 0 | 0 | 全量端到端 |
 | `fortune` i386 | `5afeb72` | 1/1 verify OK | **26** | 0 | 0 | `EBX=21, EDI=1, ESP=4` |
 | `gcc13` coreutils | `30673cc` | **428/428** verify OK | **718** | **0** | 4 | full clean，`runs/latest`；`0-read=378/428`、`poison=0` |
-| `clang22` coreutils `sem-equiv` | `8148d76` | **428/428** verify OK（28,226 函数） | **289** | 4 | **0** | `20261229-d3-float-gap-spill-clang22-all428-sem-equiv`（及 `b29e8c0` 决策项 1 单独验证 `20261229-d1-root-float-clang22-all428-sem-equiv`）：428/428 verify OK、`EQ=10,735`、`NEQ=439`、reads `301→289`，相对 `363212e`（`NEQ=447`）均 **0 例 `EQ→NEQ` 回归**且 `NEQ` 净降 8 例 |
+| `clang22` coreutils `sem-equiv` | `8ac1e98` | **428/428** verify OK（28,226 函数） | **291** | 4 | **0** | `20261229-8ac1e98-clang22-all428-sem-equiv`：428/428 verify OK、`EQ=10,745`（较 `8148d76` `10,735` `+10`）、相对 `8148d76` 逐函数比对 **0 例 `EQ→NEQ` 回归**（新增求解 109 例全部为既有 `TIMEOUT→NEQ`，含 `locale_charset` 66 / `argmatch_invalid` 41） |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件 | `a64b349` | **18/18** verify OK | **682** | 6 | 3 | `runs/latest-bench2large`（`20261229-a64b349-bench2large-all18`，串行 `--start-stage stack-frame-rewrite`）：总残留读较 `fd72bd7`（`960`）再降 **-29.0%**（`-278`），0 回归；`wolfssl` `117→27`（`-76.9%`，`wolfSSL_accept: 65→0`）、`ffmpeg-libavcodec` `279→203`（`-76`）、`vim` `170→107`（`-63`）、`ffmpeg-libavfilter` `166→137`（`-29`）、`python` `30→18`（`-12`）、`ffmpeg-libswresample` `8→2`（`-6`）、`memcached` `4→2`（`R9: 2→0`）、`ffmpeg-libavutil` `37→37`（恢复 24 个真实 `float`/`double` 根函数签名）；0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
+| `bench2-large` 全套 18 件 | `8ac1e98` | **18/18** verify OK | **652** | **4** | 3 | `runs/latest-bench2large`（`20261229-8ac1e98-bench2large-all18`，串行 `--start-stage stack-frame-rewrite`）：总残留读较 `a64b349`（`682`）再降 **-4.4%**（`-30`），`unobserved` `6→4`；`ffmpeg-libavutil` `37→18`（`-19`，`RDX` 18→0）、`ffmpeg-libavcodec` `203→191`（`-12`，6 例 `chk=True` canary 清零、`FUN_1f8ca0` 19 例分段 callee-saved 读全清）、`ffmpeg-libavformat` `91→89`（`-2`）、`ffmpeg-libavfilter` `unobserved 3→1`；0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界
