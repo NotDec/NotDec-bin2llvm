@@ -107,3 +107,66 @@
    - **`ffmpeg-libavcodec`**（190 reads，当前最大剩余目标，复用 `prototypes/ffmpeg.json` + `--proto-preflight` + `--fast-extract` 闭环标定，新增公开 `av_*` 符号反哺入 `prototypes/ffmpeg.json`）；
    - **`ffmpeg-libswscale`**（34 reads）与 **`ffmpeg-libavutil`**（18 reads）；
    - **`python`**（18 reads）与 **`memcached`**（2 reads）视进度一并收口，并运行 `summarize_bench2_agent.py` 产出全套实证汇总。
+
+---
+
+## 3. 执行、复审与实测验收记录（2026-12-30 ~ 2026-12-31）
+
+全部仓库代码改动均严格遵循“独立 worktree → `dsh` 执行 → Reviewer 二次审计与独立复测 → 独立只读 `dsh` 复审（收口至 `0 Blocker / 0 Major`）→ `worktrees/MERGE-LOCK` 线性快进合流 → 释放 worktree”闭环；全部重任务均通过 `/sn640/run-heavy.sh` 运行。
+
+### 3.1 线 A — Cut A1：共享帧区间 / 调用点栈形参映射 / 未逃逸逻辑栈对象分区收口
+
+- **提交**：**`36e249b`** (`refactor(stack,register): unify frame byte-range overlap, callsite SP offset mapping, and sound non-escaping slot partitioning`)
+- **规模**：15 个文件（`+1009/-316`，含 494+139 行新增单测）。
+- **核心落地内容**：
+  1. **`NativeFrameUtils` 扩展为统一帧底座**：
+     - 新增 `__int128` 溢出安全字节区间重叠接口 `nativeByteRangesOverlap`，一次性替换全库全部 **7 处**重复实现（`NativeStackCanaryCleanup.cpp`、`NativeSpillReloadForward.cpp`、`NativeStackFrame.cpp` 两处、`NativeLocalSsaEffectSummary.cpp`、`RegisterDemandFrame.cpp` 两处、`RegisterInterfaceCleanup.cpp`），并同步将 `RegisterInterfaceCleanup.cpp` 的 `storeRangeContainsEscapedPointer` 与重叠区间计算改为 `__int128` 消除溢出 UB；
+     - 新增 Phase 1–3 共享调用点栈形参偏移映射接口 `readNativeCallsiteSpOffset` / `resolveNativeCallerFrameStackOffset`，彻底消除 `RegisterDemandFrame.cpp`（Phase 2）与 `RegisterInterfaceCallRewrite.cpp`（Phase 3）的逐行双份复制；
+     - `NativeStackAddress.cpp::addressForNativeFramePointer` 直接委托 `resolveNativeFrameConstantOffset(..., true, true)`，删除重复的 `nativeFramePointerAddress` / `nativeFrameIntegerAddress`；
+     - 将 `NativeLocalSsaEffectSummary.cpp`、`NativeQuickPreScanAndEvidence.cpp`、`RegisterDemandExitSources.cpp`、`NativeStackFrame.cpp` 残余原始 `starts_with("notdec_stack.native")` 统一为 `isNativeStackAlloca`。
+  2. **逻辑栈对象分区升级（`NativeStackFrame.cpp::splitNonEscapingNativeStackSlots`）**：
+     - 放宽候选至经 `nativeFrameEscapes(*alloca, {false, false}) == false` 严格证得**零逃逸**的 `notdec_stack.native` 与 `notdec_stack.aligned` 静态 `[N x i8]` 帧；
+     - 升级 `collectNonEscapingFrameSlotAccesses` 支持无副作用同地址空间派生链（含 `ptrtoint + const add/sub + inttoptr` 往返与无损位重组），严格拒绝 `AddrSpaceCast` 与跨地址空间访问，并按 `max(allocaAlign, accessAlign)` 继承对齐，将非重叠、有读、类型一致的标量槽组拆分为 `stack_slot_<offset>` 并执行 `PromoteMemToReg` 及不动点死派生指令清理；
+     - 逃逸帧仍严格不拆，规避负偏移 / `container_of` 别名风险。
+- **两轮独立只读复审收口**：
+  - 首轮独立只读复审（`/tmp/dsh-cutA1-review.jsonl`）精准捕获 **1 Blocker / 2 Major**：B1（`AddrSpaceCast` 与跨 AS `IntToPtr` 未拦、新 slot 未继承原 AS）、M1（`RegisterInterfaceCleanup.cpp::rangesOverlap` 第 7 处未委托与溢出 UB）、M2（拆分 `notdec_stack.aligned` 时新 slot 未继承 `max(allocaAlign, accessAlign)`）；
+  - 聚焦收口后（`/tmp/dsh-cutA1-polish.jsonl`）补齐 3 组对应正/负例单测，二轮独立只读复审（`/tmp/dsh-cutA1-review2.jsonl`）结论 **`0 Blocker / 0 Major`**；
+  - 独立复跑 6 个单测二进制（`native_spill_reload_forward_test`、`native_register_stack_test`、`native_stack_pad_slot_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_interface_test`）**6/6 PASS**。
+- **全量 `clang22` 428 语义护栏（`36e249b`）**：
+  1. 全量 lift + LLVM 22 verify + audit（`20261230-36e249b-clang22-all428-lift`，耗时 254.9s）：**`428/428 verify_ok`**、**`unknown = 0`**、**`audit_reads = 291`**；
+  2. 逐 case 与已过全量 Alive2 的 `20261229-8ac1e98-clang22-all428-sem-equiv` 做 SHA-256 比对：**`419/428` 字节完全一致**，仅 `9` 个 `O0` case（`chcon`/`chgrp`/`chmod`/`chown`/`du`/`expr`/`factor`/`mv`/`rm`）存在 2–4 行独立 `phi` 节点顺序差异；
+  3. 对全部 9 个变更 case 运行真实 Alive2 `sem-equiv`（`20261230-36e249b-clang22-changed9-sem-equiv`，耗时 1881.7s）：逐函数对比 **`EQ: 710 → 712`（净增 `+2`）、`NEQ: 14 → 14`、`EQ → NEQ` 回归 = `0`**（合全套 428 case / 28,226 函数 **`EQ = 10,747`、`0` 回归**）。
+
+### 3.2 线 B — Cut B1：可复用 Agent 工具与 FFmpeg 库级原型沉淀（`/sn640/NotDec-bin2llvm-Bench/`）
+
+全部脚本改动已通过 `py_compile`、工具校验与端到端实跑验证：
+- **`prototypes/ffmpeg.json`**（403 → 503 行）：从 56 个扩充至 **68 个** FFmpeg 6.x 公开 C API 原型（新增 `av_frame_copy`/`av_frame_ref`/`av_frame_move_ref`/`av_buffer_create`/`av_image_check_size2`/`av_image_fill_arrays`/`av_malloc_array`/`av_mallocz_array`/`av_reallocp_array`/`av_fast_malloc`/`av_fast_padded_malloc`/`av_fast_realloc`），经 `notdec-native-llvm --print-config --external-prototypes prototypes/ffmpeg.json` 校验通过；
+- **`prototypes/registry.json`**（新建，10 行）：库级原型自动匹配规则（`ffmpeg-*` → `prototypes/ffmpeg.json`）；
+- **`scripts/verify_agent_hints.py`**（330 → 685 行）：新增 `--fast-extract` / `--extract-funcs`（利用 LLVM 22 `llvm-extract` 仅抽取 hints 涉及函数，实现 0.2–3s 秒级局部验证，绝不覆写全量 `agent/out.ll`）；实测 `ffmpeg-libavcodec` 中 Agent 调用 `--fast-extract` **18 次**，整件墙钟仅 57.5 分钟（148 步），较同等体量 `ffmpeg-libavfilter`（104.5 分钟 / 220 步）提速约 **45%**；
+- **`scripts/agent_evidence.py`**（1152 → 1288 行）：支持可重复 `--external-prototypes`，自动过滤已预加载库级符号并报告覆盖比例（如 `ffmpeg-libavcodec` 覆盖 `11/13` 未知外部原型根因）；
+- **`scripts/run_agent_override.py`**（1250 → 1576 行）：新增 `--auto-prototypes`、`--proto-preflight`（原型预飞短路：若纯库级原型已归 0 则直接跳过 `dsh` 落盘验证产物，如 `ffmpeg-libswresample` 0.976s 零 token 归 0）、大二进制批处理快检提示词，并在 `status.json` 记录 `proto_only_reads` 与 `external_prototypes`；
+- **`scripts/summarize_bench2_agent.py`**（新建，448 行）：一键汇总 18 件双轨矩阵（Markdown + TSV）；
+- 更新 `runs/latest-bench2large` 软链指向 `20261230-df7d58c-bench2large-all18`，补齐 `ffmpeg-libavformat/agent/status.json`。
+
+### 3.3 线 B — `bench2-large` 全套 18 件端到端 Agent 交互闭环总表（13/13 非零全覆盖）
+
+基于 `runs/20261230-df7d58c-bench2large-all18`（产物归档于 `agent_closure_summary.md` / `agent_closure_summary.tsv`），全套 **18/18 `verify_ok`**、**13/13 非零二进制完成端到端 Agent 闭环**、**`unmatched_hints = 0`**：
+
+| 二进制 | 静态基线 reads | 原型预飞 reads | Agent 闭环 reads | 降幅 | verify / unmatched | hints (P/C/F) | 步数 / 耗时 | 关键标定摘要 |
+|---|---:|---:|---:|---:|---|---|---:|---|
+| `ffmpeg-libavcodec` | `190` | `178` | **`141`** | **`-49` (-25.8%)** | OK / `0` | `2/24/16` | `148` / `3447s` | 复用 `ffmpeg.json` 覆盖 11/13 外部原型（预飞 `-12`），补 2 个第三方原型（`vpx_codec_get_caps`/`MFXVideoCORE_SetHandle`）+ 24 callsites + 16 functions；调用 `--fast-extract` 18 次；`external 33→15`、`store 126→84`、`RDX 24→12` |
+| `ffmpeg-libavfilter` | `138` | - | **`53`** | **`-85` (-61.6%)** | OK / `0` | `12/24/24` | `220` / `6269s` | Round 2 完成，复用并反哺 `ffmpeg.json` |
+| `ffmpeg-libavformat` | `89` | - | **`26`** | **`-63` (-70.8%)** | OK / `0` | `11/5/2` | - | Round 2 完成，全部 caller-saved 读归零 |
+| `ffmpeg-libavutil` | `18` | `18` | **`11`** | **`-7` (-38.9%)** | OK / `0` | `0/16/5` | `183` / `2179s` | `abi_return 2→0`、`RAX`/`R8`/`RSI` 全清，仅余 callee-saved 与硬件 `XCR0` |
+| `ffmpeg-libswresample` | `2` | **`0`** | **`0`** | **`-2` (-100%)** | OK / `0` | `0/0/0` | `0` / `1.0s` | `--auto-prototypes --proto-preflight` 纯库级原型（`av_malloc_array`）秒级零 token 短路归 0 |
+| `ffmpeg-libswscale` | `34` | `36` | **`16`** | **`-18` (-52.9%)** | OK / `0` | `0/17/0` | `76` / `834s` | `av_log` 变参 + 15 处内部间接派发返回契约；`indirect 13→0`、`abi_return 4→0`、`control 5→0` |
+| `vim` | `48` | - | **`27`** | **`-21` (-43.8%)** | OK / `0` | `3/1/86` | `172` / `4279s` | Round 2 完成，`RAX 19→0` |
+| `wolfssl` | `28` | - | **`27`** | **`-1` (-3.6%)** | OK / `0` | `0/0/2` | `135` / `1208s` | 钉死 2 个 `void` 回调遍历 API；严守红线未强压 18 条 `RSP` 栈实参/动态栈读 |
+| `python` | `18` | - | **`12`** | **`-6` (-33.3%)** | OK / `0` | `1/2/30` | `199` / `3194s` | `XML_ExpatVersionInfo` `{RAX,RDX}` 原型 + 30 个 CPython `void` API + 2 处 `FUN_12f490` `stack_arg_bytes=8`；`abi_return 3→0` |
+| `tmux` | `17` | - | **`8`** | **`-9` (-52.9%)** | OK / `0` | `0/1/2` | `62` / `609s` | Round 2 完成，`vararg consumers` 与 `hints` 全清 |
+| `libuv` | `4` | - | **`1`** | **`-3` (-75.0%)** | OK / `0` | `0/0/7` | `58` / `477s` | 7 个 `void` 函数签名清零全部 `abi_return`，保守留 1 条 `R13.entry.gap_read` |
+| `php-ffi` | `3` | - | **`0`** | **`-3` (-100%)** | OK / `0` | `0/0/1` | `31` / `129s` | 1 条 `FUN_12cd0` `void` 签名归 0 |
+| `memcached` | `2` | - | **`2`** | **`0`** | OK / `0` | `0/1/0` | `29` / `184s` | 修正 `__fprintf_chk` 变参签名（去多余参数），严守红线不强压 2 条动态栈/VLA `RSP.entry` 读 |
+| 其余 5 件静态已 0-read | `0` | - | **`0`** | `0` | 5/5 OK | - | - | `fortune`、`php-calendar`、`php-sockets`、`vsftpd`、`wrk` |
+| **全套 18 件合计** | **`591`** | - | **`324`** | **`-267` (-45.2%)** | **18/18 OK / 0** | `29/91/175` | `1313` / `22811s` | 0-read 增至 **7/18**；全部 13/13 非零样本闭环收口且 0 违背 soundness 红线 |
+

@@ -201,8 +201,14 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   ```bash
   python3 scripts/agent_evidence.py --audit <agent/baseline_audit.txt> \
       --baseline-ir <baseline-out.ll> --snapshot "$SNAP" --binary "$BIN" \
-      --tool "$TOOL" -o <agent/evidence.md>
+      --tool "$TOOL" [--external-prototypes prototypes/ffmpeg.json] \
+      -o <agent/evidence.md>
   ```
+
+  传入 `--external-prototypes` 时，`agent_evidence.py` 会自动剔除已由库级原型包覆盖的
+  `external_prototype` 根因并在摘要标出覆盖数；Bench 编排器 `run_agent_override.py` 支持
+  `--auto-prototypes`（按 `prototypes/registry.json` 自动匹配库级原型）与 `--proto-preflight`
+  （先以纯库级原型跑预飞基线，若已归 0 则直接短路跳过 Agent，否则基于预飞残留审计生成证据包）。
 
   再看 `audit.txt` 首行 `reads`、`sinks:`、`units:` 以及 `vararg consumers:` 与
   **`semantic override hints:`**，锁定根因调用点（§2，含 `func_occurrence=`/`causal=`）。
@@ -227,16 +233,28 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
 
   优先用一键验证器（依次完成 hints JSON 校验、从起点快照重跑、LLVM 22 verify +
   `metrics.json` `verify.ok` 核对、新 IR audit、hinted caller 的 `store ` 计数对比），
-  并捕获未匹配告警：
+  并捕获未匹配告警。对于大二进制（>2 MiB），迭代探索期优先用 `--fast-extract`（通过 LLVM 22
+  `llvm-extract` 仅抽取 hints 涉及函数到 `agent/fast_check/`，1–3s 完成校验且不覆写全量产物），
+  累计一批确定根因后再跑全量验证：
 
   ```bash
+  # 大二进制秒级局部快检（不覆写 agent/out.ll）：
+  python3 scripts/verify_agent_hints.py --fast-extract --snapshot "$SNAP" \
+      --hints <agent/semantic-hints.json> --agent-dir <agent/> --tool "$TOOL" \
+      --config configs/default-pipeline.json --start-stage stack-frame-rewrite \
+      [--external-prototypes prototypes/ffmpeg.json]
+
+  # 全量端到端验证：
   python3 scripts/verify_agent_hints.py --snapshot "$SNAP" \
       --hints <agent/semantic-hints.json> --baseline-ir <baseline-out.ll> \
       --agent-dir <agent/> --tool "$TOOL" \
-      --config configs/default-pipeline.json --start-stage stack-frame-rewrite
+      --config configs/default-pipeline.json --start-stage stack-frame-rewrite \
+      [--external-prototypes prototypes/ffmpeg.json]
   # 紧凑输出：reads=<old>-><new> verify=<OK|FAIL> unmatched_hints=<N> caller_store_deltas=<FN:old->new,...>
   # unmatched_hints>0 或 verify=FAIL 时会打印具体告警/错误行，verify 失败时退出码非 0
   ```
+
+  批量闭环汇总（`bench2-large`）：`python3 scripts/summarize_bench2_agent.py --run-id latest-bench2large`。
 
   手工等价命令（验证器不可用时）：
 

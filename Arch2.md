@@ -24,7 +24,7 @@ ELF / PE 机器码
   -> stack-frame-rewrite（NativeStackFrameRewrite + NativeStackPadSlot）
       可证明为本地栈帧的 RSP/RBP 访问转为 notdec_stack.native alloca
       复用与 NativeVarArgRewrite 统一的只读 pre-frame SysV 变参检测与精确栈实参上界证明（ExactUpperBound），识别并清理栈对齐补位槽（含经不可恢复中止类 noreturn 支路的 callee-saved 死 pop 回收与前向优先双向槽可达性判定）
-      与 register/ 共享只读基础模块 NativeFrameUtils（本地帧 alloca 分类、常量帧偏移、帧逃逸与安全低区、无损位重组剥离）
+      与 register/ 共享只读基础模块 NativeFrameUtils（本地帧 alloca 分类、常量帧偏移、溢出安全字节区间重叠、Phase 1–3 调用点栈形参偏移映射、帧逃逸与安全低区、无损位重组剥离）
   -> Phase 1: local-register-ssa（NativeLocalRegisterSSA）
       1. 外部与内部 noreturn 传递闭包不动点截断（truncateKnownAndDerivedNoReturnCalls）
       2. 栈 canary 清理；寄存器指针 PHI、x87 窗口、浮点控制寄存器（fpcr/fpsr/MXCSR）规整
@@ -135,7 +135,7 @@ ELF / PE 机器码
 2. **后置 sound 死接口裁剪（`NativeDeadInterfaceElimination`）**：
    - 重写并局部化简后（默认 `!Options.Sound` 模式），运行纯 LLVM IR 级不动点 DRFE/DAE（与 `InstCombine + BDCE + SimplifyCFG` 交替迭代，上限 8 轮）：仅针对接口可改的内部非变参直接调用函数，通过全局最小不动点结构体返回字段活跃性分析（穿透 `phi`/`select`/`insertvalue` 转发链消除自递归与互递归死返回字段环；非单索引 `extractvalue` 用户含直接 `ret %call` 保持保守全活）删除全模块无外部观察者的结构体多返回死字段，并删除函数体内 `use_empty` 的死形参（保留普通单标量返回类型不裁为 `void`，以维持逐函数语义等价），同步按新索引重排 `!notdec.register.returns` 与 `!notdec.register.params` 元数据。
 3. **收尾清理**：
-   - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理）、晚期 `runNativeStackCanaryCleanup` 与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
+   - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理，以及基于 `NativeFrameUtils` 的严格零逃逸 `notdec_stack.native`/`notdec_stack.aligned` 逻辑栈对象分区与 `PromoteMemToReg` 提升——支持同地址空间 `ptrtoint + const add/sub + inttoptr` 往返且继承 `max(allocaAlign, accessAlign)`，逃逸帧严格不拆）、晚期 `runNativeStackCanaryCleanup` 与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
 
 ---
 
@@ -177,10 +177,10 @@ ELF / PE 机器码
 | `fortune` x86_64 | `2cb048e` | 1/1 verify OK | **0** | 0 | 0 | 全量端到端 |
 | `fortune` i386 | `5afeb72` | 1/1 verify OK | **26** | 0 | 0 | `EBX=21, EDI=1, ESP=4` |
 | `gcc13` coreutils | `30673cc` | **428/428** verify OK | **718** | **0** | 4 | full clean，`runs/latest`；`0-read=378/428`、`poison=0` |
-| `clang22` coreutils `sem-equiv` | `df7d58c` | **428/428** verify OK（28,226 函数） | **291** | 4 | **0** | `20261230-df7d58c-clang22-all428-lift`：428/428 verify OK、`unknown=0`，逐 case 与已过全量 Alive2 验证的 `20261229-8ac1e98-clang22-all428-sem-equiv`（`EQ=10,745`、`0` 例 `EQ→NEQ` 回归）SHA-256 比对 **`changed=0/428`** |
+| `clang22` coreutils `sem-equiv` | `36e249b` | **428/428** verify OK（28,226 函数） | **291** | 4 | **0** | `20261230-36e249b-clang22-all428-lift` + `20261230-36e249b-clang22-changed9-sem-equiv`：428/428 verify OK、`unknown=0`；与已过全量 Alive2 验证的 `8ac1e98` 基线比对 **419/428 字节完全一致**，全部 9 个变更 `O0` case 经真实 Alive2 验证 **`EQ: 710→712`（合全套 `EQ=10,747`）、`0` 例 `EQ→NEQ` 回归** |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件（纯静态） | `df7d58c` | **18/18** verify OK | **591** | **4** | 3 | `runs/latest-bench2large`（`20261230-df7d58c-bench2large-all18`，含 `.cold` FDE 边界恢复与 `NativeFrameUtils`/`NativeStackPadSlot` 刷新快照）：较 `8ac1e98`（`652`）再降 **-9.4%**（`-61`）；`vim` `109→48`（515 处 `.cold` 伪 stub 清零）、`php-ffi` 42 处 / `ffmpeg-libavfilter` 15 处伪 stub 清零、`ffmpeg-libavcodec` `191→190`；0-read 5/18；叠加 Agent 交互闭环实测 4 件合计 `292→114`（`-61.0%`：`libavformat 89→26`、`libavfilter 138→53`、`vim 48→27`、`tmux 17→8`，全部 verify OK、`unmatched_hints=0`） |
+| `bench2-large` 全套 18 件（纯静态 + 全套 Agent 闭环） | `df7d58c` | **18/18** verify OK | **591 → 324** | **4** | 3 | `runs/latest-bench2large`（`20261230-df7d58c-bench2large-all18`）：纯静态 `652 → 591`（`-9.4%`，0-read 5/18）；叠加库级原型（`prototypes/ffmpeg.json` 68 符号 + `registry.json`）与全套 **13/13 非零二进制 Agent 交互闭环**后总残留读 **`591 → 324`（`-267` / `-45.2%`，0-read 增至 7/18，18/18 verify OK、`unmatched_hints=0`）**：`libavcodec 190→141`、`libavfilter 138→53`、`libavformat 89→26`、`libswscale 34→16`、`libavutil 18→11`、`libswresample 2→0`（原型预飞短路）、`vim 48→27`、`wolfssl 28→27`、`python 18→12`、`tmux 17→8`、`libuv 4→1`、`php-ffi 3→0`、`memcached 2→2` |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界
