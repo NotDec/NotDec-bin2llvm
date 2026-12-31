@@ -15,16 +15,24 @@
 
 namespace {
 
-llvm::GlobalVariable *createRegisterGlobal(llvm::Module &module,
-                                           llvm::StringRef name) {
+llvm::GlobalVariable *createRegisterGlobalWithUnit(llvm::Module &module,
+                                                   llvm::StringRef name,
+                                                   llvm::StringRef unit) {
   llvm::LLVMContext &context = module.getContext();
   auto *global = new llvm::GlobalVariable(
       module, llvm::Type::getInt64Ty(context), false,
       llvm::GlobalValue::ExternalLinkage, nullptr, name);
+  const std::string metadata = ("name=" + unit).str();
   global->setMetadata(
       "notdec.register",
-      llvm::MDNode::get(context, {llvm::MDString::get(context, "name=RAX")}));
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, metadata)}));
   return global;
+}
+
+llvm::GlobalVariable *createRegisterGlobal(llvm::Module &module,
+                                           llvm::StringRef name) {
+  return createRegisterGlobalWithUnit(module, name, "RAX");
 }
 
 llvm::LoadInst *createEntryRead(llvm::Module &module,
@@ -553,6 +561,278 @@ bool testLargeCandidateSetFallbackMatchesBitmap() {
   return true;
 }
 
+// abi_return_root 聚合：内部 callee 的 RAX/RDX 读汇聚到导出根函数
+// root_many（RAX 经 PHI 多路径仍只计 1 次），root_one 直接返回 RAX 读；
+// 按 reads 降序输出，位于 external_prototype 之后、调用点行之前；
+// 有直接调用者的内部 callee 不得输出为 abi_return_root。
+bool testAbiReturnRootAggregationAndOrdering() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-abi-return-root-test",
+                      context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx =
+      createRegisterGlobalWithUnit(module, "RDX", "RDX");
+
+  llvm::Function *calleeRax = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "callee_rax", module);
+  llvm::IRBuilder<> calleeRaxBuilder(
+      llvm::BasicBlock::Create(context, "entry", calleeRax));
+  llvm::LoadInst *raxRead =
+      createEntryRead(module, rax, calleeRaxBuilder, "rax_read");
+  calleeRaxBuilder.CreateRet(raxRead);
+
+  llvm::Function *calleeRdx = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "callee_rdx", module);
+  llvm::IRBuilder<> calleeRdxBuilder(
+      llvm::BasicBlock::Create(context, "entry", calleeRdx));
+  llvm::LoadInst *rdxRead =
+      createEntryRead(module, rdx, calleeRdxBuilder, "rdx_read");
+  calleeRdxBuilder.CreateRet(rdxRead);
+
+  llvm::Function *rootMany = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "root_many", module);
+  llvm::BasicBlock *rootEntry =
+      llvm::BasicBlock::Create(context, "entry", rootMany);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", rootMany);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", rootMany);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", rootMany);
+  llvm::IRBuilder<> rootBuilder(rootEntry);
+  llvm::CallInst *raxCall =
+      rootBuilder.CreateCall(calleeRax, {}, "rax_call");
+  rootBuilder.CreateCondBr(
+      rootBuilder.CreateICmpEQ(raxCall, rootBuilder.getInt64(0)), left,
+      right);
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::Value *leftValue =
+      leftBuilder.CreateAdd(raxCall, leftBuilder.getInt64(1), "left_value");
+  leftBuilder.CreateBr(merge);
+  llvm::IRBuilder<> rightBuilder(right);
+  llvm::Value *rightValue =
+      rightBuilder.CreateAdd(raxCall, rightBuilder.getInt64(2), "right_value");
+  rightBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *phi = mergeBuilder.CreatePHI(i64, 2, "merge_phi");
+  phi->addIncoming(leftValue, left);
+  phi->addIncoming(rightValue, right);
+  llvm::CallInst *rdxCall =
+      mergeBuilder.CreateCall(calleeRdx, {}, "rdx_call");
+  llvm::Value *sum = mergeBuilder.CreateAdd(phi, rdxCall, "sum");
+  mergeBuilder.CreateRet(sum);
+
+  llvm::Function *rootOne = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "root_one", module);
+  llvm::IRBuilder<> rootOneBuilder(
+      llvm::BasicBlock::Create(context, "entry", rootOne));
+  llvm::LoadInst *rootOneRead =
+      createEntryRead(module, rax, rootOneBuilder, "root_one_read");
+  rootOneBuilder.CreateRet(rootOneRead);
+
+  llvm::Function *oracle = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_widget_init", module);
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *hintCaller = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "hint_caller", module);
+  llvm::IRBuilder<> hintBuilder(
+      llvm::BasicBlock::Create(context, "entry", hintCaller));
+  llvm::LoadInst *extRead =
+      createEntryRead(module, rax, hintBuilder, "ext_read");
+  llvm::LoadInst *varRead =
+      createEntryRead(module, rax, hintBuilder, "var_read");
+  hintBuilder.CreateCall(oracle, {extRead});
+  hintBuilder.CreateCall(fmt, {hintBuilder.getInt64(0), varRead});
+  hintBuilder.CreateRet(hintBuilder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+
+  const std::string externalLine =
+      "    external_prototype callee=av_widget_init callsites=1 reads=1 "
+      "causal=arg_flow\n";
+  const std::string rootManyLine =
+      "    abi_return_root function=root_many reads=2 units=RAX,RDX\n";
+  const std::string rootOneLine =
+      "    abi_return_root function=root_one reads=1 units=RAX\n";
+  const std::string variadicLine =
+      "    variadic_callsite caller=hint_caller block=entry "
+      "callee=__fprintf_chk occurrence=0 reads=1 func_occurrence=0 "
+      "causal=arg_flow\n";
+  const size_t externalPos = text.find(externalLine);
+  const size_t rootManyPos = text.find(rootManyLine);
+  const size_t rootOnePos = text.find(rootOneLine);
+  const size_t variadicPos = text.find(variadicLine);
+  if (externalPos == std::string::npos ||
+      rootManyPos == std::string::npos ||
+      rootOnePos == std::string::npos ||
+      variadicPos == std::string::npos ||
+      !(externalPos < rootManyPos && rootManyPos < rootOnePos &&
+        rootOnePos < variadicPos) ||
+      countOccurrences(text, "abi_return_root ") != 2 ||
+      text.find("abi_return_root function=callee_rax") != std::string::npos ||
+      text.find("abi_return_root function=callee_rdx") != std::string::npos) {
+    std::cerr << "abi_return_root aggregation/ordering mismatch:\n"
+              << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// 仅存在一个把寄存器读直接返回的无直接调用者根函数，模块中没有任何
+// external/变参/间接调用，semantic override hints 仍须输出 abi_return_root。
+bool testAbiReturnRootOnlyWithoutCallsiteHints() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-abi-return-only-test",
+                      context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *root = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "only_root", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", root));
+  llvm::LoadInst *read =
+      createEntryRead(module, rax, builder, "only_read");
+  builder.CreateRet(read);
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string expected =
+      "    abi_return_root function=only_root reads=1 units=RAX\n";
+  if (text.find("  semantic override hints:\n") == std::string::npos ||
+      text.find(expected) == std::string::npos ||
+      countOccurrences(text, "abi_return_root ") != 1 ||
+      text.find("external_prototype") != std::string::npos ||
+      text.find("variadic_callsite") != std::string::npos ||
+      text.find("indirect_callsite") != std::string::npos) {
+    std::cerr << "abi_return_root-only hint mismatch:\n" << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT=1 强制 abi_return_root
+// 候选数超过阈值走 generation-stamped worklist 回退路径；与位图路径输出
+// 必须逐字节一致，测试后恢复原环境变量。
+bool testAbiReturnRootFallbackMatchesBitmap() {
+  struct EnvVarGuard {
+    std::string Name;
+    bool HadValue = false;
+    std::string Value;
+
+    explicit EnvVarGuard(const char *name) : Name(name) {
+      if (const char *value = std::getenv(name)) {
+        HadValue = true;
+        Value = value;
+      }
+    }
+    ~EnvVarGuard() {
+      if (HadValue) {
+        setenv(Name.c_str(), Value.c_str(), 1);
+      } else {
+        unsetenv(Name.c_str());
+      }
+    }
+  };
+
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-abi-return-fallback-test",
+                      context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx =
+      createRegisterGlobalWithUnit(module, "RDX", "RDX");
+
+  llvm::Function *mid = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "fallback_mid", module);
+  llvm::IRBuilder<> midBuilder(
+      llvm::BasicBlock::Create(context, "entry", mid));
+  llvm::LoadInst *midRead =
+      createEntryRead(module, rax, midBuilder, "fallback_mid_read");
+  midBuilder.CreateRet(midRead);
+
+  llvm::Function *rootA = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "fallback_root_a", module);
+  llvm::IRBuilder<> rootABuilder(
+      llvm::BasicBlock::Create(context, "entry", rootA));
+  llvm::CallInst *midCall =
+      rootABuilder.CreateCall(mid, {}, "fallback_mid_call");
+  rootABuilder.CreateRet(midCall);
+
+  llvm::Function *rootB = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "fallback_root_b", module);
+  llvm::IRBuilder<> rootBBuilder(
+      llvm::BasicBlock::Create(context, "entry", rootB));
+  llvm::LoadInst *rootBRead =
+      createEntryRead(module, rdx, rootBBuilder, "fallback_root_b_read");
+  rootBBuilder.CreateRet(rootBRead);
+
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "fallback_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::LoadInst *callerRead =
+      createEntryRead(module, rax, callerBuilder, "fallback_caller_read");
+  callerBuilder.CreateCall(fmt,
+                           {callerBuilder.getInt64(0), callerRead});
+  callerBuilder.CreateRet(callerBuilder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string fallbackText;
+  std::string bitmapText;
+  {
+    EnvVarGuard guard("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT");
+    setenv("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT", "1", 1);
+    llvm::raw_string_ostream fallbackStream(fallbackText);
+    analysis.print(fallbackStream);
+    setenv("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT", "1000000", 1);
+    llvm::raw_string_ostream bitmapStream(bitmapText);
+    analysis.print(bitmapStream);
+  }
+
+  const std::string rootALine =
+      "    abi_return_root function=fallback_root_a reads=1 units=RAX\n";
+  const std::string rootBLine =
+      "    abi_return_root function=fallback_root_b reads=1 units=RDX\n";
+  const std::string variadicLine =
+      "    variadic_callsite caller=fallback_caller block=entry "
+      "callee=__fprintf_chk occurrence=0 reads=1 func_occurrence=0 "
+      "causal=arg_flow\n";
+  if (fallbackText != bitmapText ||
+      fallbackText.find(rootALine) == std::string::npos ||
+      fallbackText.find(rootBLine) == std::string::npos ||
+      fallbackText.find(variadicLine) == std::string::npos) {
+    std::cerr << "abi_return_root fallback/bitmap mismatch: fallback_len="
+              << fallbackText.size() << " bitmap_len=" << bitmapText.size()
+              << "\nfallback:\n"
+              << fallbackText << "\nbitmap:\n"
+              << bitmapText << "\n";
+    return false;
+  }
+  return true;
+}
+
 // 两条读：一条经返回链到达导出函数返回（observed），一条只到没人用的调用
 // 结果（unobserved/dead）。
 int main() {
@@ -640,7 +920,10 @@ int main() {
       !testExternalPrototypeAggregationAndOrdering() ||
       !testInternalPseudoSymbolDeclarationsExcludedFromHints() ||
       !testUnknownExternalSymbolCrossCallerAggregation() ||
-      !testLargeCandidateSetFallbackMatchesBitmap()) {
+      !testLargeCandidateSetFallbackMatchesBitmap() ||
+      !testAbiReturnRootAggregationAndOrdering() ||
+      !testAbiReturnRootOnlyWithoutCallsiteHints() ||
+      !testAbiReturnRootFallbackMatchesBitmap()) {
     return 1;
   }
   std::cout << "native-register-read-provenance-test: OK\n";
