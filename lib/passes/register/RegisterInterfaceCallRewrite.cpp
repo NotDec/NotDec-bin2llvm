@@ -439,10 +439,11 @@ llvm::Value *InterfaceRewriter::buildArgForSlot(
 }
 
 // 100% sound 护栏：判断被尾调用栈实参消费的入口栈槽 store 是否可删除。
-// 仅当 store 与尾调用同块、非 volatile/atomic、块终结于 ReturnInst、地址
-// 解析为 EntryStackPointer 且 Offset >= ABI.StackShift，并且 store 之后到
-// ret 之间没有任何可能读取该内存的 load、重叠写、其他可分析调用或地址
-// 逃逸时，才允许删除。任何不确定情况都保守保留 store。
+// 仅当 store 与尾调用同块且 store 先于尾调用、非 volatile/atomic、从该块
+// 沿无条件 BranchInst 最多经过 4 个基本块（含起始块）到达 ReturnInst 终结
+// 的块、地址解析为 EntryStackPointer 且 Offset >= ABI.StackShift，并且
+// store 之后到最终 ret 之间没有任何可能读取该内存的 load、重叠写、其他
+// 可分析调用或地址逃逸时，才允许删除。任何不确定情况都保守保留 store。
 bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     llvm::StoreInst &store, llvm::Instruction *rewrittenCall,
     llvm::Function &function,
@@ -450,11 +451,33 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
   llvm::BasicBlock *block = store.getParent();
   if (block == nullptr || rewrittenCall == nullptr ||
       rewrittenCall->getParent() != block || store.isVolatile() ||
-      store.isAtomic()) {
+      store.isAtomic() || !store.comesBefore(rewrittenCall)) {
     return false;
   }
-  llvm::Instruction *terminator = block->getTerminator();
-  if (llvm::isa_and_nonnull<llvm::ReturnInst>(terminator) == false) {
+  // SimplifyCFG may merge the tail-call block with a shared `common.ret`
+  // block via unconditional branches.  Follow at most 4 blocks (including
+  // the starting block) and require the chain to end in a ReturnInst block.
+  llvm::SmallVector<llvm::BasicBlock *, 4> tailChain;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 8> visitedBlocks;
+  llvm::BasicBlock *cursorBlock = block;
+  bool foundReturnBlock = false;
+  while (cursorBlock != nullptr && tailChain.size() < 4) {
+    if (!visitedBlocks.insert(cursorBlock).second) {
+      return false;
+    }
+    tailChain.push_back(cursorBlock);
+    llvm::Instruction *blockTerminator = cursorBlock->getTerminator();
+    if (llvm::isa_and_nonnull<llvm::ReturnInst>(blockTerminator)) {
+      foundReturnBlock = true;
+      break;
+    }
+    auto *branch = llvm::dyn_cast_or_null<llvm::BranchInst>(blockTerminator);
+    if (branch == nullptr || !branch->isUnconditional()) {
+      return false;
+    }
+    cursorBlock = branch->getSuccessor(0);
+  }
+  if (!foundReturnBlock) {
     return false;
   }
   if (Abi.StackShift >
@@ -532,13 +555,10 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     }
     return false;
   };
-  // store 之后到 ReturnInst 之间不得有非寄存器全局 load、重叠写或其他可
+  // store 之后到最终 ReturnInst 之间（含后续无条件后继块中 terminator
+  // 之前的指令，跳过 PHINode）不得有非寄存器全局 load、重叠写或其他可
   // 分析调用（notdec.reg.* / notdec.register.callsite_sp.* 等辅助锚点除外）。
-  for (llvm::Instruction *cursor = store.getNextNode(); cursor != nullptr;
-       cursor = cursor->getNextNode()) {
-    if (cursor == terminator) {
-      break;
-    }
+  auto instructionSafeAfterStore = [&](llvm::Instruction *cursor) -> bool {
     if (llvm::isa<llvm::AtomicRMWInst>(cursor) ||
         llvm::isa<llvm::AtomicCmpXchgInst>(cursor) ||
         llvm::isa<llvm::FenceInst>(cursor)) {
@@ -548,12 +568,12 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
       if (registerGlobalReferencedBy(load->getPointerOperand()) == nullptr) {
         return false;
       }
-      continue;
+      return true;
     }
     if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(cursor)) {
       if (registerGlobalReferencedBy(otherStore->getPointerOperand()) !=
           nullptr) {
-        continue;
+        return true;
       }
       std::optional<NativeStackAddress> otherAddress =
           analysis->addressForPointer(otherStore->getPointerOperand());
@@ -576,20 +596,21 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
                                  &otherEnd)) {
         return false;
       }
-      if (otherBegin < storeEnd && storeBegin < otherEnd) {
+      if (nativeByteRangesOverlap(storeBegin, storeSize, otherBegin,
+                                  otherSize)) {
         return false;
       }
-      continue;
+      return true;
     }
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(cursor)) {
       if (call == rewrittenCall || isAllowedBoundaryHelper(*call)) {
-        continue;
+        return true;
       }
       // 纯只读调用（如尾声标志计算里的 llvm.ctpop）不读写内存，无法观察
       // 被清理的栈槽，放行其副作用检查。
       if (call->doesNotAccessMemory() && call->willReturn() &&
           call->doesNotThrow()) {
-        continue;
+        return true;
       }
       return false;
     }
@@ -597,6 +618,22 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     // 允许的边界辅助调用）都保守阻止删除。
     if (cursor->mayReadFromMemory()) {
       return false;
+    }
+    return true;
+  };
+  for (size_t chainIndex = 0; chainIndex < tailChain.size(); ++chainIndex) {
+    llvm::BasicBlock *chainBlock = tailChain[chainIndex];
+    llvm::Instruction *chainTerminator = chainBlock->getTerminator();
+    llvm::Instruction *cursor =
+        chainIndex == 0 ? store.getNextNode() : &chainBlock->front();
+    for (; cursor != nullptr && cursor != chainTerminator;
+         cursor = cursor->getNextNode()) {
+      if (chainIndex != 0 && llvm::isa<llvm::PHINode>(cursor)) {
+        continue;
+      }
+      if (!instructionSafeAfterStore(cursor)) {
+        return false;
+      }
     }
   }
   // 全函数范围的入口栈地址逃逸检查：任何解析为 EntryStackPointer 的值都

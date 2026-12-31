@@ -10011,6 +10011,220 @@ bool testTailCallStackStoreKeptWhenAndIdentityFlowsToRax() {
                   "module failed verifier after escape-and-identity test");
 }
 
+struct TailCallCommonRetFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::WeakTrackingVH Store8;
+  llvm::WeakTrackingVH Store16;
+};
+
+TailCallCommonRetFixture createTailCallCommonRetCaller(
+    llvm::Module &module, bool extraLoadInCommonRet, bool setCanaryMetadata) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tailcall_common_ret_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "tailcall_common_ret_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *calleeRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *ptr8 = builder.CreateIntToPtr(
+        builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "callee.stack8.address"),
+        ptrType);
+    llvm::Value *value8 =
+        builder.CreateLoad(i64Type, ptr8, "callee.stack8.load");
+    llvm::Value *ptr16 = builder.CreateIntToPtr(
+        builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 16),
+                          "callee.stack16.address"),
+        ptrType);
+    llvm::Value *value16 =
+        builder.CreateLoad(i64Type, ptr16, "callee.stack16.load");
+    llvm::Value *sum =
+        builder.CreateAdd(value8, value16, "callee.stack.sum");
+    builder.CreateStore(sum, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "tailcall_common_ret_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *commonRet =
+      llvm::BasicBlock::Create(context, "common.ret", caller);
+  llvm::StoreInst *store8 = nullptr;
+  llvm::StoreInst *store16 = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    // 触发 Phase 1 动态 SP 标记，让尾调用栈实参走 callsite_sp 路径。
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *ptr8 = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "outgoing.stack8.address"),
+        ptrType, "outgoing.stack8.ptr");
+    store8 = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x1111222233334444ULL), ptr8);
+    llvm::Value *ptr16 = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 16),
+                          "outgoing.stack16.address"),
+        ptrType, "outgoing.stack16.ptr");
+    store16 = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x5555666677778888ULL), ptr16);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateBr(commonRet);
+  }
+  {
+    llvm::IRBuilder<> builder(commonRet);
+    llvm::PHINode *phi =
+        builder.CreatePHI(i64Type, 1, "common.ret.phi");
+    phi->addIncoming(llvm::ConstantInt::get(i64Type, 0), entry);
+    if (extraLoadInCommonRet) {
+      auto *extraGlobal = new llvm::GlobalVariable(
+          module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+          "tailcall_common_ret_extra_mem");
+      llvm::LoadInst *extraLoad =
+          builder.CreateLoad(i64Type, extraGlobal, "common.ret.extra.load");
+      extraLoad->setVolatile(true);
+    }
+    builder.CreateRetVoid();
+  }
+  if (setCanaryMetadata) {
+    caller->setMetadata("notdec.canary.check_removed",
+                        llvm::MDNode::get(context, {}));
+  }
+
+  TailCallCommonRetFixture fixture;
+  fixture.Caller = caller;
+  fixture.Store8 = llvm::WeakTrackingVH(store8);
+  fixture.Store16 = llvm::WeakTrackingVH(store16);
+  return fixture;
+}
+
+// 正例：尾调用前写 [RSP.entry+8]/[RSP.entry+16]，尾调用后经无条件分支到
+// 仅含 phi + ret 的 common.ret。死 store 必须沿无条件分支链完成安全扫描后
+// 清理，最终无残留 @RSP 读，且 !notdec.canary.check_removed 临时函数级
+// metadata 不得泄漏到最终 IR。
+bool testTailCallStackStoresErasedAcrossCommonRetBranch() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-common-ret", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  TailCallCommonRetFixture fixture =
+      createTailCallCommonRetCaller(module, /*extraLoadInCommonRet=*/false,
+                                    /*setCanaryMetadata=*/true);
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+  bool ok = expect(fixture.Caller != nullptr &&
+                       fixture.Caller->getMetadata(
+                           "notdec.canary.check_removed") != nullptr,
+                   "common.ret caller did not start with canary metadata");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "common.ret tail-call case left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) ==
+                   nullptr,
+               "common.ret tail-call kept the [RSP.entry+8] dead store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) ==
+                   nullptr,
+               "common.ret tail-call kept the [RSP.entry+16] dead store");
+  llvm::Function *caller = module.getFunction("tailcall_common_ret_caller");
+  ok &= expect(caller != nullptr, "common.ret caller is missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "tailcall_common_ret_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "common.ret tail call lost its two stack arguments");
+    if (call != nullptr) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "common.ret tail call lost its tail marker");
+    }
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "common.ret tail call kept a residual %RSP load");
+  bool metadataLeaked = false;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    if (function.getMetadata("notdec.canary.check_removed") != nullptr) {
+      metadataLeaked = true;
+    }
+  }
+  ok &= expect(!metadataLeaked,
+               "temporary notdec.canary.check_removed metadata leaked into "
+               "final IR");
+  return ok && verifyOk(module,
+                        "module failed verifier after common.ret tail-call "
+                        "cleanup test");
+}
+
+// 负例：common.ret 在 ret 前含非寄存器内存 load 时，跨分支链的扫描必须
+// 保守保留 [RSP.entry+off] store，不能误判为死写出。
+bool testTailCallStackStoresKeptWhenCommonRetLoadsMemory() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-common-ret-load", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  TailCallCommonRetFixture fixture =
+      createTailCallCommonRetCaller(module, /*extraLoadInCommonRet=*/true,
+                                    /*setCanaryMetadata=*/false);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "common.ret load guard test left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) !=
+                   nullptr,
+               "common.ret non-register load erased the [RSP.entry+8] store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) !=
+                   nullptr,
+               "common.ret non-register load erased the [RSP.entry+16] store");
+  llvm::Function *caller = module.getFunction("tailcall_common_ret_caller");
+  ok &= expect(caller != nullptr, "common.ret load guard caller is missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "tailcall_common_ret_callee");
+    ok &= expect(
+        call != nullptr && call->arg_size() == 2,
+        "common.ret load guard tail call lost its two stack arguments");
+    if (call != nullptr) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "common.ret load guard tail call lost its tail marker");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after common.ret load guard "
+                        "test");
+}
+
 // T2：caller 以单条 i80 写（10 字节）写 notdec_stack.native+0，传递
 // SysV x86-64 long double 的 16 字节对齐栈槽；callee 按两个 i64 分别读
 // [RSP.entry+8]（frame+0 低 64 位）与 [RSP.entry+16]（frame+8 高半段，
@@ -17123,6 +17337,8 @@ int main() {
   ok &= testTailCallStackStoreKeptAcrossFence();
   ok &= testTailCallStackStoreKeptWhenAddressFeedsExitValue();
   ok &= testTailCallStackStoreKeptWhenAndIdentityFlowsToRax();
+  ok &= testTailCallStackStoresErasedAcrossCommonRetBranch();
+  ok &= testTailCallStackStoresKeptWhenCommonRetLoadsMemory();
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
   ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
   ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();

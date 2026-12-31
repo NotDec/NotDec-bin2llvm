@@ -700,6 +700,113 @@ bool stackPointerSavedCanaryPointer(llvm::Value *pointer,
   return offset && *offset != 0;
 }
 
+// Function-level `!notdec.canary.check_removed` payload schema.  The node is
+// a temporary Phase 1 -> Phase 3 handoff that records which stack-canary check
+// was actually removed by this pass:
+//   !{ <entry>, ... }
+// where an entry is either an exact native-frame slot identity
+//   !{ !"slot", !"<frame-alloca-name>", i64 <slot-offset> }
+// or, when the removed check's saved-load address could not be resolved to a
+// native frame alloca (e.g. raw `%RSP + const` before stack-clash probing was
+// rewritten), a raw stack-pointer phase marker
+//   !{ !"raw_sp" }
+// An empty `!{}` carries no slot identity proof and must not enable the
+// orphan-prologue fast path.
+constexpr const char *CanaryCheckRemovedMetadataName =
+    "notdec.canary.check_removed";
+
+bool isRawSpCanaryCheckRemovedEntry(const llvm::MDNode *entry) {
+  if (entry == nullptr || entry->getNumOperands() != 1) {
+    return false;
+  }
+  auto *tag =
+      llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(0).get());
+  return tag != nullptr && tag->getString() == "raw_sp";
+}
+
+bool isExactCanarySlotEntry(const llvm::MDNode *entry,
+                            llvm::StringRef frameName, int64_t slotOffset) {
+  if (entry == nullptr || entry->getNumOperands() != 3) {
+    return false;
+  }
+  auto *tag =
+      llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(0).get());
+  auto *frame =
+      llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(1).get());
+  auto *offsetMetadata = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+      entry->getOperand(2).get());
+  if (tag == nullptr || frame == nullptr || offsetMetadata == nullptr ||
+      tag->getString() != "slot" || frame->getString() != frameName) {
+    return false;
+  }
+  auto *offset =
+      llvm::dyn_cast_or_null<llvm::ConstantInt>(offsetMetadata->getValue());
+  return offset != nullptr && offset->getType()->isIntegerTy(64) &&
+         offset->getSExtValue() == slotOffset;
+}
+
+bool canaryCheckRemovedMetadataHasRawSp(const llvm::MDNode *metadata) {
+  if (metadata == nullptr) {
+    return false;
+  }
+  for (unsigned index = 0; index < metadata->getNumOperands(); ++index) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(
+        metadata->getOperand(index).get());
+    if (entry != nullptr && isRawSpCanaryCheckRemovedEntry(entry)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool canaryCheckRemovedMetadataHasExactSlot(const llvm::MDNode *metadata,
+                                            llvm::StringRef frameName,
+                                            int64_t slotOffset) {
+  if (metadata == nullptr) {
+    return false;
+  }
+  for (unsigned index = 0; index < metadata->getNumOperands(); ++index) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(
+        metadata->getOperand(index).get());
+    if (entry != nullptr &&
+        isExactCanarySlotEntry(entry, frameName, slotOffset)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void recordCanaryCheckRemovedProof(llvm::Function &function,
+                                   llvm::StringRef frameName,
+                                   std::optional<int64_t> slotOffset) {
+  llvm::LLVMContext &context = function.getContext();
+  llvm::MDNode *existing =
+      function.getMetadata(CanaryCheckRemovedMetadataName);
+  llvm::SmallVector<llvm::Metadata *, 4> entries;
+  if (existing != nullptr) {
+    entries.reserve(existing->getNumOperands() + 1);
+    for (unsigned index = 0; index < existing->getNumOperands(); ++index) {
+      entries.push_back(existing->getOperand(index).get());
+    }
+  }
+  if (slotOffset) {
+    if (!canaryCheckRemovedMetadataHasExactSlot(existing, frameName,
+                                                *slotOffset)) {
+      llvm::Metadata *operands[] = {
+          llvm::MDString::get(context, "slot"),
+          llvm::MDString::get(context, frameName),
+          llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+              llvm::Type::getInt64Ty(context), *slotOffset))};
+      entries.push_back(llvm::MDNode::get(context, operands));
+    }
+  } else if (!canaryCheckRemovedMetadataHasRawSp(existing)) {
+    llvm::Metadata *operands[] = {llvm::MDString::get(context, "raw_sp")};
+    entries.push_back(llvm::MDNode::get(context, operands));
+  }
+  function.setMetadata(CanaryCheckRemovedMetadataName,
+                       llvm::MDNode::get(context, entries));
+}
+
 bool functionCallsStackCheckFail(const llvm::Function &function);
 
 std::optional<std::pair<llvm::AllocaInst *, int64_t>>
@@ -707,6 +814,12 @@ resolveFrameConstantOffset(llvm::Value *value,
                            const llvm::Instruction *contextInst,
                            const llvm::DataLayout &layout,
                            const llvm::DominatorTree &domTree);
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
+                                     const llvm::Instruction *contextInst,
+                                     const llvm::DataLayout &layout,
+                                     const llvm::DominatorTree &domTree);
 
 bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
                                     const llvm::LoadInst *ignoredSavedLoad,
@@ -730,9 +843,13 @@ bool loadIsSavedCanarySlot(llvm::LoadInst &load,
   if (function == nullptr || function->getParent() == nullptr) {
     return false;
   }
-  return resolveNativeFrameConstantOffset(
-             load.getPointerOperand(),
-             function->getParent()->getDataLayout())
+  const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+  if (resolveNativeFrameConstantOffset(load.getPointerOperand(), layout)) {
+    return true;
+  }
+  llvm::DominatorTree dominators(*function);
+  return resolveStackClashLoopExitFrameOffset(load.getPointerOperand(), &load,
+                                              layout, dominators)
       .has_value();
 }
 
@@ -1611,7 +1728,8 @@ llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad,
       framePointerRegisterOffset(savedLoad.getPointerOperand(),
                                  stackPointerRegister);
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> savedNativeSlot =
-      resolveNativeFrameConstantOffset(savedLoad.getPointerOperand(), layout);
+      resolveFrameConstantOffset(savedLoad.getPointerOperand(), &savedLoad,
+                                 layout, dominators);
 
   auto hasExplicitLocalOverwrite = [&](llvm::StoreInst &candidateStore) {
     if (savedNativeSlot) {
@@ -1676,7 +1794,8 @@ llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad,
       matched = true;
     } else if (savedNativeSlot) {
       if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> storeSlot =
-              resolveNativeFrameConstantOffset(store->getPointerOperand(), layout)) {
+              resolveFrameConstantOffset(store->getPointerOperand(), store,
+                                         layout, dominators)) {
         if (*storeSlot == *savedNativeSlot) {
           if (!dominators.dominates(store, &savedLoad)) {
             continue;
@@ -2123,11 +2242,29 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
     }
   }
   llvm::Function *function = branch.getFunction();
-  if (function == nullptr) {
+  if (function == nullptr || function->getParent() == nullptr) {
     return false;
   }
   if (savedLoad == nullptr || tlsCanaryLoad == nullptr || !tlsAddress) {
     return false;
+  }
+
+  // Capture the saved-load slot identity before any IR is erased.  When the
+  // address resolves to a fixed native frame slot record that exact slot;
+  // otherwise record the raw-SP phase marker so a later orphan-store cleanup
+  // can only use its fast path under the narrow unique-slot handoff rules.
+  const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> removedCheckSlot =
+      resolveNativeFrameConstantOffset(savedLoad->getPointerOperand(), layout);
+  if (!removedCheckSlot) {
+    llvm::DominatorTree dominators(*function);
+    removedCheckSlot = resolveStackClashLoopExitFrameOffset(
+        savedLoad->getPointerOperand(), savedLoad, layout, dominators);
+  }
+  std::optional<std::pair<std::string, int64_t>> removedCheckSlotIdentity;
+  if (removedCheckSlot) {
+    removedCheckSlotIdentity.emplace(removedCheckSlot->first->getName().str(),
+                                     removedCheckSlot->second);
   }
 
   llvm::BasicBlock *checkBlock = branch.getParent();
@@ -2344,6 +2481,12 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   if (llvm::removeUnreachableBlocks(*function) &&
       function->size() < blockCountBefore) {
     summary.FailBlocksRemoved += blockCountBefore - function->size();
+  }
+  if (removedCheckSlotIdentity) {
+    recordCanaryCheckRemovedProof(*function, removedCheckSlotIdentity->first,
+                                  removedCheckSlotIdentity->second);
+  } else {
+    recordCanaryCheckRemovedProof(*function, {}, std::nullopt);
   }
   ++summary.CanaryChecksRemoved;
   return true;
@@ -2867,7 +3010,8 @@ bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
   const llvm::DataLayout &layout = function->getParent()->getDataLayout();
   llvm::DominatorTree dominators(*function);
   if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> storeSlot =
-          resolveNativeFrameConstantOffset(store.getPointerOperand(), layout)) {
+          resolveFrameConstantOffset(store.getPointerOperand(), &store, layout,
+                                     dominators)) {
     llvm::AllocaInst *frame = storeSlot->first;
     int64_t slotOffset = storeSlot->second;
     uint64_t slotSize =
@@ -3406,6 +3550,24 @@ void collectTlsCanaryStoreUsers(
   }
 }
 
+bool isOnlyNativeStackFrameAlloca(llvm::Function &function,
+                                  const llvm::AllocaInst &frame) {
+  const llvm::AllocaInst *onlyFrame = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca == nullptr ||
+        !isNativeStackAlloca(*alloca, /*includeAligned=*/true,
+                             /*includeShadow=*/false)) {
+      continue;
+    }
+    if (onlyFrame != nullptr) {
+      return false;
+    }
+    onlyFrame = alloca;
+  }
+  return onlyFrame == &frame;
+}
+
 // 序言已把 TLS canary 保存进 native 帧，但函数没有可识别的尾声检查
 // （noreturn 截断、verror/abort 路径等），槽位也没有任何活跃读者。此类
 // 保存和它的 TLS load 都是孤儿，可安全删除；仍被读取或经 ptrtoint/调用
@@ -3413,7 +3575,6 @@ void collectTlsCanaryStoreUsers(
 void eraseOrphanPrologueCanaryStores(
     llvm::Function &function, llvm::StringRef stackPointerRegister,
     NativeStackCanaryCleanupSummary &summary) {
-  (void)summary;
   llvm::Module *module = function.getParent();
   if (module == nullptr) {
     return;
@@ -3478,6 +3639,51 @@ void eraseOrphanPrologueCanaryStores(
         // alone must not pin the orphan.  A live load that may overlap the
         // slot (including through a dynamic/PHI address) is a real reader
         // and still blocks the erasure.
+        //
+        // When an earlier phase already removed a confirmed
+        // __stack_chk_fail canary check in this function, the saved canary
+        // store is known to belong to the compiler-inserted canary slot.
+        // Keep the fast path narrow: the slot must resolve to a fixed-size
+        // native frame alloca and cover [offset, offset + size) inside that
+        // frame, AND the handoff metadata must prove this slot identity:
+        //   1) an exact `!{!"slot", !frameName, i64 slotOffset}` record; or
+        //   2) a `!{!"raw_sp"}` phase marker with a unique confirmed TLS
+        //      canary load, a single store user, and a unique native stack
+        //      frame alloca.  Bare/empty metadata carries no proof.
+        // Without that proof the conservative dynamic-overlap scan below
+        // stays in force.
+        llvm::MDNode *checkRemovedMetadata =
+            function.getMetadata(CanaryCheckRemovedMetadataName);
+        bool fixedInFrameCanarySlot = false;
+        if (checkRemovedMetadata != nullptr && slot->second >= 0 &&
+            isNativeStackAlloca(*slot->first, /*includeAligned=*/true,
+                                /*includeShadow=*/false)) {
+          std::optional<llvm::TypeSize> frameSize =
+              slot->first->getAllocationSize(layout);
+          if (frameSize && frameSize->isFixed()) {
+            uint64_t frameBytes = frameSize->getFixedValue();
+            uint64_t slotBegin = static_cast<uint64_t>(slot->second);
+            uint64_t slotEnd = 0;
+            if (!__builtin_add_overflow(slotBegin, size, &slotEnd) &&
+                slotEnd <= frameBytes) {
+              bool exactSlotMatch =
+                  canaryCheckRemovedMetadataHasExactSlot(
+                      checkRemovedMetadata, slot->first->getName(),
+                      slot->second);
+              bool rawSpHandoffMatch =
+                  !exactSlotMatch &&
+                  canaryCheckRemovedMetadataHasRawSp(checkRemovedMetadata) &&
+                  confirmedCanaryLoadCount == 1 && stores.size() == 1 &&
+                  isOnlyNativeStackFrameAlloca(function, *slot->first);
+              fixedInFrameCanarySlot = exactSlotMatch || rawSpHandoffMatch;
+            }
+          }
+        }
+        if (fixedInFrameCanarySlot) {
+          storesToErase.emplace_back(store);
+          erasedStore = true;
+          continue;
+        }
         bool loadMayOverlapSlot = false;
         for (llvm::BasicBlock &block : function) {
           for (llvm::Instruction &inst : block) {
@@ -3520,6 +3726,7 @@ void eraseOrphanPrologueCanaryStores(
       if (auto *storeToErase =
               llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
         storeToErase->eraseFromParent();
+        ++summary.OrphanStoresRemoved;
       }
     }
     if (erasedStore) {

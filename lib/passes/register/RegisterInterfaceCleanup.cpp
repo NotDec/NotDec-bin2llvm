@@ -1054,7 +1054,8 @@ void InterfaceRewriter::finalize() {
       frameCleanup.PromotedSplitSlots != 0 ||
       canaryCleanup.CanaryChecksRemoved != 0 ||
       canaryCleanup.FailBlocksRemoved != 0 ||
-      canaryCleanup.FailFunctionsRemoved != 0;
+      canaryCleanup.FailFunctionsRemoved != 0 ||
+      canaryCleanup.OrphanStoresRemoved != 0;
   // canary 清理折叠 fail 分支后，不可达冷块虽被删除，但冷块链条留在
   // 可达块中的死 PHI 与死恢复 load 仍吊着 preserved callee-saved 保存槽；
   // 必须先化简让这些恢复 load 真正消失，再清死保存。
@@ -1091,6 +1092,16 @@ void InterfaceRewriter::finalize() {
   removeNativeIndirectInputMetadata(Module);
   removeCallsiteStackPointerOffsetMetadata(Module);
   removeCallsiteVarArgHintMetadata(Module);
+  // !notdec.canary.check_removed 只是 Phase 1 → Phase 3 之间 canary 相位
+  // 交接的临时函数级标记，绝不泄漏到最终 IR。
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    if (function.getMetadata("notdec.canary.check_removed") != nullptr) {
+      function.setMetadata("notdec.canary.check_removed", nullptr);
+    }
+  }
 }
 
 } // namespace notdec::bin2llvm

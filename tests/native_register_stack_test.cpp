@@ -6253,6 +6253,9 @@ bool testMatchedCanaryStoreErasedWithOnePastEndSentinelPointer() {
 
 struct StackClashOrphanOptions {
   bool OverlappingLoad = false;
+  bool DynamicLocalArrayLoad = false;
+  bool DuplicateTlsCanaryLoad = false;
+  bool ExtraNativeStackAlloca = false;
   bool ExtraExitPredecessor = false;
   bool MismatchedIntStep = false;
   bool NonDivisible = false;
@@ -6270,6 +6273,57 @@ struct StackClashOrphanFixture {
   llvm::WeakTrackingVH CanaryStore;
   llvm::WeakTrackingVH LiveLoad;
 };
+
+llvm::MDNode *makeCanaryCheckRemovedSlotMetadata(llvm::LLVMContext &context,
+                                                 llvm::StringRef frameName,
+                                                 int64_t slotOffset) {
+  llvm::Metadata *entryOperands[] = {
+      llvm::MDString::get(context, "slot"),
+      llvm::MDString::get(context, frameName),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+          llvm::Type::getInt64Ty(context), slotOffset))};
+  llvm::Metadata *entries[] = {llvm::MDNode::get(context, entryOperands)};
+  return llvm::MDNode::get(context, entries);
+}
+
+llvm::MDNode *makeCanaryCheckRemovedRawSpMetadata(
+    llvm::LLVMContext &context) {
+  llvm::Metadata *entryOperands[] = {llvm::MDString::get(context, "raw_sp")};
+  llvm::Metadata *entries[] = {llvm::MDNode::get(context, entryOperands)};
+  return llvm::MDNode::get(context, entries);
+}
+
+bool canaryCheckRemovedMetadataHasSlot(const llvm::MDNode *metadata,
+                                       llvm::StringRef frameName,
+                                       int64_t slotOffset) {
+  if (metadata == nullptr) {
+    return false;
+  }
+  for (unsigned index = 0; index < metadata->getNumOperands(); ++index) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(
+        metadata->getOperand(index).get());
+    if (entry == nullptr || entry->getNumOperands() != 3) {
+      continue;
+    }
+    auto *tag =
+        llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(0).get());
+    auto *frame =
+        llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(1).get());
+    auto *offsetMetadata = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        entry->getOperand(2).get());
+    auto *offset = offsetMetadata == nullptr
+                       ? nullptr
+                       : llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                             offsetMetadata->getValue());
+    if (tag != nullptr && frame != nullptr && offset != nullptr &&
+        tag->getString() == "slot" && frame->getString() == frameName &&
+        offset->getType()->isIntegerTy(64) &&
+        offset->getSExtValue() == slotOffset) {
+      return true;
+    }
+  }
+  return false;
+}
 
 StackClashOrphanFixture createStackClashOrphanCanaryFunction(
     llvm::Module &module, llvm::StringRef name,
@@ -6305,6 +6359,11 @@ StackClashOrphanFixture createStackClashOrphanCanaryFunction(
   }
   llvm::AllocaInst *frame = builder.CreateAlloca(
       llvm::ArrayType::get(i8Type, 20528), nullptr, "notdec_stack.native");
+  if (options.ExtraNativeStackAlloca) {
+    llvm::AllocaInst *extraFrame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 8), nullptr, "notdec_stack.native.extra");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), extraFrame);
+  }
   int64_t initOff = options.NonDivisible ? 20481 : 20480;
   llvm::Value *initPtr = builder.CreateGEP(
       i8Type, frame, llvm::ConstantInt::get(i64Type, initOff, true),
@@ -6331,6 +6390,11 @@ StackClashOrphanFixture createStackClashOrphanCanaryFunction(
       builder.CreateIntToPtr(tlsAddress, ptrType, "tls.canary.ptr");
   llvm::LoadInst *tlsCanary =
       builder.CreateLoad(i64Type, tlsPointer, "tls.canary");
+  if (options.DuplicateTlsCanaryLoad) {
+    llvm::LoadInst *secondaryTlsCanary =
+        builder.CreateLoad(i64Type, tlsPointer, "tls.canary.secondary");
+    builder.CreateStore(secondaryTlsCanary, sink);
+  }
   builder.CreateBr(loop);
 
   if (options.ExtraExitPredecessor) {
@@ -6367,7 +6431,16 @@ StackClashOrphanFixture createStackClashOrphanCanaryFunction(
       "canary.slot.ptr");
   llvm::StoreInst *canaryStore = builder.CreateStore(tlsCanary, canarySlot);
   llvm::LoadInst *liveLoad = nullptr;
-  if (options.UseDirectFrameLoad) {
+  if (options.DynamicLocalArrayLoad) {
+    auto *dynamicIndexGlobal = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (llvm::Twine(name) + ".dynamic_index").str());
+    llvm::Value *dynamicIndex =
+        builder.CreateLoad(i64Type, dynamicIndexGlobal, "dynamic.index");
+    llvm::Value *dynamicSlot = builder.CreateGEP(
+        i8Type, frame, dynamicIndex, "dynamic.frame.ptr");
+    liveLoad = builder.CreateLoad(i64Type, dynamicSlot, "dynamic.load");
+  } else if (options.UseDirectFrameLoad) {
     llvm::Value *liveSlot = builder.CreateGEP(
         i8Type, frame,
         llvm::ConstantInt::get(i64Type, options.DirectFrameLoadOffset, true),
@@ -6609,6 +6682,427 @@ bool testStackClashLoopExitDirectIntPhiPathIsResolved() {
         "module failed verifier after direct-int-phi adjacent canary test");
   }
   return ok;
+}
+
+// 正例：已确认移除过真实 canary 检查的函数（挂有精确槽身份
+// !{!"slot", !"notdec_stack.native", i64 20464} 的临时函数级 metadata）在
+// 晚期阶段清理探测循环出口指针上的序言 canary store；精确槽匹配后，同帧
+// 动态数组 load 不应再阻断固定帧内 canary 槽的孤儿清理，且计数值递增
+// OrphanStoresRemoved。
+bool testStackClashLoopExitOrphanCanaryErasedAfterCheckRemovedMetadata() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-confirmed", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.DynamicLocalArrayLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_orphan_confirmed", options);
+  fixture.Function->setMetadata(
+      "notdec.canary.check_removed",
+      makeCanaryCheckRemovedSlotMetadata(context, "notdec_stack.native",
+                                         20464));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(summary.CanaryChecksRemoved == 0,
+                   "orphan metadata cleanup unexpectedly removed a check");
+  ok &= expect(summary.OrphanStoresRemoved == 1,
+               "orphan metadata cleanup did not count the removed canary "
+               "store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) == nullptr,
+      "confirmed check-removed metadata kept the stack-clash canary store");
+  ok &= expect(
+      !hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+      "confirmed check-removed metadata kept the stack-clash FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "confirmed check-removed cleanup removed the dynamic frame "
+               "load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after confirmed orphan canary test");
+}
+
+// 正例：!{!"raw_sp"} 相位交接在唯一 confirmed TLS canary load、唯一 store
+// user 与唯一 native stack frame alloca 的窄条件下，也可清理探测循环出口
+// 上的固定帧内 canary store。
+bool testStackClashLoopExitOrphanCanaryErasedWithRawSpMetadata() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-raw-sp", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.DynamicLocalArrayLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_orphan_raw_sp", options);
+  fixture.Function->setMetadata(
+      "notdec.canary.check_removed",
+      makeCanaryCheckRemovedRawSpMetadata(context));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(summary.CanaryChecksRemoved == 0,
+                   "raw_sp metadata cleanup unexpectedly removed a check");
+  ok &= expect(summary.OrphanStoresRemoved == 1,
+               "raw_sp metadata cleanup did not count the removed canary "
+               "store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) == nullptr,
+      "raw_sp metadata kept the stack-clash canary store");
+  ok &= expect(
+      !hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+      "raw_sp metadata kept the stack-clash FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "raw_sp metadata cleanup removed the dynamic frame load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after raw_sp orphan canary test");
+}
+
+// 负例：同样的探测循环出口指针 + 同帧动态数组 load，但未挂
+// !notdec.canary.check_removed 时仍走保守动态重叠扫描，序言 canary store
+// 与 FS_OFFSET load 必须保留。
+bool testStackClashLoopExitDynamicLoadKeepsOrphanCanaryWithoutMetadata() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-unconfirmed", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.DynamicLocalArrayLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_orphan_unconfirmed", options);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+      "dynamic frame load without metadata erased the canary store");
+  ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+               "dynamic frame load without metadata lost its FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "dynamic frame load without metadata was removed");
+  ok &= expect(summary.OrphanStoresRemoved == 0,
+               "dynamic frame load without metadata reported orphan removal");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unconfirmed orphan test");
+}
+
+// 负例：精确槽记录与实际序言 store 槽偏移不匹配（记录 20456，实际槽为
+// 20464）时，metadata 不构成该槽的身份证明，面对动态局部数组 load 必须回退
+// 保守路径并保留序言 canary store 与 FS_OFFSET load。
+bool testStackClashLoopExitSlotMetadataOffsetMismatchKeepsOrphanCanary() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-slot-offset-mismatch", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.DynamicLocalArrayLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_slot_offset_mismatch", options);
+  fixture.Function->setMetadata(
+      "notdec.canary.check_removed",
+      makeCanaryCheckRemovedSlotMetadata(context, "notdec_stack.native",
+                                         20456));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+      "mismatched slot metadata erased the stack-clash canary store");
+  ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+               "mismatched slot metadata lost its FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "mismatched slot metadata removed the dynamic frame load");
+  ok &= expect(summary.OrphanStoresRemoved == 0,
+               "mismatched slot metadata reported an orphan removal");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after slot-offset mismatch test");
+}
+
+// 负例：!{!"raw_sp"} 相位交接要求唯一 confirmed TLS canary load、唯一 store
+// user 与唯一 native stack frame alloca。函数存在 2 个 confirmed TLS canary
+// load，或存在 2 个 native stack frame alloca 时，面对动态局部数组 load 均
+// 必须保守保留序言 canary store。
+bool testStackClashLoopExitRawSpMetadataMultipleCandidatesKeepsOrphanCanary() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-raw-sp-multi-tls", context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.DynamicLocalArrayLoad = true;
+    options.DuplicateTlsCanaryLoad = true;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_raw_sp_multi_tls", options);
+    fixture.Function->setMetadata(
+        "notdec.canary.check_removed",
+        makeCanaryCheckRemovedRawSpMetadata(context));
+
+    auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "raw_sp metadata with two confirmed TLS loads erased the canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "raw_sp metadata with two confirmed TLS loads lost its "
+                 "FS_OFFSET load");
+    ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                     nullptr,
+                 "raw_sp metadata with two confirmed TLS loads removed the "
+                 "dynamic frame load");
+    ok &= expect(summary.OrphanStoresRemoved == 0,
+                 "raw_sp metadata with two confirmed TLS loads reported an "
+                 "orphan removal");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after raw_sp multiple-TLS canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-raw-sp-multi-frame", context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.DynamicLocalArrayLoad = true;
+    options.ExtraNativeStackAlloca = true;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_raw_sp_multi_frame", options);
+    fixture.Function->setMetadata(
+        "notdec.canary.check_removed",
+        makeCanaryCheckRemovedRawSpMetadata(context));
+
+    auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "raw_sp metadata with two native frame allocas erased the canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "raw_sp metadata with two native frame allocas lost its "
+                 "FS_OFFSET load");
+    ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                     nullptr,
+                 "raw_sp metadata with two native frame allocas removed the "
+                 "dynamic frame load");
+    ok &= expect(summary.OrphanStoresRemoved == 0,
+                 "raw_sp metadata with two native frame allocas reported an "
+                 "orphan removal");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after raw_sp multiple-frame canary test");
+  }
+  return ok;
+}
+
+// 负例：!notdec.canary.check_removed 为空节点 !{}（既无精确槽记录也无
+// raw_sp 标记）不提供槽身份证明；面对动态局部数组 load 必须走保守路径并
+// 保留序言 canary store 与 FS_OFFSET load。
+bool testStackClashLoopExitEmptyMetadataKeepsOrphanCanary() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-empty-metadata", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.DynamicLocalArrayLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_empty_metadata", options);
+  fixture.Function->setMetadata("notdec.canary.check_removed",
+                                llvm::MDNode::get(context, {}));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+      "empty metadata erased the stack-clash canary store");
+  ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+               "empty metadata lost its FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "empty metadata removed the dynamic frame load");
+  ok &= expect(summary.OrphanStoresRemoved == 0,
+               "empty metadata reported an orphan removal");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after empty-metadata orphan test");
+}
+
+// 负例：即使挂了 !notdec.canary.check_removed，显式重叠 load 仍是真实读者；
+// 函数仍含 __stack_chk_fail 时也不能走已确认清理快路径。
+bool testStackClashLoopExitMetadataRespectsOverlapAndFailCall() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-metadata-overlap", context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.UseDirectFrameLoad = true;
+    options.DirectFrameLoadOffset = 20464;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_metadata_overlap", options);
+    fixture.Function->setMetadata(
+        "notdec.canary.check_removed",
+        makeCanaryCheckRemovedSlotMetadata(context, "notdec_stack.native",
+                                           20464));
+
+    auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "explicit overlapping load was ignored under check-removed metadata");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "explicit overlapping load lost its FS_OFFSET load");
+    ok &= expect(summary.OrphanStoresRemoved == 0,
+                 "explicit overlapping load counted an orphan removal");
+    ok &= verifyOk(
+        module, "module failed verifier after metadata overlap guard test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-metadata-fail", context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.DynamicLocalArrayLoad = true;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_metadata_fail", options);
+    fixture.Function->setMetadata(
+        "notdec.canary.check_removed",
+        makeCanaryCheckRemovedSlotMetadata(context, "notdec_stack.native",
+                                           20464));
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *failFunction = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+        module);
+    llvm::BasicBlock *failBlock =
+        llvm::BasicBlock::Create(context, "still.fail", fixture.Function);
+    llvm::IRBuilder<> failBuilder(failBlock);
+    failBuilder.CreateCall(voidType, failFunction, {});
+    failBuilder.CreateUnreachable();
+
+    auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "remaining __stack_chk_fail was ignored under check-removed metadata");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "remaining __stack_chk_fail lost its FS_OFFSET load");
+    ok &= expect(summary.OrphanStoresRemoved == 0,
+                 "remaining __stack_chk_fail counted an orphan removal");
+    ok &= verifyOk(
+        module, "module failed verifier after metadata fail-call guard test");
+  }
+  return ok;
+}
+
+// 正例：单阶段内探测循环出口指针同时参与序言 canary store 与完整尾声
+// __stack_chk_fail 检查；一次 runNativeStackCanaryCleanup 必须同步清除
+// canary 检查、序言 store 与 FS_OFFSET load。
+bool testStackClashLoopExitCanaryCheckAndStoreRemovedInOneRun() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-canary-check", context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "stack_clash_probe_check_canary", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "bb_loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "bb_exit", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 20528), nullptr, "notdec_stack.native");
+  llvm::Value *initPtr = builder.CreateGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 20480, true),
+      "notdec_stack.native.ptr");
+  llvm::Value *initInt =
+      builder.CreatePtrToInt(initPtr, i64Type, "notdec_stack.native.int");
+  llvm::Value *boundInt =
+      builder.CreatePtrToInt(frame, i64Type, "notdec_stack.native.bound");
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base");
+  llvm::Value *tlsAddress = builder.CreateAdd(
+      tlsBase, llvm::ConstantInt::get(i64Type, 40), "tls.canary.addr");
+  llvm::Value *tlsPointer =
+      builder.CreateIntToPtr(tlsAddress, ptrType, "tls.canary.ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls.canary");
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  llvm::PHINode *ptrPhi = builder.CreatePHI(ptrType, 2, "probe.ptr");
+  llvm::PHINode *intPhi = builder.CreatePHI(i64Type, 2, "probe.int");
+  llvm::Value *stepPtr = builder.CreateGEP(
+      i8Type, ptrPhi, llvm::ConstantInt::get(i64Type, -4096, true),
+      "probe.ptr.step");
+  llvm::Value *nextInt = builder.CreateAdd(
+      intPhi, llvm::ConstantInt::get(i64Type, -4096, true),
+      "probe.int.step");
+  llvm::Value *done = builder.CreateICmpEQ(nextInt, boundInt, "probe.done");
+  builder.CreateCondBr(done, exit, loop);
+  ptrPhi->addIncoming(initPtr, entry);
+  ptrPhi->addIncoming(stepPtr, loop);
+  intPhi->addIncoming(initInt, entry);
+  intPhi->addIncoming(nextInt, loop);
+
+  builder.SetInsertPoint(exit);
+  llvm::Value *canarySlot = builder.CreateGEP(
+      i8Type, ptrPhi, llvm::ConstantInt::get(i64Type, 16368, true),
+      "canary.slot.ptr");
+  llvm::StoreInst *canaryStore = builder.CreateStore(tlsCanary, canarySlot);
+  llvm::WeakTrackingVH canaryStoreHandle(canaryStore);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::Value *savedSlot = builder.CreateGEP(
+      i8Type, ptrPhi, llvm::ConstantInt::get(i64Type, 16368, true),
+      "saved.canary.ptr");
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, savedSlot, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "check.tls.base");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40), "check.tls.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "check.tls.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "check.canary");
+  llvm::Value *same =
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same");
+  builder.CreateCondBr(same, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = expect(summary.CanaryChecksRemoved == 1,
+                   "stack-clash exit canary check was not removed");
+  ok &= expect(
+      canaryCheckRemovedMetadataHasSlot(
+          function->getMetadata("notdec.canary.check_removed"),
+          "notdec_stack.native", 20464),
+      "stack-clash check removal did not record the exact canary slot");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(canaryStoreHandle) == nullptr,
+      "single-run stack-clash cleanup kept the prologue canary store");
+  ok &= expect(!hasCallTo(*function, "__stack_chk_fail"),
+               "stack-clash exit canary kept the __stack_chk_fail call");
+  ok &= expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+               "stack-clash exit canary kept an FS_OFFSET load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after stack-clash check removal");
 }
 
 struct StackClashConstFixture {
@@ -8627,6 +9121,14 @@ int main() {
   ok &= testStackClashLoopExitInvalidShapeKeepsCanaryStore();
   ok &= testStackClashLoopExitExactOffsetCrossover();
   ok &= testStackClashLoopExitDirectIntPhiPathIsResolved();
+  ok &= testStackClashLoopExitOrphanCanaryErasedAfterCheckRemovedMetadata();
+  ok &= testStackClashLoopExitOrphanCanaryErasedWithRawSpMetadata();
+  ok &= testStackClashLoopExitDynamicLoadKeepsOrphanCanaryWithoutMetadata();
+  ok &= testStackClashLoopExitSlotMetadataOffsetMismatchKeepsOrphanCanary();
+  ok &= testStackClashLoopExitRawSpMetadataMultipleCandidatesKeepsOrphanCanary();
+  ok &= testStackClashLoopExitEmptyMetadataKeepsOrphanCanary();
+  ok &= testStackClashLoopExitMetadataRespectsOverlapAndFailCall();
+  ok &= testStackClashLoopExitCanaryCheckAndStoreRemovedInOneRun();
   ok &= testStackClashConstantAllocaIsRewritten();
   ok &= testStackClashConstantSharedProbeAddrAddIsRewritten();
   ok &= testStackClashProbeLoopAllocaIsRewritten();
