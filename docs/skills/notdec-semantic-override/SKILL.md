@@ -66,10 +66,11 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
   盲目取同块/同函数最近的变参调用；链路中途只到 `control`/`address`/`abi_return`/
   `no_direct_caller`/`dead`/`cycle` 等 sink 的读不再伪造 `variadic_callsite` hint，
   且自动排除 lifter 内部伪声明（`notdec.*`/`llvm.*`/`notdec_native_*`/`notdec_pcode_*`）。
-  输出按 `reads` 降序排列，包含三类行格式（先符号级外部原型聚合，再调用点级候选）：
+  输出按 `reads` 降序排列，包含四类行格式（先符号级外部原型聚合，再根函数 ABI 返回聚合，最后调用点级候选）：
 
   ```text
     external_prototype callee=av_tx_init callsites=4 reads=13 causal=store_before_call
+    abi_return_root function=FUN_88b710 reads=12 units=RDX
     variadic_callsite caller=FUN_9563 block=bb_968b callee=__snprintf_chk occurrence=0 reads=4 func_occurrence=0 causal=store_before_call
     indirect_callsite caller=<FN> block=<基本块名> occurrence=0 reads=N func_occurrence=<k> causal=arg_flow
   ```
@@ -77,6 +78,7 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
   - `external_prototype`：不在内建标准库原型表中的第三方/私有外部符号聚合（去重 `reads` 与
     关联 `callsites` 数）。优先在 `external_prototypes` 中声明其原型（若该符号本身也是变参，
     例如 `av_log`，再配合下方的 `variadic_callsite` 写各调用点的 `stack_arg_bytes`）。
+  - `abi_return_root`：经由 `ReturnInst` 终结为 `abi_return` 或 `no_direct_caller` 的外部可见/无直接调用者非 `void` 根函数聚合（按去重 `reads` 降序排列，列出涉及的寄存器单位 `units=`）。优先结合 stripped 二进制尾声反汇编确认其真实返回契约（`void`、`i8` 布尔或标量返回），在 `functions[]` 中写 `signature` 阻断假返回沿调用图向下游扩散。
   - `caller`/`block`/`callee`/`occurrence`/`func_occurrence` 可原样抄进 hints 的 `callsites[]`
     （`occurrence` 是**块内**同身份调用的 0 起序号，`func_occurrence` 是**全函数**同身份调用
     0 起序号）；`reads` 是该候选关联的读数（聚合后可能重复计同一读）。
@@ -202,13 +204,15 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   python3 scripts/agent_evidence.py --audit <agent/baseline_audit.txt> \
       --baseline-ir <baseline-out.ll> --snapshot "$SNAP" --binary "$BIN" \
       --tool "$TOOL" [--external-prototypes prototypes/ffmpeg.json] \
+      [--existing-hints <agent/semantic-hints.json>] \
       -o <agent/evidence.md>
   ```
 
-  传入 `--external-prototypes` 时，`agent_evidence.py` 会自动剔除已由库级原型包覆盖的
-  `external_prototype` 根因并在摘要标出覆盖数；Bench 编排器 `run_agent_override.py` 支持
-  `--auto-prototypes`（按 `prototypes/registry.json` 自动匹配库级原型）与 `--proto-preflight`
-  （先以纯库级原型跑预飞基线，若已归 0 则直接短路跳过 Agent，否则基于预飞残留审计生成证据包）。
+  传入 `--external-prototypes` / `--existing-hints` 时，`agent_evidence.py` 会自动剔除已由库级原型包或既有 hints 覆盖的
+  `external_prototype` 根因、标出已配置的 `functions[]`，并为 `abi_return_root` 生成 `## Root ABI return candidates (priority 2)` 证据段（含 IR 签名、直接调用次数、ret 指令与 stripped 二进制尾声反汇编窗口）。Bench 编排器 `run_agent_override.py` 支持
+  `--auto-prototypes`（按 `prototypes/registry.json` 自动匹配库级原型）、`--proto-preflight`
+  （先以纯库级原型跑预飞基线，若已归 0 则直接短路跳过 Agent，否则基于预飞残留审计生成证据包）以及 `--refine`
+  （增量精化模式：保留并备份既有 `semantic-hints.json`，先在最新 `notdec-native-llvm` 上重跑既有 hints 刷新 `refine_base_*` 基线，再以 `--existing-hints` 生成残余证据包增量驱动 Agent）。
 
   再看 `audit.txt` 首行 `reads`、`sinks:`、`units:` 以及 `vararg consumers:` 与
   **`semantic override hints:`**，锁定根因调用点（§2，含 `func_occurrence=`/`causal=`）。

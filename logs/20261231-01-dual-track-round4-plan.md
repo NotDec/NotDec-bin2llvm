@@ -112,3 +112,57 @@
 1. 在新静态 `notdec-native-llvm` 上先批量复测既有 13 件 Agent hints（验证线 A 的 21 条 `FS_OFFSET` + 尾调用 `RSP` 收益立即兑现，且 0 unmatched / 0 verify 失败）；
 2. 重点深挖并增量精化残余最高的两大件：**`ffmpeg-libavfilter`**（聚焦 `abi_return_root` 28 reads 与 `RDX` 21 reads）与 **`ffmpeg-libavcodec`**（聚焦 `FUN_83e340`/`FUN_83d530`、`abi_return_root` 与可验证安全原型/签名），并评估可沉淀入 `prototypes/ffmpeg.json` 或新库原型包的公开符号；
 3. 更新 `summarize_bench2_agent.py` 汇总表、`Arch2.md`、`docs/skills/notdec-semantic-override/SKILL.md` 及本日志。
+
+---
+
+## 3. 执行、复审、实测验收与宿主机阻塞记录（2026-12-31）
+
+全部仓库改动严格遵守“独立 worktree → `dsh` 执行 → Reviewer 强制二次审计与独立复跑单测 → 独立只读 `dsh` 复审（收口至 `0 Blocker / 0 Major`）→ `worktrees/MERGE-LOCK` 线性快进合流 → 释放 worktree”闭环；全部重任务经 `/sn640/run-heavy.sh` 运行。
+
+### 3.1 已完成并合流至 `main` 的改动
+
+1. **线 B 工具侧 — Cut B1：`abi_return_root` 根函数聚合（`f347254`）**
+   - **提交**：`f347254` (`feat(provenance): aggregate abi_return_root functions in register-read audit hints`)
+   - **规模**：`lib/passes/register/RegisterReadProvenance.cpp`、`tests/native_register_read_provenance_test.cpp`（2 文件 `+527/-100`）。
+   - **核心能力**：在 `RegisterReadProvenanceAnalysis::print` 中复用 Tarjan SCC 凝缩 DAG 位图传播与 generation-stamped worklist 回退路径，按 `readStamp` 去重聚合终结至 `BitAbiReturn` / `BitNoDirectCaller` 的非 `void` 根函数，紧随 `external_prototype` 后按 `reads` 降序输出 `abi_return_root function=<FN> reads=<N> units=<U1,U2,...>`。
+   - **复审与验收**：独立只读复审结论 **`0 Blocker / 0 Major`**；`native_register_read_provenance_test`（既有 9 项 + 新增 3 项）全部通过；真实样本实测立竿见影——在 `ffmpeg-libavfilter` 一眼顶置 `FUN_88b710`（12 reads, `RDX`）、`FUN_783340`、`FUN_813c30`、`FUN_5608c0`、`FUN_698ed0` 等根因，在 `ffmpeg-libavcodec` 直接确认 12/13 条 `abi_return` 来自 `0x9ec*` 手写汇编。
+
+2. **线 A — Cut A1：栈 Canary Phase 1 ↔ Phase 3 槽身份交接 & `common.ret` 尾调用传出死 `store` 清理（`031e49f`）**
+   - **提交**：`031e49f` (`fix(stack,register): close canary phase handoff and common.ret tail-call outgoing store cleanup`)
+   - **规模**：6 文件（`+1003/-29`）：`include/notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h`、`lib/passes/stack/NativeStackCanaryCleanup.cpp`、`lib/passes/register/RegisterInterfaceCallRewrite.cpp`、`lib/passes/register/RegisterInterfaceCleanup.cpp`、`tests/native_register_stack_test.cpp`、`tests/native_register_interface_test.cpp`。
+   - **两轮独立只读复审收口**：首轮捕获 1 Major（M1：函数级 `!notdec.canary.check_removed` 缺少槽身份证明）与 1 性能 Minor（m1：`loadIsSavedCanarySlot` 无条件建 `DominatorTree`）；收口后为 `!notdec.canary.check_removed` 引入精确槽记录 `!{!"slot", !frameName, i64 offset}` 与受 `confirmedCanaryLoadCount == 1 && stores.size() == 1 && isOnlyNativeStackFrameAlloca` 约束的 `!{!"raw_sp"}` 相位交接证明（空 `{}` 与未挂 metadata 严格拒绝），`loadIsSavedCanarySlot` 短路 `resolveNativeFrameConstantOffset` 避免无谓构造 DT，并补齐 5 组正/负例单测；二轮独立只读复审结论 **`0 Blocker / 0 Major`**。
+   - **全量 `clang22` 428 语义护栏（`031e49f`）**：
+     - 运行 `20261231-031e49f-clang22-all428-lift`（耗时 121.1s）：**`428/428 verify_ok`**、**`unknown = 0`**、**`audit_reads = 291`**；
+     - 逐 case 对全部 428 份 `out.ll` 与已过全量 Alive2 验证的 `36e249b` 基线做 SHA-256 比对：**`428/428` 字节完全一致（`changed = 0`）**，数学等价锁定全套 28,226 函数 **`EQ = 10,747`、`0` 例 `EQ → NEQ` 回归**。
+   - **`bench2-large` 实测效果**：
+     - `wolfssl`：纯静态 `28 → 27`（`FS_OFFSET 1 → 0`）；复测 Agent hints 后 **`28 → 26`**（`verify=OK`, `unmatched_hints=0`, `FS_OFFSET=0`）；
+     - `ffmpeg-libavfilter`：纯静态 **`138 → 134`**（`-4` reads，`FS_OFFSET 1 → 0`）；复测既有 Agent hints 后 `53 → 52`（`FS_OFFSET=0`）。
+
+3. **线 B Bench 工具侧 — Cut B2：`abi_return_root` 证据段与 `--refine` 增量精化模式（`/sn640/NotDec-bin2llvm-Bench/scripts/`）**
+   - **`agent_evidence.py`**（1288 → 1656 行）：原生解析 `abi_return_root`，新增 `--existing-hints` 增量消噪与 **`## Root ABI return candidates (priority 2)`**（单遍流式提取 IR 签名、直接调用数、ret 指令与 stripped 二进制尾声反汇编窗口）。
+   - **`run_agent_override.py`**（1576 → 1881 行）：`is_actionable_audit` 纳入 `abi_return_root`，新增 **`--refine` 增量精化模式**（自动备份 `semantic-hints.pre_refine.json`、在最新 `notdec-native-llvm` 上跑已有 hints 预飞刷新 `refine_base_*`、零读短路、基于最新残余 audit + `--existing-hints` 增量驱动 Agent 并检测回归）。
+   - 通过 `py_compile`、`--help`、合成自测及 `ffmpeg-libavfilter` 端到端实跑验收。
+
+### 3.2 线 B 大件深度精化实绩：`ffmpeg-libavfilter` `138 → 53 → 19`（`-86.2%`）
+
+- 借助新落地的 `abi_return_root` + `--refine` 工具链，`dsh` 在 `ffmpeg-libavfilter` 上保留全部既有已验证 hints（12 原型 / 24 callsites / 24 functions），精准逐一核对 stripped 二进制反汇编并增量补齐 44 条 `abi_return_root` `functions[]` 签名（如 `FUN_88b710` `void` 消除 12 条 `RDX` 读、`FUN_5608c0` `void` 消除 456 调用点 `FUN_56ae90` `RAX` 读、`FUN_698ed0`/`FUN_783340`/`FUN_58e210` 等 `bool` `RAX:8` 消除高位读）与 2 条经反汇编验证的栈实参调用点（如 `FUN_868480` `push %rbx; push %r15` → `stack_arg_bytes=16`），产出 `cand_full3.json`（P=12, C=26, F=68）。
+- 经独立全量端到端验证（`verify_agent_hints.py`，LLVM 22 `llvm-as` + `opt -passes=verify` + `metrics.json`）：
+  - **`reads: 138 → 19`（`-119` / `-86.2%`；较 Round 2 的 53 再降 `-34` / `-64.2%`）**；
+  - **`verify = OK`、`unmatched_hints = 0`**；
+  - 根因清零统计：**`abi_return: 28 → 0`**、**`control: 21 → 0`**、**`RAX: 18 → 0`**、**`RDX: 21 → 7`**、**`FS_OFFSET: 1 → 0`**、**`unobserved: 1 → 0`**；
+  - 剩余 19 条读中 14 条归于 `indirect` 回调与 3 条 `address` 读，结构高度收敛。
+- 刷新 `summarize_bench2_agent.py` 后，**全套 18 件 `bench2-large` 总残留读降至 `591 → 289`（`-302` / `-51.1%`），18/18 `verify OK`、`unmatched_hints = 0`**。
+
+### 3.3 宿主机 `dsh` 阻塞点与现场保留（待恢复后零成本续接）
+
+- **精确阻塞事件**：自 `2026-12-31 02:28 UTC` 起（同步观察到 `~/.dsh/profiles/headless/cordis.yml` 于 `02:28` 更新），宿主机 `dsh` 全部调用均返回：
+  ```text
+  dsh: INVALID_REQUEST: OpenCode Go: dsh_plugin_packages: requires a native Anthropic Messages target (HTTP 400, invalid_request_error)
+  ```
+  严守工作流与权限边界：未修改宿主机 `~/.dsh/` 配置，未越权代写 `dsh` 负责的 C++ 代码与测试。
+- **保留待续接现场（2 项）**：
+  1. **Cut A2（保留在 `worktrees/NotDec-bin2llvm1`，分支 `fix-canary-intphi-and-tail-local-frame-load`）**：
+     - 已用 `llvm-extract` 精确定位 `libavcodec`（11 条）+ `libavformat`（8 条）剩余 19 条 `FS_OFFSET` 读与 `FUN_47a2a0` `RSP` 读的根因：Stage 002 晚期 canary 清理时探测循环出口仍为 `inttoptr(add(intPhi, off))`；非叶函数尾调用前在 `[RSP.entry+8/16]` 写与 `tail call` 间有本地帧 `notdec_stack.native` callee-saved reload。
+     - `dsh` 已实现两项修复并通过首轮收口与单测；二轮只读复审指出 4 处精细 soundness 边界（跨 AS 派生在反向 overlap/escape 须保守判重叠、`And/Shl` 隐藏 `AddrSpaceCast`、32 位回绕覆盖指针 PHI 与通用路径、`orphanCanarySlotHasDirectUseOrEscape` 穿透 `PHI/Select` 逃逸与 `exitBlock` LCSSA `PHI` 上下文）；收口工单于 `02:28` 被上述 `dsh` HTTP 400 中断，worktree 保持在首轮收口完成状态（单测全过），待 `dsh` 恢复后直接补完二轮收口、三轮复审并线性合流即可清空全部 21/21 `FS_OFFSET` 读。
+  2. **`ffmpeg-libavcodec` `--refine` 深度精化**：
+     - 原计划在 Cut A2 合流重编后，使用新 `abi_return_root` + `--refine` 对 `ffmpeg-libavcodec`（141 reads）做增量精化（预期 Cut A2 先静态清掉 11 条 `FS_OFFSET` + 多条 `RSP`，再结合 `FUN_83e340`/`FUN_83d530` 等精准闭环）；待 `dsh` 恢复与 Cut A2 合流后即可一键运行。
