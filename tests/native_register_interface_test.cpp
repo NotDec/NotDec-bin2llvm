@@ -17705,6 +17705,12 @@ bool testEpilogueOffsetFlagsAllowTailStoreCleanup() {
       const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
       ok &= expect(callInst != nullptr && callInst->isTailCall(),
                    "epilogue-offset flags tail call lost its tail marker");
+      const auto *stackArg =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(stackArg != nullptr && stackArg->getBitWidth() == 64 &&
+                       stackArg->getZExtValue() == 0x1122334455667788ULL,
+                   "epilogue-offset flags tail call lost the written stack "
+                   "argument value");
     }
   }
   ok &= expect(rsp != nullptr && countLoadsOfGlobal(module, rsp) == 0,

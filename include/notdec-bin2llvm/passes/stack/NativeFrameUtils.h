@@ -112,9 +112,26 @@ bool collectDerivedNativeFrameAllocas(
 
 // Read-only address-space consistency checks shared by stack cleanup paths.
 // functionUsesOnlyAddressSpace verifies that every pointer type reachable from
-// the function signature/instructions/constants uses `addressSpace` and that
-// no AddrSpaceCast exists anywhere in the function.  Over-budget traversals
-// conservatively return false.
+// the function signature, instruction result/operand types, embedded non-value
+// types (alloca allocated type, GEP source element type, call/invoke function
+// type), function and call/invoke attribute types (byval/sret/inalloca/
+// preallocated/elementtype and other type attributes), instruction-level
+// constants, and referenced GlobalValues uses `addressSpace`, and that no
+// AddrSpaceCast instruction/operator/ConstantExpr exists.  For GlobalValues it
+// checks both object pointer and value types, follows GlobalAlias aliasees and
+// GlobalIFunc resolvers (including hidden casts), and checks every
+// GlobalVariable initializer's type and traverses each non-leaf initializer
+// even when the value type contains no pointer (catching e.g.
+// ptrtoint(addrspacecast ...) stored in an integer global); Function bodies
+// are not traversed because their signatures are covered by the value type.
+// Only pure leaf constants
+// (ConstantDataSequential, ConstantAggregateZero, ConstantInt, ConstantFP,
+// UndefValue, PoisonValue, ConstantPointerNull) are skipped after their type
+// check, in O(1) and without consuming the constant-worklist budget; all
+// non-leaf constants such as ConstantArray/ConstantStruct are traversed so
+// nested ConstantExpr AddrSpaceCasts are always caught.  Over-budget
+// traversals (type nodes, function constants or visited globals) conservatively
+// fail closed and return false.
 bool functionUsesOnlyAddressSpace(const llvm::Function &function,
                                   unsigned addressSpace);
 // Iterative value-expression check that every pointer/address-space cast in

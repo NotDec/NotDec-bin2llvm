@@ -251,9 +251,7 @@ uint64_t eraseDeadNativeFrameSaves(
       }
       for (llvm::User *user : alloca->users()) {
         auto *call = llvm::dyn_cast<llvm::CallInst>(user);
-        if (call != nullptr && call->getCalledFunction() != nullptr &&
-            call->getCalledFunction()->getName() ==
-                "notdec.register.native_frame.keep") {
+        if (call != nullptr && isNativeFrameKeepCall(*call)) {
           frames.push_back(alloca);
           break;
         }
@@ -426,9 +424,7 @@ uint64_t eraseDeadNativeFrameSaves(
             continue;
           }
           if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
-            if (call->getCalledFunction() != nullptr &&
-                call->getCalledFunction()->getName() ==
-                    "notdec.register.native_frame.keep") {
+            if (isNativeFrameKeepCall(*call)) {
               continue;
             }
             // 调用把帧地址带出本函数：逐个记录能折回常量偏移的实参，供

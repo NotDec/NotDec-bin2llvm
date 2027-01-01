@@ -7,16 +7,19 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -81,6 +84,37 @@ bool typeUsesOnlyAddressSpace(llvm::Type *rootType, unsigned addressSpace) {
   return true;
 }
 
+// LLVM 常量种类中，以下几类在 IR 定义上永远是纯叶数据：不携带任何子
+// ConstantExpr / GlobalValue 操作数，因此也不可能隐藏 AddrSpaceCast 或
+// AddrSpaceCastOperator。它们的类型仍须先经 typeUsesOnlyAddressSpace 检查
+// （例如 ConstantPointerNull 可以带 ptr addrspace(1) 类型），通过后即可
+// O(1) 跳过，既不消耗常量工作表预算也不漏检非叶常量。
+bool isLeafConstantWithoutAddrSpaceCast(const llvm::Constant *constant) {
+  if (constant == nullptr) {
+    return false;
+  }
+  return llvm::isa<llvm::ConstantDataSequential>(constant) ||
+         llvm::isa<llvm::ConstantAggregateZero>(constant) ||
+         llvm::isa<llvm::ConstantInt>(constant) ||
+         llvm::isa<llvm::ConstantFP>(constant) ||
+         llvm::isa<llvm::UndefValue>(constant) ||
+         llvm::isa<llvm::PoisonValue>(constant) ||
+         llvm::isa<llvm::ConstantPointerNull>(constant);
+}
+
+bool attributeListUsesOnlyAddressSpace(const llvm::AttributeList &attrs,
+                                       unsigned addressSpace) {
+  for (const llvm::AttributeSet &set : attrs) {
+    for (const llvm::Attribute &attr : set) {
+      if (attr.isTypeAttribute() &&
+          !typeUsesOnlyAddressSpace(attr.getValueAsType(), addressSpace)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 bool isNativeFrameKeepIntrinsicName(llvm::StringRef name) {
@@ -108,44 +142,180 @@ bool functionUsesOnlyAddressSpace(const llvm::Function &function,
       return false;
     }
   }
-  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
-  llvm::SmallVector<const llvm::Value *, 128> worklist;
-  auto enqueue = [&](const llvm::Value *value) -> bool {
-    if (value == nullptr) {
+  if (!attributeListUsesOnlyAddressSpace(function.getAttributes(),
+                                         addressSpace)) {
+    return false;
+  }
+  // 常量表达式工作表：遍历所有非叶指令级常量（ConstantExpr /
+  // ConstantStruct / ConstantArray 等）。对 GlobalValue 做精确健全性检查：
+  // 检查指针与值类型，沿 GlobalAlias 的 aliasee 和 GlobalIFunc 的 resolver
+  // 检查隐藏 cast，并检查有初始化器的 GlobalVariable（无论值类型是否含
+  // 指针）。纯叶常量经类型检查后由 isLeafConstantWithoutAddrSpaceCast 在
+  // O(1) 内跳过，不消耗工作表预算。
+  llvm::SmallPtrSet<const llvm::Constant *, 32> visited;
+  llvm::SmallVector<const llvm::Constant *, 64> constWorklist;
+  auto enqueueConstant = [&](const llvm::Constant *constant) -> bool {
+    if (constant == nullptr) {
       return true;
     }
-    if (!visited.insert(value).second) {
+    // 调用方已先检查该常量的类型；纯叶常量不可能隐藏 AddrSpaceCast，
+    // 跳过入队以免消耗 visited 预算。
+    if (isLeafConstantWithoutAddrSpaceCast(constant)) {
+      return true;
+    }
+    if (!visited.insert(constant).second) {
       return true;
     }
     if (visited.size() > kAddressSpaceFunctionNodeBudget) {
       return false;
     }
-    worklist.push_back(value);
+    constWorklist.push_back(constant);
+    return true;
+  };
+  llvm::SmallPtrSet<const llvm::GlobalValue *, 32> visitedGlobals;
+  std::function<bool(const llvm::GlobalValue *)> inspectGlobalValue;
+  inspectGlobalValue = [&](const llvm::GlobalValue *gv) -> bool {
+    if (gv == nullptr) {
+      return true;
+    }
+    if (!visitedGlobals.insert(gv).second) {
+      return true;
+    }
+    if (visitedGlobals.size() > kAddressSpaceFunctionNodeBudget) {
+      return false;
+    }
+    if (!typeUsesOnlyAddressSpace(gv->getType(), addressSpace) ||
+        !typeUsesOnlyAddressSpace(gv->getValueType(), addressSpace)) {
+      return false;
+    }
+    if (auto *alias = llvm::dyn_cast<llvm::GlobalAlias>(gv)) {
+      const llvm::Constant *aliasee = alias->getAliasee();
+      if (aliasee == nullptr) {
+        return true;
+      }
+      if (!typeUsesOnlyAddressSpace(aliasee->getType(), addressSpace)) {
+        return false;
+      }
+      if (auto *aliaseeGV = llvm::dyn_cast<llvm::GlobalValue>(aliasee)) {
+        return inspectGlobalValue(aliaseeGV);
+      }
+      return enqueueConstant(aliasee);
+    }
+    if (auto *ifunc = llvm::dyn_cast<llvm::GlobalIFunc>(gv)) {
+      const llvm::Constant *resolver = ifunc->getResolver();
+      if (resolver == nullptr) {
+        return true;
+      }
+      if (!typeUsesOnlyAddressSpace(resolver->getType(), addressSpace)) {
+        return false;
+      }
+      if (auto *resolverGV = llvm::dyn_cast<llvm::GlobalValue>(resolver)) {
+        return inspectGlobalValue(resolverGV);
+      }
+      return enqueueConstant(resolver);
+    }
+    if (auto *gvar = llvm::dyn_cast<llvm::GlobalVariable>(gv)) {
+      if (!gvar->hasInitializer()) {
+        return true;
+      }
+      const llvm::Constant *init = gvar->getInitializer();
+      if (init == nullptr) {
+        return true;
+      }
+      if (!typeUsesOnlyAddressSpace(init->getType(), addressSpace)) {
+        return false;
+      }
+      if (!isLeafConstantWithoutAddrSpaceCast(init)) {
+        return enqueueConstant(init);
+      }
+      return true;
+    }
+    // Function 的签名类型已由 getValueType() 覆盖，不爬函数体。
     return true;
   };
   for (const llvm::Instruction &instruction : llvm::instructions(function)) {
-    if (!enqueue(&instruction)) {
+    if (!typeUsesOnlyAddressSpace(instruction.getType(), addressSpace)) {
       return false;
+    }
+    if (llvm::isa<llvm::AddrSpaceCastInst>(instruction)) {
+      return false;
+    }
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
+      if (!typeUsesOnlyAddressSpace(alloca->getAllocatedType(),
+                                    addressSpace)) {
+        return false;
+      }
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(&instruction)) {
+      if (!typeUsesOnlyAddressSpace(gep->getSourceElementType(),
+                                    addressSpace)) {
+        return false;
+      }
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (!typeUsesOnlyAddressSpace(call->getFunctionType(), addressSpace)) {
+        return false;
+      }
+      if (!attributeListUsesOnlyAddressSpace(call->getAttributes(),
+                                             addressSpace)) {
+        return false;
+      }
+    }
+    for (const llvm::Use &operand : instruction.operands()) {
+      const llvm::Value *operandValue = operand.get();
+      if (operandValue == nullptr) {
+        continue;
+      }
+      if (!typeUsesOnlyAddressSpace(operandValue->getType(), addressSpace)) {
+        return false;
+      }
+      if (llvm::isa<llvm::AddrSpaceCastOperator>(operandValue)) {
+        return false;
+      }
+      const auto *constant = llvm::dyn_cast<llvm::Constant>(operandValue);
+      if (constant == nullptr) {
+        continue;
+      }
+      if (auto *gv = llvm::dyn_cast<llvm::GlobalValue>(constant)) {
+        if (!inspectGlobalValue(gv)) {
+          return false;
+        }
+        continue;
+      }
+      if (!enqueueConstant(constant)) {
+        return false;
+      }
     }
   }
-  while (!worklist.empty()) {
-    const llvm::Value *value = worklist.pop_back_val();
-    if (value == nullptr) {
-      continue;
-    }
-    if (!typeUsesOnlyAddressSpace(value->getType(), addressSpace)) {
+  while (!constWorklist.empty()) {
+    const llvm::Constant *constant = constWorklist.pop_back_val();
+    if (!typeUsesOnlyAddressSpace(constant->getType(), addressSpace)) {
       return false;
     }
-    if (llvm::isa<llvm::AddrSpaceCastInst>(value) ||
-        llvm::isa<llvm::AddrSpaceCastOperator>(value)) {
+    if (llvm::isa<llvm::AddrSpaceCastOperator>(constant)) {
       return false;
     }
-    if (auto *constantExpr = llvm::dyn_cast<llvm::ConstantExpr>(value);
+    if (auto *constantExpr = llvm::dyn_cast<llvm::ConstantExpr>(constant);
         constantExpr != nullptr &&
         constantExpr->getOpcode() == llvm::Instruction::AddrSpaceCast) {
       return false;
     }
-    const auto *user = llvm::dyn_cast<llvm::User>(value);
+    if (auto *gv = llvm::dyn_cast<llvm::GlobalValue>(constant)) {
+      if (!inspectGlobalValue(gv)) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(constant)) {
+      if (!typeUsesOnlyAddressSpace(gep->getSourceElementType(),
+                                    addressSpace)) {
+        return false;
+      }
+    }
+    if (isLeafConstantWithoutAddrSpaceCast(constant)) {
+      continue;
+    }
+    const auto *user = llvm::dyn_cast<llvm::User>(constant);
     if (user == nullptr) {
       continue;
     }
@@ -157,7 +327,21 @@ bool functionUsesOnlyAddressSpace(const llvm::Function &function,
       if (!typeUsesOnlyAddressSpace(operandValue->getType(), addressSpace)) {
         return false;
       }
-      if (!enqueue(operandValue)) {
+      if (llvm::isa<llvm::AddrSpaceCastOperator>(operandValue)) {
+        return false;
+      }
+      if (auto *operandGV = llvm::dyn_cast<llvm::GlobalValue>(operandValue)) {
+        if (!inspectGlobalValue(operandGV)) {
+          return false;
+        }
+        continue;
+      }
+      const auto *operandConstant =
+          llvm::dyn_cast<llvm::Constant>(operandValue);
+      if (operandConstant == nullptr) {
+        continue;
+      }
+      if (!enqueueConstant(operandConstant)) {
         return false;
       }
     }

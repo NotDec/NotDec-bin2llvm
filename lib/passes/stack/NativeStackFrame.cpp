@@ -474,7 +474,7 @@ bool functionCanObserveFrame(llvm::Function &function) {
 // register-neutral, so the marker itself adds no register effect.
 void attachNativeFrameKeepAlive(llvm::Function &function,
                                 llvm::AllocaInst &storage) {
-  constexpr llvm::StringLiteral keepName = "notdec.register.native_frame.keep";
+  constexpr llvm::StringLiteral keepName = NativeFrameKeepIntrinsicName;
   llvm::Module *module = storage.getModule();
   if (module == nullptr || !functionCanObserveFrame(function)) {
     return;
@@ -2767,8 +2767,11 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
   bool hasExistingAlignedAlloca = false;
   for (llvm::Instruction &instruction : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-    if (alloca != nullptr && alloca->hasName() &&
-        alloca->getName().starts_with("notdec_stack.aligned")) {
+    if (alloca != nullptr &&
+        isNativeStackAlloca(*alloca, /*includeAligned=*/true,
+                            /*includeShadow=*/false) &&
+        !isNativeStackAlloca(*alloca, /*includeAligned=*/false,
+                             /*includeShadow=*/false)) {
       hasExistingAlignedAlloca = true;
     }
   }
@@ -3460,14 +3463,9 @@ bool storeWritesStackPointerRegister(const llvm::StoreInst &store,
          registerName(*global) == stackPointerRegister;
 }
 
-bool isNativeFrameKeepCall(const llvm::Instruction &instruction) {
-  auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-  if (call == nullptr) {
-    return false;
-  }
-  llvm::Function *callee = call->getCalledFunction();
-  return callee != nullptr &&
-         callee->getName() == "notdec.register.native_frame.keep";
+bool isNativeFrameKeepCallInstruction(const llvm::Instruction &instruction) {
+  const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  return call != nullptr && isNativeFrameKeepCall(*call);
 }
 
 // A store into the entry block between the entry-SP load and the return
@@ -3684,8 +3682,11 @@ bool isAlignedFramePrologueReturnAddressSave(
     llvm::StringRef stackPointerRegister, const llvm::DataLayout &layout) {
   llvm::StoreInst &mutableStore = const_cast<llvm::StoreInst &>(store);
   llvm::AllocaInst &mutableAlloca = const_cast<llvm::AllocaInst &>(alloca);
-  if (stackPointerRegister.empty() || !alloca.hasName() ||
-      !alloca.getName().starts_with("notdec_stack.aligned")) {
+  if (stackPointerRegister.empty() ||
+      !isNativeStackAlloca(mutableAlloca, /*includeAligned=*/true,
+                           /*includeShadow=*/false) ||
+      isNativeStackAlloca(mutableAlloca, /*includeAligned=*/false,
+                          /*includeShadow=*/false)) {
     return false;
   }
   llvm::Function *function = mutableStore.getFunction();
@@ -3800,7 +3801,7 @@ bool isAlignedFramePrologueReturnAddressSave(
     }
     if (!sawSpLoad) {
       if (llvm::isa<llvm::CallBase>(&inst) &&
-          !isNativeFrameKeepCall(inst)) {
+          !isNativeFrameKeepCallInstruction(inst)) {
         return false;
       }
       if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
@@ -3818,7 +3819,7 @@ bool isAlignedFramePrologueReturnAddressSave(
     }
     if (!sawRetLoad) {
       if (llvm::isa<llvm::CallBase>(&inst) &&
-          !isNativeFrameKeepCall(inst)) {
+          !isNativeFrameKeepCallInstruction(inst)) {
         return false;
       }
       if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
@@ -3835,7 +3836,7 @@ bool isAlignedFramePrologueReturnAddressSave(
       continue;
     }
     if (llvm::isa<llvm::CallBase>(&inst) &&
-        !isNativeFrameKeepCall(inst)) {
+        !isNativeFrameKeepCallInstruction(inst)) {
       return false;
     }
     if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
@@ -4385,9 +4386,7 @@ bool collectNonEscapingFrameSlotAccesses(
         continue;
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(instruction)) {
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep" &&
+        if (isNativeFrameKeepCall(*call) &&
             call->getCalledOperand() != value &&
             llvm::is_contained(call->args(), value)) {
           continue;

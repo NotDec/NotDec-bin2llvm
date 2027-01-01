@@ -1,6 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include <cstdlib>
 #include <set>
@@ -1090,7 +1091,7 @@ const llvm::Value *peelSameBlockRegisterStoreLoad(const llvm::Value *value) {
     const bool allowedHelper =
         name.starts_with("notdec.partial_read.") ||
         name.starts_with("notdec.partial_write.") ||
-        name == "notdec.register.native_frame.keep";
+        isNativeFrameKeepIntrinsicName(name);
     if (!callee->isIntrinsic() && !allowedHelper) {
       return v;
     }
@@ -1265,7 +1266,7 @@ bool isRegisterUnmodifiedBetween(const llvm::Instruction &regRead,
         name.starts_with("notdec.partial_read.") ||
         name.starts_with("notdec.partial_write.") ||
         name.starts_with("notdec.reg.") ||
-        name == "notdec.register.native_frame.keep";
+        isNativeFrameKeepIntrinsicName(name);
     if (!callee->isIntrinsic() && !allowedHelper) {
       return false;
     }

@@ -6,7 +6,9 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Attributes.h"
 #include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/ValueHandle.h"
 
 namespace notdec::bin2llvm {
@@ -10424,6 +10426,255 @@ bool testNativeFrameAddressSpaceUtilities() {
   ok &= expect(!functionUsesOnlyAddressSpace(*constExprFn, 1),
                "function with addrspacecast ConstantExpr was accepted for AS1");
 
+  // 嵌套 Struct / Array / Vector / FunctionType 中的 ptr addrspace(1) 必须
+  // 被递归检查到。
+  llvm::StructType *nestedAs1Struct = llvm::StructType::get(
+      context, {i8Type, llvm::ArrayType::get(ptr1, 2),
+                llvm::FixedVectorType::get(ptr1, 2),
+                llvm::StructType::get(
+                    context, llvm::ArrayRef<llvm::Type *>{ptr1})});
+  llvm::Function *nestedAs1Fn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {nestedAs1Struct}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_nested_as1", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", nestedAs1Fn));
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*nestedAs1Fn, 0),
+               "nested AS1 aggregate argument was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*nestedAs1Fn, 1),
+               "all-AS1 nested aggregate function was rejected for AS1");
+  llvm::Function *as1FunctionTypeFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr1, {i8Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as1_function_type",
+      module);
+  ok &= expect(!functionUsesOnlyAddressSpace(*as1FunctionTypeFn, 0),
+               "AS1 FunctionType return was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*as1FunctionTypeFn, 1),
+               "all-AS1 FunctionType function was rejected for AS1");
+
+  llvm::Function *as1AllocaFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as1_alloca", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", as1AllocaFn));
+    builder.CreateAlloca(i8Type, /*AddrSpace=*/1, nullptr, "as1.alloca");
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*as1AllocaFn, 0),
+               "AS1 alloca was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*as1AllocaFn, 1),
+               "all-AS1 alloca function was rejected for AS1");
+
+  // 指令内嵌非值类型（alloca 的 allocatedType、GEP 的 sourceElementType）中
+  // 的 ptr addrspace(1) 也必须检查，即使指令结果本身是 AS0 指针。
+  llvm::Function *embeddedAllocaFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_embedded_alloca_type",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", embeddedAllocaFn));
+    llvm::AllocaInst *as1ElementAlloca = builder.CreateAlloca(
+        ptr1, /*AddrSpace=*/0, nullptr, "alloca.as1.elem");
+    builder.CreateRet(as1ElementAlloca);
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*embeddedAllocaFn, 0),
+               "alloca ptr addrspace(1) was accepted for AS0");
+  llvm::Function *embeddedGepFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {ptr0, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_embedded_gep_type",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", embeddedGepFn));
+    llvm::Value *as1ElementGep = builder.CreateGEP(
+        ptr1, embeddedGepFn->getArg(0),
+        llvm::ConstantInt::get(i64Type, 1), "gep.as1.elem");
+    builder.CreateRet(as1ElementGep);
+  }
+  ok &= expect(
+      !functionUsesOnlyAddressSpace(*embeddedGepFn, 0),
+      "GEP with ptr addrspace(1) source element type was accepted for AS0");
+  auto *gepBaseGlobal = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_embedded_gep_base");
+  llvm::Constant *as1ElementConstantGep =
+      llvm::ConstantExpr::getGetElementPtr(
+          ptr1, gepBaseGlobal, llvm::ConstantInt::get(i64Type, 1));
+  llvm::Function *embeddedConstantGepFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_embedded_constant_gep_type",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", embeddedConstantGepFn));
+    builder.CreateRet(as1ElementConstantGep);
+  }
+  ok &= expect(
+      !functionUsesOnlyAddressSpace(*embeddedConstantGepFn, 0),
+      "ConstantExpr GEP with ptr addrspace(1) source element type was "
+      "accepted for AS0");
+
+  // 引用 ptr addrspace(1) 全局变量（无论全局对象位于 AS1 还是其值类型为
+  // ptr addrspace(1)）都必须拒绝 AS0。
+  auto *globalInAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "utils_global_in_as1", nullptr, llvm::GlobalVariable::NotThreadLocal,
+      /*AddressSpace=*/1);
+  llvm::Function *as1GlobalOperandFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as1_global_operand",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", as1GlobalOperandFn));
+    builder.CreateLoad(i8Type, globalInAs1);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*as1GlobalOperandFn, 0),
+               "load from AS1 global was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*as1GlobalOperandFn, 1),
+               "all-AS1 global function was rejected for AS1");
+  auto *globalValueAs1 = new llvm::GlobalVariable(
+      module, ptr1, false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantPointerNull::get(ptr1), "utils_global_value_as1",
+      nullptr, llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Function *as1GlobalValueFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as1_global_value", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", as1GlobalValueFn));
+    builder.CreateLoad(ptr1, globalValueAs1);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*as1GlobalValueFn, 0),
+               "load of ptr addrspace(1) global value was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*as1GlobalValueFn, 1),
+               "all-AS1 global value function was rejected for AS1");
+
+  // 跨 AS GlobalAlias：aliasee 里的 addrspacecast (ptr addrspace(1) @g1 to
+  // ptr) 必须被捕获，函数体仅 ret ptr @a。
+  llvm::GlobalVariable *aliasTargetAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_alias_target_as1", nullptr,
+      llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Constant *aliasAs1ToAs0 =
+      llvm::ConstantExpr::getAddrSpaceCast(aliasTargetAs1, ptr0);
+  llvm::GlobalAlias *crossAsAlias = llvm::GlobalAlias::create(
+      i8Type, /*AddressSpace=*/0, llvm::GlobalValue::InternalLinkage,
+      "utils_cross_as_alias", aliasAs1ToAs0, &module);
+  llvm::Function *crossAsAliasFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_cross_as_alias_ret", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", crossAsAliasFn));
+    builder.CreateRet(crossAsAlias);
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*crossAsAliasFn, 0),
+               "function returning cross-AS GlobalAlias was accepted for AS0");
+
+  // 全局初始化器隐藏 AddrSpaceCast：@g = global ptr addrspacecast
+  // (ptr addrspace(1) @g1 to ptr)，函数 load ptr, ptr @g。
+  llvm::GlobalVariable *hiddenInitTargetAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_hidden_init_target_as1",
+      nullptr, llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Constant *hiddenInitCast =
+      llvm::ConstantExpr::getAddrSpaceCast(hiddenInitTargetAs1, ptr0);
+  auto *hiddenCastGlobal = new llvm::GlobalVariable(
+      module, ptr0, false, llvm::GlobalValue::InternalLinkage, hiddenInitCast,
+      "utils_hidden_cast_global");
+  llvm::Function *hiddenCastGlobalFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_hidden_cast_global_load",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", hiddenCastGlobalFn));
+    builder.CreateLoad(ptr0, hiddenCastGlobal);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*hiddenCastGlobalFn, 0),
+               "global initializer hidden addrspacecast was accepted for AS0");
+
+  // 全局 ValueType 含非目标 AS：@g = global [1 x ptr addrspace(1)]
+  // zeroinitializer，函数仅取 @g 地址。
+  llvm::ArrayType *as1PointerArrayType = llvm::ArrayType::get(ptr1, 1);
+  llvm::Constant *as1PointerArrayInit =
+      llvm::ConstantAggregateZero::get(as1PointerArrayType);
+  auto *valueTypeAs1Global = new llvm::GlobalVariable(
+      module, as1PointerArrayType, false, llvm::GlobalValue::InternalLinkage,
+      as1PointerArrayInit, "utils_global_value_type_as1");
+  llvm::Function *valueTypeAs1Fn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_global_value_type_as1_ret",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", valueTypeAs1Fn));
+    builder.CreateRet(valueTypeAs1Global);
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*valueTypeAs1Fn, 0),
+               "global with AS1 pointer ValueType was accepted for AS0");
+
+  // 超大 AS0 常量查找表（ConstantDataArray / ConstantArray）不应被沿
+  // GlobalVariable 初始化器爬进预算，单 AS 函数必须仍返回 true。
+  std::string hugeString(20000, 'A');
+  llvm::Constant *hugeDataArray =
+      llvm::ConstantDataArray::getString(context, hugeString);
+  auto *hugeDataGlobal = new llvm::GlobalVariable(
+      module, hugeDataArray->getType(), true,
+      llvm::GlobalValue::InternalLinkage, hugeDataArray,
+      "utils_huge_data_lookup");
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  std::vector<llvm::Constant *> hugeElements;
+  hugeElements.reserve(20000);
+  for (unsigned i = 0; i < 20000; ++i) {
+    hugeElements.push_back(llvm::ConstantInt::get(i32Type, i));
+  }
+  llvm::ArrayType *hugeArrayType =
+      llvm::ArrayType::get(i32Type, hugeElements.size());
+  llvm::Constant *hugeConstantArray =
+      llvm::ConstantArray::get(hugeArrayType, hugeElements);
+  auto *hugeArrayGlobal = new llvm::GlobalVariable(
+      module, hugeArrayType, true, llvm::GlobalValue::InternalLinkage,
+      hugeConstantArray, "utils_huge_array_lookup");
+  llvm::Function *hugeLookupFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_huge_lookup_user", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", hugeLookupFn));
+    builder.CreateLoad(i8Type, hugeDataGlobal);
+    builder.CreateLoad(i32Type, hugeArrayGlobal);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(functionUsesOnlyAddressSpace(*hugeLookupFn, 0),
+               "single-AS function with huge AS0 lookup tables was rejected");
+
+  // 超过 16384 条指令但只引用少量常量表达式的单 AS 函数也不应误触预算。
+  llvm::Function *hugeInstructionFn = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_huge_instruction_user",
+      module);
+  {
+    llvm::IRBuilder<> builder(llvm::BasicBlock::Create(
+        context, "entry", hugeInstructionFn));
+    llvm::Value *accumulator = hugeInstructionFn->getArg(0);
+    for (unsigned i = 0; i < 17000; ++i) {
+      accumulator = builder.CreateAdd(
+          accumulator, llvm::ConstantInt::get(i64Type, 17), "huge.add");
+    }
+    builder.CreateRet(accumulator);
+  }
+  ok &= expect(functionUsesOnlyAddressSpace(*hugeInstructionFn, 0),
+               "single-AS function with >16384 instructions was rejected");
+
   llvm::Function *keepIntrinsic = llvm::Function::Create(
       llvm::FunctionType::get(voidType, {ptr0}, false),
       llvm::GlobalValue::ExternalLinkage, NativeFrameKeepIntrinsicName,
@@ -10469,6 +10720,253 @@ bool testNativeFrameAddressSpaceUtilities() {
   return ok && verifyOk(
                    module,
                    "module failed verifier after native frame utility test");
+}
+
+// 负例：无指针值类型（i64）全局初始化器中隐藏 addrspacecast。
+// @g = global i64 ptrtoint (ptr addrspacecast (ptr addrspace(1) @g1 to ptr) to i64)
+// 函数仅 load i64, ptr @g 仍必须被拒绝为跨地址空间。
+bool testHiddenAddrSpaceCastInNonPointerGlobalInitializer() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-as-hidden-int-init", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  auto *targetAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_hidden_i64_target_as1",
+      nullptr, llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Constant *castToAs0 =
+      llvm::ConstantExpr::getAddrSpaceCast(targetAs1, ptr0);
+  llvm::Constant *ptrToIntExpr =
+      llvm::ConstantExpr::getPtrToInt(castToAs0, i64Type);
+  auto *hiddenInitGlobal = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::InternalLinkage,
+      ptrToIntExpr, "utils_hidden_i64_initializer");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "utils_hidden_i64_initializer_user", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateLoad(i64Type, hiddenInitGlobal);
+    builder.CreateRetVoid();
+  }
+  bool ok = expect(!functionUsesOnlyAddressSpace(*function, 0),
+                   "i64 global initializer hidden addrspacecast was accepted "
+                   "for AS0");
+  return ok && verifyOk(module,
+                        "module failed verifier after hidden int init test");
+}
+
+// 负例：GlobalIFunc resolver 中隐藏 addrspacecast。
+// @ifunc = ifunc ptr (), ptr addrspacecast (ptr addrspace(1) @resolver to ptr)
+bool testGlobalIFuncResolverHiddenAddrSpaceCast() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-as-ifunc-resolver", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  llvm::PointerType *ptr1 = llvm::PointerType::get(context, 1);
+  llvm::Function *resolverAs1 = llvm::Function::Create(
+      llvm::FunctionType::get(ptr1, {}, false),
+      llvm::GlobalValue::ExternalLinkage, /*AddrSpace=*/1,
+      "utils_ifunc_resolver_as1", &module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", resolverAs1));
+    builder.CreateRet(llvm::ConstantPointerNull::get(ptr1));
+  }
+  llvm::Constant *resolverCast =
+      llvm::ConstantExpr::getAddrSpaceCast(resolverAs1, ptr0);
+  llvm::GlobalIFunc *ifunc = llvm::GlobalIFunc::create(
+      ptr0, /*AddressSpace=*/0, llvm::GlobalValue::InternalLinkage,
+      "utils_ifunc_cross_as", resolverCast, &module);
+  llvm::Function *ifuncUser = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_ifunc_cross_as_user",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", ifuncUser));
+    builder.CreateRet(ifunc);
+  }
+  bool ok = expect(!functionUsesOnlyAddressSpace(*ifuncUser, 0),
+                   "GlobalIFunc resolver hidden addrspacecast was accepted "
+                   "for AS0");
+
+  llvm::Function *resolverAs0 = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_ifunc_resolver_as0", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", resolverAs0));
+    builder.CreateRet(llvm::ConstantPointerNull::get(ptr0));
+  }
+  llvm::GlobalIFunc *sameAsIFunc = llvm::GlobalIFunc::create(
+      ptr0, /*AddressSpace=*/0, llvm::GlobalValue::InternalLinkage,
+      "utils_ifunc_same_as", resolverAs0, &module);
+  llvm::Function *sameAsUser = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_ifunc_same_as_user", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", sameAsUser));
+    builder.CreateRet(sameAsIFunc);
+  }
+  ok &= expect(functionUsesOnlyAddressSpace(*sameAsUser, 0),
+               "same-AS GlobalIFunc was rejected for AS0");
+  return ok && verifyOk(module,
+                        "module failed verifier after GlobalIFunc AS test");
+}
+
+// 负例：call 的 byval(%S) 属性类型含 ptr addrspace(1)；正例：同形
+// byval(%S0) 仅含 ptr（AS0）必须接受。同时覆盖函数入口属性检查。
+bool testTypedAttributeContainsForeignAddressSpace() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-as-typed-attribute", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  llvm::PointerType *ptr1 = llvm::PointerType::get(context, 1);
+  llvm::StructType *structAs1 = llvm::StructType::create(
+      context, llvm::ArrayRef<llvm::Type *>{ptr1}, "utils_attr_struct_as1");
+  llvm::StructType *structAs0 = llvm::StructType::create(
+      context, llvm::ArrayRef<llvm::Type *>{ptr0}, "utils_attr_struct_as0");
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_byval_callee", module);
+  llvm::Attribute byValAs1 =
+      llvm::Attribute::getWithByValType(context, structAs1);
+  llvm::Attribute byValAs0 =
+      llvm::Attribute::getWithByValType(context, structAs0);
+
+  llvm::Function *callAs1User = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_byval_as1_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callAs1User));
+    llvm::CallInst *call =
+        builder.CreateCall(callee, {callAs1User->getArg(0)});
+    call->addParamAttr(0, byValAs1);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *callAs0User = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_byval_as0_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callAs0User));
+    llvm::CallInst *call =
+        builder.CreateCall(callee, {callAs0User->getArg(0)});
+    call->addParamAttr(0, byValAs0);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *entryAttrAs1 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_entry_byval_as1", module);
+  entryAttrAs1->addParamAttr(0, byValAs1);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", entryAttrAs1));
+    builder.CreateRetVoid();
+  }
+  llvm::Function *entryAttrAs0 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_entry_byval_as0", module);
+  entryAttrAs0->addParamAttr(0, byValAs0);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", entryAttrAs0));
+    builder.CreateRetVoid();
+  }
+
+  bool ok = expect(!functionUsesOnlyAddressSpace(*callAs1User, 0),
+                   "call byval(%S) with AS1 field was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*callAs0User, 0),
+               "call byval(%S0) with AS0 field was rejected for AS0");
+  ok &= expect(!functionUsesOnlyAddressSpace(*entryAttrAs1, 0),
+               "entry byval(%S) with AS1 field was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*entryAttrAs0, 0),
+               "entry byval(%S0) with AS0 field was rejected for AS0");
+  return ok && verifyOk(module,
+                        "module failed verifier after typed attribute test");
+}
+
+// 负例：ConstantStruct 嵌套 ConstantExpr::AddrSpaceCast 作为 store 指令
+// 操作数（结构体类型自身只含 AS0 ptr）。正例：同 AS 的 alloca ptr / gep ptr
+// 与无 cast 常量结构 store 必须接受。
+bool testNestedConstantStructHiddenAddrSpaceCast() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-as-nested-constant-struct", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  llvm::StructType *nestedType = llvm::StructType::create(
+      context, llvm::ArrayRef<llvm::Type *>{ptr0, i64Type},
+      "utils_nested_ptr_struct");
+  auto *baseAs0 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_nested_base_as0");
+  auto *baseAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "utils_nested_base_as1", nullptr,
+      llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Constant *nestedCast =
+      llvm::ConstantExpr::getAddrSpaceCast(baseAs1, ptr0);
+  llvm::Constant *negativeStruct = llvm::ConstantStruct::get(
+      nestedType,
+      llvm::ArrayRef<llvm::Constant *>{
+          nestedCast, llvm::ConstantInt::get(i64Type, 0)});
+  llvm::Function *negativeFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "utils_nested_struct_hidden_cast", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", negativeFn));
+    builder.CreateStore(negativeStruct, negativeFn->getArg(0));
+    builder.CreateRetVoid();
+  }
+  bool ok = expect(!functionUsesOnlyAddressSpace(*negativeFn, 0),
+                   "ConstantStruct nested addrspacecast operand was accepted "
+                   "for AS0");
+
+  llvm::Constant *positiveStruct = llvm::ConstantStruct::get(
+      nestedType,
+      llvm::ArrayRef<llvm::Constant *>{
+          baseAs0, llvm::ConstantInt::get(i64Type, 0)});
+  llvm::Function *positiveFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr0, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "utils_nested_struct_same_as", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", positiveFn));
+    builder.CreateAlloca(ptr0, nullptr, "ptr.alloca");
+    llvm::Value *gep = builder.CreateGEP(
+        ptr0, positiveFn->getArg(0), llvm::ConstantInt::get(i64Type, 1),
+        "ptr.gep");
+    builder.CreateStore(positiveStruct, positiveFn->getArg(0));
+    builder.CreateRet(gep);
+  }
+  ok &= expect(functionUsesOnlyAddressSpace(*positiveFn, 0),
+               "same-AS alloca ptr / gep ptr positive control was rejected");
+  return ok && verifyOk(module,
+                        "module failed verifier after nested ConstantStruct "
+                        "address-space test");
 }
 
 } // namespace
@@ -10612,5 +11110,9 @@ int main() {
   ok &= testSingleAddressSpaceDeepArithmeticChainCanaryCleanup();
   ok &= testMultiAddressSpaceDeepArithmeticChainKeepsCanaryStore();
   ok &= testNativeFrameAddressSpaceUtilities();
+  ok &= testHiddenAddrSpaceCastInNonPointerGlobalInitializer();
+  ok &= testGlobalIFuncResolverHiddenAddrSpaceCast();
+  ok &= testTypedAttributeContainsForeignAddressSpace();
+  ok &= testNestedConstantStructHiddenAddrSpaceCast();
   return ok ? 0 : 1;
 }

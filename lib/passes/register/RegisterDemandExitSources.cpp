@@ -2195,11 +2195,10 @@ bool DemandAnalyzer::shouldContainConditionalNonAbiEntry(
           }
           }
         }
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep") {
+        if (isNativeFrameKeepCall(*call)) {
           continue;
         }
+        llvm::Function *callee = call->getCalledFunction();
         if (callee != nullptr && callee->isIntrinsic()) {
           if (callee->doesNotAccessMemory()) {
             if (llvm::isInstructionTriviallyDead(call)) {

@@ -3,6 +3,7 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/SmallVector.h"
@@ -2561,7 +2562,7 @@ analyzeWin64Function(llvm::Function &function) {
 }
 
 llvm::Function *getOrCreateNativeFrameKeepFunction(llvm::Module &module) {
-  constexpr llvm::StringLiteral keepName = "notdec.register.native_frame.keep";
+  constexpr llvm::StringLiteral keepName = NativeFrameKeepIntrinsicName;
   llvm::LLVMContext &context = module.getContext();
   auto *pointerType = llvm::PointerType::get(context, 0);
   auto *keepType = llvm::FunctionType::get(llvm::Type::getVoidTy(context),

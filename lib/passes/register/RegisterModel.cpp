@@ -9,6 +9,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/intrinsics/NativeX87Intrinsic.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
@@ -424,7 +425,8 @@ nativeFrameOrigin(llvm::Function &function) {
       if (candidate == nullptr || !candidate->hasName()) {
         continue;
       }
-      if (candidate->getName().starts_with("notdec_stack.native")) {
+      if (isNativeStackAlloca(*candidate, /*includeAligned=*/false,
+                              /*includeShadow=*/false)) {
         if (native != nullptr) {
           return std::nullopt;
         }
