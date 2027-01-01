@@ -1,6 +1,7 @@
 #include "RegisterTestHarness.h"
 
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -6384,6 +6385,8 @@ struct StackClashOrphanOptions {
   int64_t BoundOffset = 0;
   int64_t CanaryExitOffset = 16368;
   int64_t LiveExitOffset = 0;
+  unsigned DeepExitArithmeticDepth = 0;
+  bool DeepChainCrossAddressSpace = false;
 };
 
 struct StackClashOrphanFixture {
@@ -6696,14 +6699,52 @@ StackClashOrphanFixture createStackClashOrphanCanaryFunction(
       liveLoad = builder.CreateLoad(valueType, wrappedLiveSlot,
                                     "wrapped.live.load");
     } else if (options.DynamicLocalArrayLoad) {
-      auto *dynamicIndexGlobal = new llvm::GlobalVariable(
-          module, valueType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
-          (llvm::Twine(name) + ".dynamic_index").str());
-      llvm::Value *dynamicIndex =
-          builder.CreateLoad(valueType, dynamicIndexGlobal, "dynamic.index");
-      llvm::Value *dynamicSlot = builder.CreateGEP(
-          i8Type, frame, dynamicIndex, "dynamic.frame.ptr");
-      liveLoad = builder.CreateLoad(valueType, dynamicSlot, "dynamic.load");
+      if (options.DeepExitArithmeticDepth > 0) {
+        llvm::Value *dynamicIndex = intPhi;
+        if (options.DeepChainCrossAddressSpace) {
+          llvm::Value *as1Frame = builder.CreateAddrSpaceCast(
+              frame, llvm::PointerType::get(context, 1),
+              "deep.frame.as1");
+          llvm::Value *as1Int = builder.CreatePtrToInt(
+              as1Frame, valueType, "deep.frame.as1.int");
+          dynamicIndex = builder.CreateXor(dynamicIndex, as1Int,
+                                           "deep.cross.as.index");
+        }
+        for (unsigned i = 0; i < options.DeepExitArithmeticDepth; ++i) {
+          switch (i % 3) {
+          case 0:
+            dynamicIndex = builder.CreateAdd(
+                dynamicIndex, llvm::ConstantInt::get(valueType, i + 1),
+                "deep.index.add");
+            break;
+          case 1:
+            dynamicIndex = builder.CreateXor(
+                dynamicIndex,
+                llvm::ConstantInt::get(
+                    valueType, ((i + 1) * 0x9e3779b1ULL) & 0xffffffffULL),
+                "deep.index.xor");
+            break;
+          default:
+            dynamicIndex = builder.CreateShl(
+                dynamicIndex, llvm::ConstantInt::get(valueType, 1),
+                "deep.index.shl");
+            break;
+          }
+        }
+        llvm::Value *dynamicSlot = builder.CreateIntToPtr(
+            dynamicIndex, canaryPtrType, "deep.dynamic.frame.ptr");
+        liveLoad = builder.CreateLoad(valueType, dynamicSlot,
+                                      "deep.dynamic.load");
+      } else {
+        auto *dynamicIndexGlobal = new llvm::GlobalVariable(
+            module, valueType, false, llvm::GlobalValue::ExternalLinkage,
+            nullptr, (llvm::Twine(name) + ".dynamic_index").str());
+        llvm::Value *dynamicIndex =
+            builder.CreateLoad(valueType, dynamicIndexGlobal, "dynamic.index");
+        llvm::Value *dynamicSlot = builder.CreateGEP(
+            i8Type, frame, dynamicIndex, "dynamic.frame.ptr");
+        liveLoad = builder.CreateLoad(valueType, dynamicSlot, "dynamic.load");
+      }
     } else if (options.UseDirectFrameLoad) {
       llvm::Value *liveSlot = builder.CreateGEP(
           i8Type, frame,
@@ -10184,6 +10225,252 @@ bool testAlignedFramePrologueReturnAddressSaveNegativeCases() {
   return ok;
 }
 
+// 正例：单地址空间函数中，循环出口派生的 >70 层全 AS0 add/xor/shl 算术链
+// 作为动态 load 地址。旧递归 64 层截断会把该链误判为跨地址空间派生；迭代
+// 检查与 functionUsesOnlyAddressSpace 必须让 raw_sp 孤儿清理成功删除序言
+// canary store 与 FS_OFFSET load。
+bool testSingleAddressSpaceDeepArithmeticChainCanaryCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-deep-single-as-canary", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.IntegerOnlyProbe = true;
+  options.DynamicLocalArrayLoad = true;
+  options.DeepExitArithmeticDepth = 80;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "deep_single_as_canary", options);
+  fixture.Function->setMetadata(
+      "notdec.canary.check_removed",
+      makeCanaryCheckRemovedRawSpMetadata(context));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expect(
+      summary.CanaryChecksRemoved == 0,
+      "deep single-AS chain cleanup unexpectedly removed a canary check");
+  ok &= expect(
+      summary.OrphanStoresRemoved == 1,
+      "deep single-AS chain cleanup did not remove the canary store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) ==
+                   nullptr,
+               "deep single-AS chain kept the canary store");
+  ok &= expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+               "deep single-AS chain kept the FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "deep single-AS chain removed the live dynamic load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after deep single-AS canary test");
+}
+
+// 负例：同样的 >70 层循环出口算术链中混入
+// addrspacecast ptr addrspace(0) to ptr addrspace(1) 的 ptrtoint
+// 后，iterative 地址空间检查必须严格拒绝跨 AS 派生，保守保留 canary store
+// 与 FS_OFFSET load。
+bool testMultiAddressSpaceDeepArithmeticChainKeepsCanaryStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-deep-multi-as-canary", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.IntegerOnlyProbe = true;
+  options.DynamicLocalArrayLoad = true;
+  options.DeepExitArithmeticDepth = 80;
+  options.DeepChainCrossAddressSpace = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "deep_multi_as_canary", options);
+  fixture.Function->setMetadata(
+      "notdec.canary.check_removed",
+      makeCanaryCheckRemovedRawSpMetadata(context));
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expect(
+      summary.CanaryChecksRemoved == 0,
+      "deep multi-AS chain cleanup unexpectedly removed a canary check");
+  ok &= expect(
+      summary.OrphanStoresRemoved == 0,
+      "deep multi-AS chain cleanup reported orphan removal");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+      "deep multi-AS chain erased the canary store");
+  ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+               "deep multi-AS chain lost the FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                   nullptr,
+               "deep multi-AS chain removed the live dynamic load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after deep multi-AS canary test");
+}
+
+// 直接单测共享地址空间/keep 工具：单 AS 深链正例、ptr addrspace(1)
+// 参数、addrspacecast 指令与 ConstantExpr 负例、native_frame.keep 识别。
+bool testNativeFrameAddressSpaceUtilities() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-address-space-utils", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  llvm::PointerType *ptr1 = llvm::PointerType::get(context, 1);
+  bool ok = true;
+
+  llvm::Function *singleAs = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {ptr0, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_single_as", module);
+  llvm::Value *deepChain = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", singleAs));
+    llvm::Value *loaded =
+        builder.CreateLoad(i64Type, singleAs->getArg(0), "p.load");
+    llvm::Value *chain =
+        builder.CreatePtrToInt(singleAs->getArg(0), i64Type, "p.int");
+    chain = builder.CreateXor(chain, loaded, "chain.base");
+    for (unsigned i = 0; i < 72; ++i) {
+      switch (i % 3) {
+      case 0:
+        chain = builder.CreateAdd(
+            chain, llvm::ConstantInt::get(i64Type, i + 1), "chain.add");
+        break;
+      case 1:
+        chain = builder.CreateXor(
+            chain,
+            llvm::ConstantInt::get(
+                i64Type, ((i + 1) * 0x9e3779b1ULL) & 0xffffffffULL),
+            "chain.xor");
+        break;
+      default:
+        chain = builder.CreateShl(
+            chain, llvm::ConstantInt::get(i64Type, 1), "chain.shl");
+        break;
+      }
+    }
+    deepChain = chain;
+    builder.CreateRet(chain);
+  }
+  ok &= expect(functionUsesOnlyAddressSpace(*singleAs, 0),
+               "single-AS function was not accepted for AS0");
+  ok &= expect(!functionUsesOnlyAddressSpace(*singleAs, 1),
+               "single-AS function was accepted for AS1");
+  ok &= expect(valueExpressionStaysInAddressSpace(deepChain, 0),
+               "deep AS0 arithmetic chain was rejected");
+  ok &= expect(!valueExpressionStaysInAddressSpace(deepChain, 1),
+               "deep AS0 arithmetic chain was accepted for AS1");
+  ok &= expect(!valueExpressionStaysInAddressSpace(nullptr, 0),
+               "null value expression was accepted");
+
+  llvm::Function *as1ArgFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr1}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as1_arg", module);
+  llvm::IRBuilder<> as1Builder(
+      llvm::BasicBlock::Create(context, "entry", as1ArgFn));
+  as1Builder.CreateRetVoid();
+  ok &= expect(!functionUsesOnlyAddressSpace(*as1ArgFn, 0),
+               "ptr addrspace(1) argument was accepted for AS0");
+  ok &= expect(functionUsesOnlyAddressSpace(*as1ArgFn, 1),
+               "all-AS1 function was rejected for AS1");
+
+  llvm::Function *castFn = llvm::Function::Create(
+      llvm::FunctionType::get(ptr1, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_as_cast", module);
+  llvm::Value *as1Cast = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", castFn));
+    as1Cast = builder.CreateAddrSpaceCast(castFn->getArg(0), ptr1, "as.cast");
+    builder.CreateRet(as1Cast);
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*castFn, 0),
+               "function with addrspacecast was accepted for AS0");
+  ok &= expect(!functionUsesOnlyAddressSpace(*castFn, 1),
+               "function with addrspacecast was accepted for AS1");
+  ok &= expect(!valueExpressionStaysInAddressSpace(as1Cast, 0),
+               "addrspacecast was accepted in source AS0");
+  ok &= expect(!valueExpressionStaysInAddressSpace(as1Cast, 1),
+               "addrspacecast was accepted in destination AS1");
+
+  auto *globalAs0 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "utils_global_as0");
+  llvm::Constant *as1ConstantExpr =
+      llvm::ConstantExpr::getAddrSpaceCast(globalAs0, ptr1);
+  ok &= expect(llvm::isa<llvm::ConstantExpr>(as1ConstantExpr),
+               "AS1 addrspacecast constant did not remain a ConstantExpr");
+  ok &= expect(!valueExpressionStaysInAddressSpace(as1ConstantExpr, 0),
+               "addrspacecast ConstantExpr was accepted in AS0");
+  ok &= expect(!valueExpressionStaysInAddressSpace(as1ConstantExpr, 1),
+               "addrspacecast ConstantExpr was accepted in AS1");
+  llvm::Function *constExprFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_const_expr", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", constExprFn));
+    builder.CreateStore(llvm::ConstantInt::get(i8Type, 0), as1ConstantExpr);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!functionUsesOnlyAddressSpace(*constExprFn, 0),
+               "function with AS1 ConstantExpr was accepted for AS0");
+  ok &= expect(!functionUsesOnlyAddressSpace(*constExprFn, 1),
+               "function with addrspacecast ConstantExpr was accepted for AS1");
+
+  llvm::Function *keepIntrinsic = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, NativeFrameKeepIntrinsicName,
+      module);
+  llvm::Function *otherFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_other_callee", module);
+  llvm::Function *keepCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_keep_caller", module);
+  llvm::CallInst *keepCall = nullptr;
+  llvm::CallInst *otherCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", keepCaller));
+    keepCall = builder.CreateCall(
+        keepIntrinsic, {llvm::ConstantPointerNull::get(ptr0)});
+    otherCall = builder.CreateCall(otherFn);
+    builder.CreateRetVoid();
+  }
+  ok &= expect(isNativeFrameKeepIntrinsicName(NativeFrameKeepIntrinsicName),
+               "native_frame.keep intrinsic name was not recognized");
+  ok &= expect(!isNativeFrameKeepIntrinsicName("utils_other_callee"),
+               "unrelated intrinsic name was recognized as keep");
+  ok &= expect(isNativeFrameKeepCall(*keepCall),
+               "native_frame.keep call was not recognized");
+  ok &= expect(!isNativeFrameKeepCall(*otherCall),
+               "ordinary call was recognized as native_frame.keep");
+  llvm::Function *indirectCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptr0}, false),
+      llvm::GlobalValue::ExternalLinkage, "utils_indirect_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", indirectCaller));
+    indirectCall = builder.CreateCall(
+        llvm::FunctionType::get(voidType, {}, false),
+        indirectCaller->getArg(0));
+    builder.CreateRetVoid();
+  }
+  ok &= expect(!isNativeFrameKeepCall(*indirectCall),
+               "indirect call was recognized as native_frame.keep");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after native frame utility test");
+}
+
 } // namespace
 
 int main() {
@@ -10322,5 +10609,8 @@ int main() {
   ok &= testAlignedNonEscapingFrameSlotSplitPreservesAlignment();
   ok &= testAlignedFramePrologueReturnAddressSaveIsRemoved();
   ok &= testAlignedFramePrologueReturnAddressSaveNegativeCases();
+  ok &= testSingleAddressSpaceDeepArithmeticChainCanaryCleanup();
+  ok &= testMultiAddressSpaceDeepArithmeticChainKeepsCanaryStore();
+  ok &= testNativeFrameAddressSpaceUtilities();
   return ok ? 0 : 1;
 }

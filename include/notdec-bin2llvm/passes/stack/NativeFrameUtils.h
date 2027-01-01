@@ -11,6 +11,7 @@ namespace llvm {
 class AllocaInst;
 class CallBase;
 class DataLayout;
+class Function;
 class Value;
 } // namespace llvm
 
@@ -19,6 +20,11 @@ namespace notdec::bin2llvm {
 class NativeStackAddressAnalysis;
 
 inline constexpr unsigned NativeFrameOffsetMaxDepth = 32;
+
+inline constexpr llvm::StringLiteral NativeFrameKeepIntrinsicName =
+    "notdec.register.native_frame.keep";
+bool isNativeFrameKeepIntrinsicName(llvm::StringRef name);
+bool isNativeFrameKeepCall(const llvm::CallBase &call);
 
 // Native frame alloca name/object classification.  The three recognized
 // prefix families are notdec_stack.native, notdec_stack.aligned, and
@@ -103,5 +109,18 @@ NativeFrameEscapeInfo computeNativeFrameEscapeInfo(
     llvm::AllocaInst &frame, const llvm::DataLayout &DL);
 bool collectDerivedNativeFrameAllocas(
     const llvm::Value *ptr, llvm::SmallVectorImpl<llvm::AllocaInst *> &out);
+
+// Read-only address-space consistency checks shared by stack cleanup paths.
+// functionUsesOnlyAddressSpace verifies that every pointer type reachable from
+// the function signature/instructions/constants uses `addressSpace` and that
+// no AddrSpaceCast exists anywhere in the function.  Over-budget traversals
+// conservatively return false.
+bool functionUsesOnlyAddressSpace(const llvm::Function &function,
+                                  unsigned addressSpace);
+// Iterative value-expression check that every pointer/address-space cast in
+// the def-use expression stays in `addressSpace`.  Null values and over-budget
+// traversals conservatively return false.
+bool valueExpressionStaysInAddressSpace(const llvm::Value *value,
+                                        unsigned addressSpace);
 
 } // namespace notdec::bin2llvm

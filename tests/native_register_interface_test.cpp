@@ -17535,6 +17535,245 @@ bool testEscapedFrameLow32PartialReadR15SaveErased() {
                   "module failed verifier after low32 partial_read R15 test");
 }
 
+enum class EpilogueOffsetTailCallMode {
+  DeadEpilogueFlags,
+  BranchConditionEscape,
+  MemoryStoreEscape,
+};
+
+struct EpilogueOffsetTailCallFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::WeakTrackingVH Store8;
+  std::string CalleeName;
+};
+
+// 构造非叶尾调用函数：入口 RSP + (-136) 再 + 88 得到
+// EntryStackPointer - 48（Base == nullptr，Offset != 0），可按模式喂给
+// 尾声标志链或真实逃逸用户；尾调用传出 [RSP.entry+8] store 后无条件
+// 分支到 common.ret。
+EpilogueOffsetTailCallFixture createEpilogueOffsetTailCallCaller(
+    llvm::Module &module, EpilogueOffsetTailCallMode mode,
+    const char *callerName, const char *calleeName) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".sink").str());
+  llvm::Function *callee =
+      createTailCallStackCallee(module, rsp, sink, calleeName);
+  {
+    llvm::IRBuilder<> flagClobber(callee->getEntryBlock().getTerminator());
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), sf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), zf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), pf);
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *commonRet =
+      llvm::BasicBlock::Create(context, "common.ret", caller);
+  llvm::BasicBlock *thenBlock = nullptr;
+  llvm::BasicBlock *elseBlock = nullptr;
+  llvm::BasicBlock *tailBlock = entry;
+  if (mode == EpilogueOffsetTailCallMode::BranchConditionEscape) {
+    thenBlock = llvm::BasicBlock::Create(context, "branch.then", caller);
+    elseBlock = llvm::BasicBlock::Create(context, "branch.else", caller);
+    tailBlock = llvm::BasicBlock::Create(context, "tail.call", caller);
+  }
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  storeRegister(builder, rsp, callerRsp, "RSP");
+  llvm::Function *sideEffect = llvm::cast<llvm::Function>(
+      module
+          .getOrInsertFunction(
+              (llvm::Twine(callerName) + ".side_effect").str(),
+              llvm::FunctionType::get(voidType, {}, false))
+          .getCallee());
+  builder.CreateCall(sideEffect, {});
+  llvm::Value *entryMinus = builder.CreateAdd(
+      callerRsp, llvm::ConstantInt::getSigned(i64Type, -136),
+      "epilogue.entry.minus136");
+  llvm::Value *offset48 = builder.CreateAdd(
+      entryMinus, llvm::ConstantInt::get(i64Type, 88), "epilogue.offset48");
+
+  if (mode == EpilogueOffsetTailCallMode::DeadEpilogueFlags) {
+    llvm::Value *sfLshr = builder.CreateLShr(
+        offset48, llvm::ConstantInt::get(i64Type, 63), "epilogue.sf.lshr");
+    llvm::Value *sfValue =
+        builder.CreateTrunc(sfLshr, i8Type, "epilogue.sf");
+    storeRegister(builder, sf, sfValue, "SF", 1);
+    llvm::Value *zfCmp = builder.CreateICmpEQ(
+        offset48, llvm::ConstantInt::get(i64Type, 0), "epilogue.zf.cmp");
+    llvm::Value *zfValue = builder.CreateZExt(zfCmp, i8Type, "epilogue.zf");
+    storeRegister(builder, zf, zfValue, "ZF", 1);
+    llvm::Value *pfTrunc =
+        builder.CreateTrunc(offset48, i8Type, "epilogue.pf.trunc");
+    llvm::Function *ctpop = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::ctpop, {i8Type});
+    llvm::Value *pfPop =
+        builder.CreateCall(ctpop, {pfTrunc}, "epilogue.pf.pop");
+    llvm::Value *pfAnd = builder.CreateAnd(
+        pfPop, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf.and");
+    llvm::Value *pfValue = builder.CreateXor(
+        pfAnd, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf");
+    storeRegister(builder, pf, pfValue, "PF", 1);
+  } else if (mode == EpilogueOffsetTailCallMode::BranchConditionEscape) {
+    llvm::Value *cmp = builder.CreateICmpEQ(
+        offset48, llvm::ConstantInt::get(i64Type, 0),
+        "epilogue.branch.cmp");
+    builder.CreateCondBr(cmp, thenBlock, elseBlock);
+    builder.SetInsertPoint(tailBlock);
+  } else if (mode == EpilogueOffsetTailCallMode::MemoryStoreEscape) {
+    auto *normalMemory = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (llvm::Twine(callerName) + ".epilogue.mem").str());
+    builder.CreateStore(offset48, normalMemory);
+  }
+
+  llvm::Value *ptr8 = builder.CreateIntToPtr(
+      builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                        "outgoing.stack8.address"),
+      ptrType, "outgoing.stack8.ptr");
+  llvm::StoreInst *store8 = builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), ptr8);
+  llvm::CallInst *tail = builder.CreateCall(callee);
+  tail->setTailCall(true);
+  builder.CreateBr(commonRet);
+  if (mode == EpilogueOffsetTailCallMode::BranchConditionEscape) {
+    builder.SetInsertPoint(thenBlock);
+    builder.CreateBr(tailBlock);
+    builder.SetInsertPoint(elseBlock);
+    builder.CreateBr(tailBlock);
+  }
+  builder.SetInsertPoint(commonRet);
+  builder.CreateRetVoid();
+
+  EpilogueOffsetTailCallFixture fixture;
+  fixture.Caller = caller;
+  fixture.Store8 = llvm::WeakTrackingVH(store8);
+  fixture.CalleeName = calleeName;
+  return fixture;
+}
+
+// 正例：EntryStackPointer - 48（Offset != 0）仅流入 lshr/icmp/trunc 尾声
+// 标志链并写到 @SF/@ZF/@PF；全函数入口栈地址逃逸检查必须放行，尾调用传出
+// [RSP.entry+8] store 与 @RSP 读均被清理。
+bool testEpilogueOffsetFlagsAllowTailStoreCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-epilogue-offset-flags", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  EpilogueOffsetTailCallFixture fixture = createEpilogueOffsetTailCallCaller(
+      module, EpilogueOffsetTailCallMode::DeadEpilogueFlags,
+      "epilogue_offset_caller", "epilogue_offset_callee");
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(
+      summary.RemainingBoundaryNodes == 0,
+      "epilogue-offset flags tail call left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) ==
+                   nullptr,
+               "epilogue-offset flags tail call kept the [RSP.entry+8] store");
+  llvm::Function *caller = module.getFunction("epilogue_offset_caller");
+  ok &= expect(caller != nullptr, "epilogue-offset flags caller is missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "epilogue_offset_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "epilogue-offset flags tail call lost its stack argument");
+    if (call != nullptr) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "epilogue-offset flags tail call lost its tail marker");
+    }
+  }
+  ok &= expect(rsp != nullptr && countLoadsOfGlobal(module, rsp) == 0,
+               "epilogue-offset flags tail call kept a residual %RSP load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after epilogue-offset flags test");
+}
+
+// 负例：同样的 EntryStackPointer - 48，但 icmp eq 0 驱动条件分支，或将该值
+// 写入普通内存。真实逃逸必须保守阻止 [RSP.entry+8] 传出 store 的清理。
+bool testEpilogueOffsetEscapesKeepTailStackStore() {
+  auto runCase = [](EpilogueOffsetTailCallMode mode, const char *moduleName,
+                    const char *callerName, const char *calleeName,
+                    const char *description) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    module.setDataLayout("e-p:64:64");
+    attachX64StackTestAbi(module);
+    EpilogueOffsetTailCallFixture fixture = createEpilogueOffsetTailCallCaller(
+        module, mode, callerName, calleeName);
+
+    notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+    localSsaOptions.RunStandardSimplification = false;
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+        notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+
+    auto expectWith = [](bool condition, const std::string &message) {
+      return expect(condition, message.c_str());
+    };
+    bool ok = expectWith(
+        summary.RemainingBoundaryNodes == 0,
+        std::string(description) + " left boundary nodes");
+    ok &= expectWith(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) != nullptr,
+        std::string(description) + " erased the [RSP.entry+8] store");
+    llvm::Function *caller = module.getFunction(callerName);
+    ok &= expectWith(caller != nullptr,
+                     std::string(description) + " caller is missing");
+    if (caller != nullptr) {
+      const llvm::CallBase *call = findCallTo(*caller, calleeName);
+      ok &= expectWith(
+          call != nullptr && call->arg_size() == 1,
+          std::string(description) + " tail call lost its stack argument");
+      if (call != nullptr) {
+        const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+        ok &= expectWith(callInst != nullptr && callInst->isTailCall(),
+                         std::string(description) + " tail call lost marker");
+      }
+    }
+    return ok && verifyOk(module, (std::string(description) +
+                                   " failed module verifier")
+                                      .c_str());
+  };
+  bool ok = runCase(EpilogueOffsetTailCallMode::BranchConditionEscape,
+                    "interface-tail-call-epilogue-offset-branch",
+                    "epilogue_branch_caller", "epilogue_branch_callee",
+                    "epilogue-offset branch condition escape");
+  ok &= runCase(EpilogueOffsetTailCallMode::MemoryStoreEscape,
+                "interface-tail-call-epilogue-offset-memory",
+                "epilogue_memory_caller", "epilogue_memory_callee",
+                "epilogue-offset memory store escape");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -17708,5 +17947,7 @@ int main() {
   ok &= testConditionalNonAbiEntryR10ClassicPhiContainmentEndToEnd();
   ok &= testConditionalNonAbiEntryR10SelectContainmentEndToEnd();
   ok &= testUnconditionalNonAbiEntryR10KeepsParamEndToEnd();
+  ok &= testEpilogueOffsetFlagsAllowTailStoreCleanup();
+  ok &= testEpilogueOffsetEscapesKeepTailStackStore();
   return ok ? 0 : 1;
 }

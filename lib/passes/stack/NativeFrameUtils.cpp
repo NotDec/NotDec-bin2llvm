@@ -9,7 +9,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -21,6 +23,227 @@
 #include <utility>
 
 namespace notdec::bin2llvm {
+
+namespace {
+
+constexpr size_t kAddressSpaceTypeNodeBudget = 4096;
+constexpr size_t kAddressSpaceFunctionNodeBudget = 16384;
+constexpr size_t kAddressSpaceValueExpressionNodeBudget = 4096;
+
+bool typeUsesOnlyAddressSpace(llvm::Type *rootType, unsigned addressSpace) {
+  if (rootType == nullptr) {
+    return true;
+  }
+  llvm::SmallVector<llvm::Type *, 32> worklist;
+  llvm::SmallPtrSet<llvm::Type *, 32> visited;
+  worklist.push_back(rootType);
+  while (!worklist.empty()) {
+    llvm::Type *type = worklist.pop_back_val();
+    if (type == nullptr || !visited.insert(type).second) {
+      continue;
+    }
+    if (visited.size() > kAddressSpaceTypeNodeBudget) {
+      return false;
+    }
+    if (auto *pointerType = llvm::dyn_cast<llvm::PointerType>(type)) {
+      if (pointerType->getAddressSpace() != addressSpace) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(type)) {
+      worklist.push_back(arrayType->getElementType());
+      continue;
+    }
+    if (auto *structType = llvm::dyn_cast<llvm::StructType>(type)) {
+      if (!structType->isOpaque()) {
+        for (llvm::Type *elementType : structType->elements()) {
+          worklist.push_back(elementType);
+        }
+      }
+      continue;
+    }
+    if (auto *vectorType = llvm::dyn_cast<llvm::VectorType>(type)) {
+      worklist.push_back(vectorType->getElementType());
+      continue;
+    }
+    if (auto *functionType = llvm::dyn_cast<llvm::FunctionType>(type)) {
+      worklist.push_back(functionType->getReturnType());
+      for (llvm::Type *parameterType : functionType->params()) {
+        worklist.push_back(parameterType);
+      }
+      continue;
+    }
+    for (llvm::Type *subtype : type->subtypes()) {
+      worklist.push_back(subtype);
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+bool isNativeFrameKeepIntrinsicName(llvm::StringRef name) {
+  return name == NativeFrameKeepIntrinsicName;
+}
+
+bool isNativeFrameKeepCall(const llvm::CallBase &call) {
+  const llvm::Function *callee = call.getCalledFunction();
+  return callee != nullptr &&
+         isNativeFrameKeepIntrinsicName(callee->getName());
+}
+
+bool functionUsesOnlyAddressSpace(const llvm::Function &function,
+                                  unsigned addressSpace) {
+  if (!typeUsesOnlyAddressSpace(function.getReturnType(), addressSpace)) {
+    return false;
+  }
+  if (llvm::FunctionType *functionType = function.getFunctionType();
+      functionType != nullptr &&
+      !typeUsesOnlyAddressSpace(functionType, addressSpace)) {
+    return false;
+  }
+  for (const llvm::Argument &argument : function.args()) {
+    if (!typeUsesOnlyAddressSpace(argument.getType(), addressSpace)) {
+      return false;
+    }
+  }
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  llvm::SmallVector<const llvm::Value *, 128> worklist;
+  auto enqueue = [&](const llvm::Value *value) -> bool {
+    if (value == nullptr) {
+      return true;
+    }
+    if (!visited.insert(value).second) {
+      return true;
+    }
+    if (visited.size() > kAddressSpaceFunctionNodeBudget) {
+      return false;
+    }
+    worklist.push_back(value);
+    return true;
+  };
+  for (const llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (!enqueue(&instruction)) {
+      return false;
+    }
+  }
+  while (!worklist.empty()) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (value == nullptr) {
+      continue;
+    }
+    if (!typeUsesOnlyAddressSpace(value->getType(), addressSpace)) {
+      return false;
+    }
+    if (llvm::isa<llvm::AddrSpaceCastInst>(value) ||
+        llvm::isa<llvm::AddrSpaceCastOperator>(value)) {
+      return false;
+    }
+    if (auto *constantExpr = llvm::dyn_cast<llvm::ConstantExpr>(value);
+        constantExpr != nullptr &&
+        constantExpr->getOpcode() == llvm::Instruction::AddrSpaceCast) {
+      return false;
+    }
+    const auto *user = llvm::dyn_cast<llvm::User>(value);
+    if (user == nullptr) {
+      continue;
+    }
+    for (const llvm::Use &operand : user->operands()) {
+      const llvm::Value *operandValue = operand.get();
+      if (operandValue == nullptr) {
+        continue;
+      }
+      if (!typeUsesOnlyAddressSpace(operandValue->getType(), addressSpace)) {
+        return false;
+      }
+      if (!enqueue(operandValue)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool valueExpressionStaysInAddressSpace(const llvm::Value *value,
+                                        unsigned addressSpace) {
+  if (value == nullptr) {
+    return false;
+  }
+  llvm::SmallVector<const llvm::Value *, 64> worklist;
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  auto enqueue = [&](const llvm::Value *operand) -> bool {
+    if (operand == nullptr) {
+      return false;
+    }
+    if (!visited.insert(operand).second) {
+      return true;
+    }
+    if (visited.size() > kAddressSpaceValueExpressionNodeBudget) {
+      return false;
+    }
+    worklist.push_back(operand);
+    return true;
+  };
+  if (!enqueue(value)) {
+    return false;
+  }
+  while (!worklist.empty()) {
+    const llvm::Value *current = worklist.pop_back_val();
+    if (current->getType()->isPointerTy() &&
+        current->getType()->getPointerAddressSpace() != addressSpace) {
+      return false;
+    }
+    if (llvm::isa<llvm::AddrSpaceCastOperator>(current) ||
+        llvm::isa<llvm::AddrSpaceCastInst>(current)) {
+      return false;
+    }
+    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntOperator>(current)) {
+      if (ptrToInt->getPointerAddressSpace() != addressSpace) {
+        return false;
+      }
+      if (!enqueue(ptrToInt->getPointerOperand())) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *op = llvm::dyn_cast<llvm::Operator>(current);
+        op != nullptr && op->getOpcode() == llvm::Instruction::IntToPtr) {
+      auto *pointerType = llvm::dyn_cast<llvm::PointerType>(current->getType());
+      if (pointerType == nullptr ||
+          pointerType->getAddressSpace() != addressSpace) {
+        return false;
+      }
+      if (!enqueue(op->getOperand(0))) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *bitcast = llvm::dyn_cast<llvm::BitCastOperator>(current)) {
+      if (!enqueue(bitcast->getOperand(0))) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(current)) {
+      if (gep->getPointerAddressSpace() != addressSpace) {
+        return false;
+      }
+      if (!enqueue(gep->getPointerOperand())) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *op = llvm::dyn_cast<llvm::Operator>(current)) {
+      for (const llvm::Use &operand : op->operands()) {
+        if (!enqueue(operand.get())) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
 
 bool isNativeStackAllocaName(llvm::StringRef name, bool includeAligned,
                              bool includeShadow) {
@@ -926,11 +1149,10 @@ bool nativeFrameEscapes(llvm::AllocaInst &frame,
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
         llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            ((callee->getName() == "notdec.register.native_frame.keep" &&
-              llvm::is_contained(call->args(), value)) ||
-             (options.AllowCallsiteSpHelper &&
-              isNativeCallsiteSpName(callee->getName())))) {
+        if ((llvm::is_contained(call->args(), value) &&
+             isNativeFrameKeepCall(*call)) ||
+            (callee != nullptr && options.AllowCallsiteSpHelper &&
+             isNativeCallsiteSpName(callee->getName()))) {
           continue;
         }
         return true;
@@ -1184,9 +1406,9 @@ NativeFrameEscapeInfo computeNativeFrameEscapeInfo(
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
         llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            ((callee->getName() == "notdec.register.native_frame.keep" &&
-              llvm::is_contained(call->args(), value)) ||
+        if ((llvm::is_contained(call->args(), value) &&
+             isNativeFrameKeepCall(*call)) ||
+            (callee != nullptr &&
              isNativeCallsiteSpName(callee->getName()))) {
           continue;
         }

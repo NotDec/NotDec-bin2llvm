@@ -745,10 +745,6 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     }
     return std::nullopt;
   };
-  auto isBareEntryStackPointer = [](const NativeStackAddress &address) {
-    return address.Kind == NativeStackAddressKind::EntryStackPointer &&
-           address.Base == nullptr && address.Offset == 0;
-  };
   auto isNarrowInteger = [](const llvm::Value *value) {
     return value != nullptr && value->getType()->isIntegerTy() &&
            value->getType()->getIntegerBitWidth() <= 8;
@@ -906,7 +902,9 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     if (!valueAddress) {
       continue;
     }
-    const bool bareEntry = isBareEntryStackPointer(*valueAddress);
+    const bool baseRelativeEntry =
+        valueAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
+        valueAddress->Base == nullptr;
     for (llvm::Use &use : value->uses()) {
       llvm::User *rawUser = use.getUser();
       auto *user = llvm::dyn_cast<llvm::Instruction>(rawUser);
@@ -960,7 +958,7 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
         }
         return false;
       }
-      if (bareEntry && isEpilogueFlagOpUser(user, use) &&
+      if (baseRelativeEntry && isEpilogueFlagOpUser(user, use) &&
           traceEpilogueFlagChain(user)) {
         continue;
       }
@@ -1451,9 +1449,7 @@ void InterfaceRewriter::appendVarArgTails(llvm::IRBuilder<> &builder,
           continue;
         }
         if (auto *callUser = llvm::dyn_cast<llvm::CallBase>(user)) {
-          llvm::Function *callee = callUser->getCalledFunction();
-          if (callee != nullptr &&
-              callee->getName() == "notdec.register.native_frame.keep" &&
+          if (isNativeFrameKeepCall(*callUser) &&
               llvm::is_contained(callUser->args(), value)) {
             continue;
           }
