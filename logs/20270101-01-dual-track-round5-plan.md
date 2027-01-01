@@ -120,3 +120,70 @@
    - 逐件在最新静态 `notdec-native-llvm` 上执行 `verify_agent_hints.py --strict-soundness` 端到端重跑（LLVM 22 `llvm-as` + `opt -passes=verify`），确保 **13/13 件全部达到 `verify=OK`、`unmatched_hints=0`、`soundness_warnings=0`**！
 2. 顺带复测其余 `bench2-large` 已闭环样本在新静态底座上的收益（如 `vim` 8 条 `FS_OFFSET` 静态归零），用新版 `summarize_bench2_agent.py` 刷新 `runs/latest-bench2large/agent_closure_summary.{md,tsv}`；
 3. 更新 `Arch2.md`、`docs/skills/notdec-semantic-override/SKILL.md` 及本日志并提交。
+
+---
+
+## 3. 执行结果、独立复审与全量验收
+
+### 3.1 线 A — 静态确定性分析与共享帧底座收口（3 个提交均线性合流 `main`，不增减 `Arch2.md` 阶段）
+
+| 切口 | 提交（`main`） | 修改范围 | 核心实现与独立只读复审结论 |
+|---|---|---|---|
+| **Cut A1** | `bd79949` | `NativeFrameUtils.{h,cpp}`、`NativeStackCanaryCleanup.cpp`、`RegisterInterfaceCallRewrite.cpp`、`native_register_stack_test.cpp`、`native_register_interface_test.cpp`（6 文件，`+982/-273`） | 在 `NativeFrameUtils` 新增 `NativeFrameKeepIntrinsicName`、`isNativeFrameKeepIntrinsicName`、`isNativeFrameKeepCall`、`functionUsesOnlyAddressSpace` 与迭代式 `valueExpressionStaysInAddressSpace`（4096 节点预算替代 64 层递归深度截断）；`NativeStackCanaryCleanup.cpp` 缓存单函数 `onlyFrameAddressSpace` 并删除 76 行重复的 `pointerHasDirectOverlapWithFrameSlot`；`RegisterInterfaceCallRewrite.cpp` 将 `canEraseTailOutgoingStackStore` 的 `epilogue` 标志用户判定由 `Offset == 0` 放宽为 `EntryStackPointer && Base == nullptr`（完整保留 `isEpilogueFlagOpUser` + `traceEpilogueFlagChain` 护栏）。独立只读 `dsh` 复审：**`0 Blocker / 0 Major`**。 |
+| **Cut A2** | `53b8d8b` | `NativeFrameUtils.{h,cpp}`、`NativeStackFrame.cpp`、`NativeVarArgRewrite.cpp`、`RegisterModel.cpp`、`RegisterDemandExitSources.cpp`、`RegisterExternalShapes.cpp`、`RegisterInterfaceCleanup.cpp`、`native_register_stack_test.cpp`、`native_register_interface_test.cpp`（10 文件，`+760/-53`） | 消除全仓剩余全部 `"notdec.register.native_frame.keep"` 硬编码与残余 `notdec_stack.*` 命名判定（`git grep` 仅剩 `NativeFrameUtils.h` 权威定义）；加固 `functionUsesOnlyAddressSpace` 为线性指令扫描 + 纯叶子常量 O(1) 跳过（`isLeafConstantWithoutAddrSpaceCast`），覆盖 `AllocaInst::getAllocatedType()`、`GEPOperator::getSourceElementType()`、`CallBase::getFunctionType()`、`AttributeList` 类型属性（`byval`/`sret`/`inalloca`/`preallocated`/`elementtype`）、`GlobalAlias::getAliasee()`、`GlobalIFunc::getResolver()` 以及全部非叶子 `GlobalVariable` 初始化器（捕获整型全局中的 `ptrtoint(addrspacecast ...)` 且保持大查找表 O(1)）。3 轮独立只读 `dsh` 复审收口至 **`0 Blocker / 0 Major`**。 |
+| **Cut A3** | `a6f73e5` | `NativeStackAddress.cpp`、`RegisterInterfaceCallRewrite.cpp`、`native_register_interface_test.cpp`（3 文件，`+434/-41`） | 修复 `FUN_47a2a0` 深层链路中 `NativeStackAddressAnalysis::addressForInteger` 在 `PHINode` 之前直接命中 `isSummaryStackPointerValue` 导致同地址多入边 PHI 退化为 `RelativeStackPointer` 的问题：改用活跃递归栈 `visiting` + DAG `memo` + 256 步 fail-closed 预算（环/超预算结果绝不入缓存），将 `PHINode` 统一解析前置到 `isSummaryStackPointerValue` 之前（所有非自环入边解析为完全相同 `NativeStackAddress` 时统一返回该地址，非一致摘要 PHI 仍回退 `RelativeStackPointer`）；同时在 `canEraseTailOutgoingStackStore` 逃逸检查中放行同地址 `EntryStackPointer` `PHINode`。独立只读 `dsh` 复审：**`0 Blocker / 0 Major`**。 |
+
+#### 线 A 全量验证结果（主仓 `a6f73e5`）
+
+1. **核心单测**：`native_register_stack_test`、`native_register_interface_test`、`native_register_demand_test`、`native_spill_reload_forward_test` 4/4 全绿；
+2. **4 函数微快照精准验证**（`FUN_10b3d0`、`FUN_10cd00`、`FUN_47a2a0`、`FUN_479e10`）：
+   - `FUN_10b3d0`：`@FS_OFFSET = 0`、`@RSP = 0`（最后 2 处 `FS_OFFSET` 之一清零）；
+   - `FUN_10cd00`：`@FS_OFFSET = 0`、`@RSP = 0`（最后 2 处 `FS_OFFSET` 之二清零）；
+   - `FUN_47a2a0`：两条尾调用传出 `[RSP.entry + 8/16]` `store` 全部清除，`FUN_479e10` 直接接收参数；仅余 1 条入参侧 `load i32 [RSP.entry + 16]`（原因：`rewriteIncomingStackParamLoads` 先于 `rewriteInternalCalls` 执行，此时重叠的尾调用 `store i64` 尚未删除，留作下轮相位顺序切口）；
+3. **全量 `clang22` 428 `sem-equiv` 语义护栏**：
+   - `20270101-a6f73e5-clang22-all428-lift`：**`428/428 verify_ok`、`unknown = 0`、`audit_reads = 291`**（耗时 121.5s）；
+   - 与已过全量 Alive2 验证的 `36e249b` 基线逐 case SHA-256 比对：**`422/428` 字节完全一致**；全部 28,226 个函数中 **28,220 个函数字节完全一致**（覆盖全部 10,747 个 `EQ` 函数，数学锁定 **`0` 例 `EQ→NEQ` 回归**）；
+   - 仅 6 个函数发生 IR 变化（`O2/Os` 下 `{cp,install,mv}` 的 `copy_reg`），单独执行 Alive2 验证（`20270101-a6f73e5-clang22-changed6-sem-equiv`）确认全部 6 例保持既有 `SKIP_COMPLEX_ABI`，**0 回归**；
+4. **`bench2-large` 纯静态收益验证（`a6f73e5`）**：
+   - `ffmpeg-libavcodec` 纯静态：`190`（`df7d58c`）→ `181`（`c2d6486`）→ **`171`（`a6f73e5`，再降 `-10` 读）**，**`FS_OFFSET = 0`**；
+   - `bench2-large` 18 件纯静态总读：**`591 → 569 → 559`**，全套纯静态 **`FS_OFFSET: 21 → 2 → 0`（100% 清零）**。
+
+---
+
+### 3.2 线 B — 反伪造护栏加固（Cut B1）与存量历史 Hints 集中清洗（Cut B2）
+
+#### Cut B1 — Bench 工具链反伪造与可视化门禁加固（`/sn640/NotDec-bin2llvm-Bench/scripts/`）
+
+- `verify_agent_hints.py`（1042 → 1133 行）：
+  - `check_hints_soundness` 补齐 3 类反伪造死角（对既有已审计 29 条手写汇编返回零误报）：
+    1. `external_prototype_suspect_return` 同步拦截 `KNOWN_VOID_SYMBOLS` 使用非 `"void"` 标量 `"return"` 字段；
+    2. `function_tls_return` 拦截 `functions[].signature.returns` 出现 `FS_OFFSET`/`GS_OFFSET`；
+    3. `direct_callsite_non_abi_return` 拦截非间接调用点声明非 SysV 返回寄存器，`callsite_callee_saved_slot` 拦截任意调用点 `params`/`returns` 混入 callee-saved / `FS_OFFSET` / `GS_OFFSET`；
+  - 新增 `--soundness-only` 静态快检模式（毫秒级执行 JSON schema + `check_hints_soundness`，配 `--strict-soundness` 可直接作批量门禁）。
+- `summarize_bench2_agent.py`（448 → 523 行）：集成 `verify_agent_hints.check_hints_soundness` 与 `prototypes/registry.json` 自动原型匹配，Markdown/TSV 汇总表新增 `soundness` 列及底部合计。
+- `run_agent_override.py`（1882 → 1941 行）：独立验证阶段将 `soundness_warnings_count` / `soundness_warnings` 写入 `agent/status.json`；新增 `--strict-soundness` 开关（开启后任何 soundness 告警直接判定 `verify_ok = False`）并同步更新 Agent 提示词护栏。
+
+#### Cut B2 — 全部 6 件存量历史 Hints 清洗与最新底座 `--strict-soundness` 端到端重跑
+
+全部 6 件原始文件均备份至各自 `agent/semantic-hints.pre_soundness_clean.json`，清洗后在最新 `main`（`a6f73e5`）上逐一执行 `verify_agent_hints.py --strict-soundness` 端到端重跑与 LLVM 22 校验（**73 → 0 告警**）：
+
+| 二进制 | 清洗内容（逐条 stripped 反汇编核证） | `hints(P/C/F)` 变更 | 告警数 | 静态读 | 清洗前 Agent 读（含伪造） | **清洗后 Sound Agent 读（`a6f73e5`）** |
+|---|---|---|---:|---:|---:|---:|
+| `ffmpeg-libavcodec` | 清除 16 个常规 C 函数 callee-saved 形参，保留 29 条审计通过条目 | `2/24/45 → 2/24/29` | `22 → 0` | 190 (`a6f73e5`: 171) | 90 | **102** (`-88`, `FS_OFFSET=0`) |
+| `ffmpeg-libavfilter` | 清除 11 条 `ffmpeg.json` 重复原型 + 16 个常规 C 函数 callee-saved / 3 条 `FS_OFFSET` 形参 | `12/26/68 → 1/26/52` | `29 → 0` | 138 | 19 | **32** (`-106`, `FS_OFFSET=0`) |
+| `ffmpeg-libavformat` | 清除 8 条 `ffmpeg.json` 重复原型 + `FUN_13b6e0` `R13` 形参 | `11/5/2 → 3/5/1` | `9 → 0` | 89 | 18 | **19** (`-70`, `FS_OFFSET=0`) |
+| `ffmpeg-libavutil` | 清除 `.L_c9380`/`.L_c9600`/`FUN_c9950` 3 处误把保留寄存器写进 `returns` 的间接调用点 | `0/16/5 → 0/13/5` | `3 → 0` | 18 | 11 | **14** (`-4`) |
+| `ffmpeg-libswscale` | 剥离 `FUN_5e690`/`FUN_5e810` 15 处间接调用点中的非 ABI 保留寄存器 `RDI`/`R8`..`R10`，仅留 `RAX` | `0/17/0 → 0/17/0` | `7 → 0` | 34 | 16 | **30** (`-4`) |
+| `vim` | 清除 `FUN_195090` (`RBX`)、`FUN_313600` (`R12`/`R13`) + 叠加 `a6f73e5` 新静态底座 | `3/1/86 → 3/1/84` | `3 → 0` | 48 | 27 | **25** (`-23`, `FS_OFFSET 8→4`) |
+
+全套刷新汇总（`/sn640/NotDec-bin2llvm-Bench/runs/20261230-df7d58c-bench2large-all18/agent_closure_summary.{md,tsv}`）：
+- **18/18 `verify = OK`**、**13/13 已闭环二进制 `unmatched_hints = 0`**、**`soundness_warnings = 0`（73 → 0，100% 洁净）**、`unobserved = 2`（`tmux::FUN_674f0`）、`unknown = 3`（`python`）；
+- **100% Sound 诚实总读：`591 → 271`（`-320` / `-54.1%`）**（清除了 Round 2/3 存量历史 hints 中 73 条语义违规带来的 41 条虚假降读，真实反映了静态分析 + 合法语义交互的准确基线）。
+
+---
+
+### 3.3 下轮精确切口（留待后续迭代）
+
+1. **线 A 切口 1（`FUN_47a2a0` 尾调用入参栈槽相位顺序）**：`RegisterInterfaceBodyRewrite` 的 `rewriteIncomingStackParamLoads` 先于 `RegisterInterfaceCallRewrite` 的 `rewriteInternalCalls` 执行，导致尾调用就地覆写 `[RSP.entry + 16]` 的 `store i64` 尚未删除时即阻断了入参 `load i32 [RSP.entry + 16]` 的栈形参替换；在清理完尾调用传出 `store` 后补充一次受控的入参栈读复检或调整局部顺序，可彻底归零 `FUN_47a2a0` 的 `@RSP` 读。
+2. **线 A 切口 2（`vim` 残余 4 处 `FS_OFFSET`）**：`vim` 在 `a6f73e5` 上 `FS_OFFSET` 已从 8 降至 4，剩余 4 处值得用 `llvm-extract` 定位是否属于同类 canary 变体或新的共享栈分析收口。
+3. **线 B 切口 3（在 `--strict-soundness` 门禁下对清洗后的 `libavcodec`/`libavfilter`/`libswscale` 增量 `--refine`）**：借助已固化的 `--strict-soundness` 与 `--auto-prototypes` 闭环，在严格 `soundness_warnings = 0` 约束下针对新暴露的合法 `abi_return_root` / `variadic_callsite` / `external_prototype` 回收真实收益。

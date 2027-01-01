@@ -212,7 +212,8 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   `external_prototype` 根因、标出已配置的 `functions[]`，并为 `abi_return_root` 生成 `## Root ABI return candidates (priority 2)` 证据段（含 IR 签名、直接调用次数、ret 指令与 stripped 二进制尾声反汇编窗口）。Bench 编排器 `run_agent_override.py` 支持
   `--auto-prototypes`（按 `prototypes/registry.json` 自动匹配库级原型）、`--proto-preflight`
   （先以纯库级原型跑预飞基线，若已归 0 则直接短路跳过 Agent，否则基于预飞残留审计生成证据包）以及 `--refine`
-  （增量精化模式：保留并备份既有 `semantic-hints.json`，先在最新 `notdec-native-llvm` 上重跑既有 hints 刷新 `refine_base_*` 基线，再以 `--existing-hints` 生成残余证据包增量驱动 Agent）。
+  （增量精化模式：保留并备份既有 `semantic-hints.json`，先在最新 `notdec-native-llvm` 上重跑既有 hints 刷新 `refine_base_*` 基线，再以 `--existing-hints` 生成残余证据包增量驱动 Agent）以及 `--strict-soundness`
+  （将静态 soundness 告警纳入硬门禁：独立验证阶段若 `soundness_warnings_count > 0` 则强制 `verify_ok = False`，并向 `agent/status.json` 写入 `soundness_warnings_count` 与 `soundness_warnings`）。
 
   再看 `audit.txt` 首行 `reads`、`sinks:`、`units:` 以及 `vararg consumers:` 与
   **`semantic override hints:`**，锁定根因调用点（§2，含 `func_occurrence=`/`causal=`）。
@@ -231,9 +232,10 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   只能依据 stripped 二进制、反汇编与 IR 推断。**宁可保守少填，绝不猜测错误 `stack_arg_bytes`**——
   D 写小会把真实栈实参当对齐补位删掉、静默破坏语义；删错的补位/写错的计数比残留读更糟。
   **严禁为了压低 `reads` 伪造语义**：绝不允许给外部 C/库函数（如 `av_log`、`__isoc99_sscanf`、
-  `av_reduce` 等）写非 ABI 返回寄存器（`RCX`/`RSI`/`R8`/`R10` 等），绝不允许在 `semantic-hints.json`
-  中覆写已预加载的库级原型，也绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）或
-  `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参（仅经反汇编确证的手写汇编内部子程序允许自定义非 ABI 契约）。
+  `av_reduce` 等）写非 ABI 返回寄存器（`RCX`/`RSI`/`R8`/`R10` 等）或给已知 `void` 外部符号写非 `void` 返回，
+  绝不允许在 `semantic-hints.json` 中覆写已预加载的库级原型，绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）
+  或 `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参/返回值或调用点槽位，也绝不允许把被手写子例程“保留”的调用前寄存器误写为间接调用点 `returns`（写入 `returns` 会切断调用前后数据流；仅经反汇编确证的手写汇编内部子程序允许自定义非 ABI 契约）。
+  `verify_agent_hints.py` 内置 `check_hints_soundness` 静态护栏自动检出以上违规（规则：`external_prototype_override_preloaded`、`external_prototype_non_abi_return`、`external_prototype_suspect_return`、`function_callee_saved_param`、`function_tls_return`、`indirect_callsite_non_abi_return`、`direct_callsite_non_abi_return`、`callsite_callee_saved_slot`），配合 `--strict-soundness` 作为硬门禁。
 - **Step 3 — 写 `semantic-hints.json`**：按 §3 schema 填写，hint 身份字段
   （`caller`/`block`/`callee`/`occurrence`）原样抄 audit，在 Bench 场景下放在该 case 的 `agent/` 目录；
   先用工具校验语法，如 `python3 -m json.tool semantic-hints.json`。
@@ -246,6 +248,10 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   累计一批确定根因后再跑全量验证：
 
   ```bash
+  # 毫秒级纯静态 Schema + Soundness 门禁快检（无需快照与 lifting）：
+  python3 scripts/verify_agent_hints.py --soundness-only --strict-soundness \
+      --hints <agent/semantic-hints.json> [--external-prototypes prototypes/ffmpeg.json]
+
   # 大二进制秒级局部快检（不覆写 agent/out.ll）：
   python3 scripts/verify_agent_hints.py --fast-extract --snapshot "$SNAP" \
       --hints <agent/semantic-hints.json> --agent-dir <agent/> --tool "$TOOL" \
@@ -263,7 +269,7 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   # verify 失败或开启 --strict-soundness 且 soundness_warnings>0 时退出码非 0
   ```
 
-  批量闭环汇总（`bench2-large`）：`python3 scripts/summarize_bench2_agent.py --run-id latest-bench2large`。
+  批量闭环汇总（`bench2-large`，内置 `soundness` 告警列并自动按 `prototypes/registry.json` 匹配预加载原型）：`python3 scripts/summarize_bench2_agent.py --run-id latest-bench2large`。
 
   手工等价命令（验证器不可用时）：
 
