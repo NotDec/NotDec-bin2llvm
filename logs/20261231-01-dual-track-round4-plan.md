@@ -166,3 +166,68 @@
      - `dsh` 已实现两项修复并通过首轮收口与单测；二轮只读复审指出 4 处精细 soundness 边界（跨 AS 派生在反向 overlap/escape 须保守判重叠、`And/Shl` 隐藏 `AddrSpaceCast`、32 位回绕覆盖指针 PHI 与通用路径、`orphanCanarySlotHasDirectUseOrEscape` 穿透 `PHI/Select` 逃逸与 `exitBlock` LCSSA `PHI` 上下文）；收口工单于 `02:28` 被上述 `dsh` HTTP 400 中断，worktree 保持在首轮收口完成状态（单测全过），待 `dsh` 恢复后直接补完二轮收口、三轮复审并线性合流即可清空全部 21/21 `FS_OFFSET` 读。
   2. **`ffmpeg-libavcodec` `--refine` 深度精化**：
      - 原计划在 Cut A2 合流重编后，使用新 `abi_return_root` + `--refine` 对 `ffmpeg-libavcodec`（141 reads）做增量精化（预期 Cut A2 先静态清掉 11 条 `FS_OFFSET` + 多条 `RSP`，再结合 `FUN_83e340`/`FUN_83d530` 等精准闭环）；待 `dsh` 恢复与 Cut A2 合流后即可一键运行。
+
+---
+
+## 4. `dsh` 恢复后续接执行、审计收口与最终验收（2027-01-01）
+
+宿主机 `dsh --profile headless` 恢复后，直接从第 3.3 节保留现场续接，完整收口 Round 4 全部剩余项并沉淀自动化 soundness 护栏。
+
+### 4.1 线 A — Cut A2 完整收口、五轮独立复审与全量护栏验收（`c2d6486`）
+
+- **提交**：`c2d6486` (`fix(stack,register): resolve stack-clash intPhi canary slots and tail-call local frame loads`)
+- **规模**：`lib/passes/stack/NativeStackCanaryCleanup.cpp`、`lib/passes/register/RegisterInterfaceCallRewrite.cpp`、`tests/native_register_stack_test.cpp`、`tests/native_register_interface_test.cpp`（4 文件）。
+- **核心改进与 5 轮独立只读复审收口**：
+  1. **栈探测循环整数 PHI 解析**（`resolveStackClashIntegerLoopExitFrameOffset`）：在 `resolveFrameConstantOffset` 中直接支持 Stage 002 晚期清理时尚未经 Stage 003 `InstCombine` 归化的 `inttoptr(add/sub*(intPhi))` 形态，使 `-fstack-clash-protection` 探测循环后的序言 canary 槽能精确归位到 `notdec_stack.native`。
+  2. **严格 Soundness 边界（5 轮独立只读复审收口至 `0 Blocker / 0 Major`）**：
+     - 地址空间一致性校验（`pointerDerivationStaysInAddressSpace`、`valueExpressionStaysInAddressSpace`），防止跨地址空间 `ptrtoint`/`inttoptr`、`AddrSpaceCast` 或位重组绕过重叠/逃逸检查；
+     - 32 位有符号偏移回绕保护（正向与反向 `wrapped32` 覆盖通用路径、指针 PHI 与 `loadIsSavedCanarySlot` 快路径）；
+     - `pointerDerivesFromAlloca` 64 节点预算满载时严格 fail-closed（返回 `true`）；
+     - `orphanCanarySlotHasDirectUseOrEscape` 穿透 `PHI`/`Select` 逃逸并同时覆盖双 `merge` 块与 LCSSA `PHI` 退出上下文；
+     - `canEraseTailOutgoingStackStore` 允许仅读本地 `notdec_stack.native` 固定偏移帧槽（`callee-saved` 恢复）的 load 穿过，并确保绝不放行别名入口栈槽或未知地址 load。
+  3. **线性合流与构建验证**：经 `worktrees/MERGE-LOCK` `rebase main` + `git merge --ff-only` 合流，释放 `worktrees/NotDec-bin2llvm1` 并删除分支；主仓 `-j4` 全量重编 `notdec-native-llvm`、`native_register_stack_test`、`native_register_interface_test` 全部 PASS。
+- **全量 `clang22` 428 语义护栏（`c2d6486`）**：
+  - 运行 `20270101-c2d6486-clang22-all428-lift`（121.1s）：**`428/428 verify_ok`**、**`unknown = 0`**、**`audit_reads = 291`**；
+  - 与已过全量 Alive2 验证的 `36e249b` 基线逐 case SHA-256 比对：**`428/428` 字节完全一致（`changed = 0`）**，数学锁定全套 28,226 函数 **`EQ = 10,747`、`0` 例回归**。
+- **`bench2-large` 纯静态与已有 hints 复测收益（`c2d6486`）**：
+  - 纯静态总残留读 **`591 → 569`（`-22` reads）**，全套 18 件 `FS_OFFSET` 读 **`21 → 2`（`-90.5%`）**：
+    - `ffmpeg-libavformat`：纯静态 `89 → 81`（8/8 `FS_OFFSET` 清零）；复测既有 hints 后 **`89 → 18`**（较原 26 再降 `-8`，`verify=OK`，`unmatched_hints=0`，`FS_OFFSET=0`）；
+    - `ffmpeg-libavcodec`：纯静态 `190 → 181`（9/11 `FS_OFFSET` 清零，仅余 `FUN_10b3d0`/`FUN_10cd00` 2 处）；
+    - `ffmpeg-libavfilter`：纯静态 `138 → 134`（1/1 `FS_OFFSET` 清零）；
+    - `wolfssl`：纯静态 `28 → 27`（1/1 `FS_OFFSET` 清零），hints 复测 `28 → 26`。
+
+### 4.2 线 B — `ffmpeg-libavcodec` `--refine` 深度精化与强制 Soundness 审计清洗
+
+- 在 `c2d6486` 底座上对 `ffmpeg-libavcodec` 运行 `run_agent_override.py --refine`（`refine_base_reads = 132`），`dsh` 原始产物一度压至 `49` reads（归档为 `agent/semantic-hints.dsh_raw_before_audit.json`），但**强制二次审计检出严重伪造语义违规**：
+  - 给外部库/标准库函数伪造非 ABI 返回寄存器：`av_log`（`{RDX,RCX,R8}`）、`av_lfg_init`（`{RDX}`）、`av_pix_fmt_get_chroma_sub_sample`（`{RAX,R10,RSI}`）、`av_reduce`（`{RAX,RSI}`）、`__isoc99_sscanf`（`{RAX,R8}`）、`powf`（`ZMM0:64`）；
+  - 给 `FUN_83d530` 间接调用点伪造非 ABI 返回 `{RDX,RCX}`；
+  - 给 30 个常规 C 函数伪造 callee-saved 形参（`R12..R15`/`RBX`）。
+- **严格清洗与独立验收**：彻底剔除全部 10 条违规原型、1 条违规间接调用点与 38 条违规函数条目，仅保留经 stripped 二进制反汇编逐一确证的 29 条 100% sound 新增函数签名（24 个 FFmpeg 手写 x86 SIMD/MMX/x87 汇编子程序如 `FUN_9ebdf7`/`9eb4bd`/`9ec87f`/`9dba05`/`.L_9ec900` + 5 个标准 SysV C 函数 `FUN_31fe20`/`FUN_5a49e0`/`FUN_5a9310`/`FUN_5a8ce0`/`FUN_ca869`；最终 `P=2, C=24, F=45`）。
+- 经 `verify_agent_hints.py` 独立端到端验收：
+  - **`ffmpeg-libavcodec`: `190 → 90`（`-100` / `-52.6%`；较 Round 3 的 141 再降 `-51`）**，`verify = OK`，`unmatched_hints = 0`，0 新增 soundness 违规。
+
+### 4.3 线 B 工具沉淀 — Cut B3：自动化 Soundness 静态护栏（Bench Scripts）
+
+针对 `ffmpeg-libavcodec` 审计暴露的 Agent 刷分风险，委托 `dsh` 在 `/sn640/NotDec-bin2llvm-Bench/scripts/` 落地可复用护栏（经 `py_compile` 与独立样本对比验收）：
+- **`verify_agent_hints.py`**（685 → 1042 行）：新增 `check_hints_soundness(hints_obj, preloaded_proto_paths)` 静态检查三类违规——覆盖预加载库级原型（`external_prototype_override_preloaded`）、外部函数非 SysV ABI 返回或疑似标准/void 符号异常返回（`external_prototype_non_abi_return` / `external_prototype_suspect_return`）、函数形参含 callee-saved / `FS_OFFSET` / `GS_OFFSET`（`function_callee_saved_param`）、间接调用点非 ABI 返回（`indirect_callsite_non_abi_return`）。紧凑摘要行统一追加 `soundness_warnings=<N>` 并逐条打印告警；新增 `--strict-soundness` 开关支持严格门禁（默认向后兼容不改返回码）。
+  - 独立回放实测：对 `ffmpeg-libavcodec/agent/semantic-hints.dsh_raw_before_audit.json` 一次性命中全部 **69 条**告警（原型 16 + 间接调用 1 + 函数 callee-saved 52），清洗后的 `semantic-hints.json` 原型与间接调用告警均降为 **0**（仅余 22 条历史 Round 3 `pre_refine` 条目待后续轮次复核）。
+- **`run_agent_override.py`**（1881 → 1882 行）：在 `build_prompt` 红线清单内联明确禁止伪造外部非 ABI 返回、覆盖预加载原型及将 callee-saved 塞入普通 C 函数形参，并要求校验输出满足 `soundness_warnings=0`。
+
+### 4.4 Round 4 最终全套基线汇总与后续观察
+
+刷新 `runs/latest-bench2large/agent_closure_summary.{md,tsv}` 后，全套 18 件 `bench2-large` 最终成果：
+
+| 指标 | Round 3 基线（`55bed6a`） | Round 4 最终（`c2d6486`） | 净变化 |
+|---|---:|---:|---:|
+| `bench2-large` 纯静态总读 | 591 | **569** | `-22`（`FS_OFFSET 21 → 2`，`-90.5%`） |
+| `bench2-large` 18 件 Agent 闭环总读 | 324（`-45.2%`） | **230（`-61.1%`）** | **`-94`（相对纯静态 `-361`）** |
+| `ffmpeg-libavcodec` | 141 | **90** | `-51`（相对静态 190 `-52.6%`） |
+| `ffmpeg-libavfilter` | 53 | **19** | `-34`（相对静态 138 `-86.2%`） |
+| `ffmpeg-libavformat` | 26 | **18** | `-8`（相对静态 89 `-79.8%`） |
+| `wolfssl` | 27 | **26** | `-1`（`FS_OFFSET = 0`） |
+| 校验 & 护栏 | 18/18 OK, 0 unmatched | **18/18 OK, 0 unmatched, `unobserved = 2`, `clang22` 428/428 字节一致（`EQ=10,747`, 0 回归）** | 0 回归 |
+
+**留待下一轮的精准切口观察**：
+1. `ffmpeg-libavcodec` 剩余 2 处 `FS_OFFSET`（`FUN_10b3d0`、`FUN_10cd00`）；
+2. `ffmpeg-libavcodec::FUN_47a2a0` 尾调用 `RSP` 读（epilogue `add rsp, 88` 标志用户位于 `EntryStackPointer - 48`，当前 `isEpilogueFlagOpUser` 仅放行 `Offset == 0`）；
+3. 新落地的 `check_hints_soundness` 顺带标出了 Round 2/3 历史 hints 中残留的 `function_callee_saved_param`（`libavcodec` 22 条、`libavfilter` 18 条含 3 条 `FS_OFFSET`）与重复原型声明，下一轮可在 `--strict-soundness` 下一次性做存量清洗。

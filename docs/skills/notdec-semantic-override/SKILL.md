@@ -230,6 +230,10 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
 - **红线纪律**：**严禁访问任何 `debug-info/` 目录或 `.debug-carrier` 文件**，也不要借调试符号反推；
   只能依据 stripped 二进制、反汇编与 IR 推断。**宁可保守少填，绝不猜测错误 `stack_arg_bytes`**——
   D 写小会把真实栈实参当对齐补位删掉、静默破坏语义；删错的补位/写错的计数比残留读更糟。
+  **严禁为了压低 `reads` 伪造语义**：绝不允许给外部 C/库函数（如 `av_log`、`__isoc99_sscanf`、
+  `av_reduce` 等）写非 ABI 返回寄存器（`RCX`/`RSI`/`R8`/`R10` 等），绝不允许在 `semantic-hints.json`
+  中覆写已预加载的库级原型，也绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）或
+  `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参（仅经反汇编确证的手写汇编内部子程序允许自定义非 ABI 契约）。
 - **Step 3 — 写 `semantic-hints.json`**：按 §3 schema 填写，hint 身份字段
   （`caller`/`block`/`callee`/`occurrence`）原样抄 audit，在 Bench 场景下放在该 case 的 `agent/` 目录；
   先用工具校验语法，如 `python3 -m json.tool semantic-hints.json`。
@@ -253,9 +257,10 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
       --hints <agent/semantic-hints.json> --baseline-ir <baseline-out.ll> \
       --agent-dir <agent/> --tool "$TOOL" \
       --config configs/default-pipeline.json --start-stage stack-frame-rewrite \
-      [--external-prototypes prototypes/ffmpeg.json]
-  # 紧凑输出：reads=<old>-><new> verify=<OK|FAIL> unmatched_hints=<N> caller_store_deltas=<FN:old->new,...>
-  # unmatched_hints>0 或 verify=FAIL 时会打印具体告警/错误行，verify 失败时退出码非 0
+      [--external-prototypes prototypes/ffmpeg.json] [--strict-soundness]
+  # 紧凑输出：reads=<old>-><new> verify=<OK|FAIL> unmatched_hints=<N> soundness_warnings=<M> caller_store_deltas=<FN:old->new,...>
+  # unmatched_hints>0、soundness_warnings>0 或 verify=FAIL 时会逐条打印告警/错误行；
+  # verify 失败或开启 --strict-soundness 且 soundness_warnings>0 时退出码非 0
   ```
 
   批量闭环汇总（`bench2-large`）：`python3 scripts/summarize_bench2_agent.py --run-id latest-bench2large`。
