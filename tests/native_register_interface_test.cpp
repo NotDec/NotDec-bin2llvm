@@ -10015,10 +10015,24 @@ struct TailCallCommonRetFixture {
   llvm::Function *Caller = nullptr;
   llvm::WeakTrackingVH Store8;
   llvm::WeakTrackingVH Store16;
+  llvm::WeakTrackingVH GuardLoad;
+};
+
+enum class TailCallCommonRetExtraLoad {
+  None,
+  LocalFrameFixed,
+  LocalFrameCrossAddressSpace,
+  LocalFrameCrossAddressSpaceRoundTrip,
+  LocalFrameCrossAddressSpacePtrIntRoundTrip,
+  LocalFrameCrossAddressSpaceBitReassembly,
+  LocalFrameOutOfBounds,
+  UnknownGlobal,
+  VolatileLocalFrame,
 };
 
 TailCallCommonRetFixture createTailCallCommonRetCaller(
-    llvm::Module &module, bool extraLoadInCommonRet, bool setCanaryMetadata) {
+    llvm::Module &module, bool extraLoadInCommonRet, bool setCanaryMetadata,
+    TailCallCommonRetExtraLoad extraLoad = TailCallCommonRetExtraLoad::None) {
   llvm::LLVMContext &context = module.getContext();
   llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
   llvm::Type *ptrType = llvm::PointerType::get(context, 0);
@@ -10063,11 +10077,23 @@ TailCallCommonRetFixture createTailCallCommonRetCaller(
       llvm::BasicBlock::Create(context, "common.ret", caller);
   llvm::StoreInst *store8 = nullptr;
   llvm::StoreInst *store16 = nullptr;
+  llvm::Value *guardLoad = nullptr;
+  llvm::AllocaInst *localFrame = nullptr;
   {
     llvm::IRBuilder<> builder(entry);
     llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
     // 触发 Phase 1 动态 SP 标记，让尾调用栈实参走 callsite_sp 路径。
     storeRegister(builder, rsp, callerRsp, "RSP");
+    if (extraLoad == TailCallCommonRetExtraLoad::LocalFrameFixed) {
+      llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+      localFrame = builder.CreateAlloca(
+          llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+      llvm::FunctionCallee clobber = module.getOrInsertFunction(
+          "tailcall_common_ret_local_frame_clobber",
+          llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                                  false));
+      builder.CreateCall(clobber, {localFrame});
+    }
     llvm::Value *ptr8 = builder.CreateIntToPtr(
         builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
                           "outgoing.stack8.address"),
@@ -10080,6 +10106,105 @@ TailCallCommonRetFixture createTailCallCommonRetCaller(
         ptrType, "outgoing.stack16.ptr");
     store16 = builder.CreateStore(
         llvm::ConstantInt::get(i64Type, 0x5555666677778888ULL), ptr16);
+    if (extraLoad == TailCallCommonRetExtraLoad::LocalFrameFixed ||
+        extraLoad == TailCallCommonRetExtraLoad::VolatileLocalFrame ||
+        extraLoad == TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpace ||
+        extraLoad ==
+            TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpaceRoundTrip ||
+        extraLoad ==
+            TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpaceBitReassembly ||
+        extraLoad ==
+            TailCallCommonRetExtraLoad::
+                LocalFrameCrossAddressSpacePtrIntRoundTrip ||
+        extraLoad == TailCallCommonRetExtraLoad::LocalFrameOutOfBounds) {
+      llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+      llvm::AllocaInst *frame = localFrame;
+      if (frame == nullptr) {
+        frame = builder.CreateAlloca(
+            llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+      }
+      int64_t slotOffset =
+          extraLoad == TailCallCommonRetExtraLoad::LocalFrameOutOfBounds ? 60
+                                                                         : 32;
+      llvm::Value *calleeSavedSlot = builder.CreateConstGEP1_64(
+          i8Type, frame, slotOffset, "callee.saved.slot");
+      llvm::Value *calleeSavedPointer = calleeSavedSlot;
+      if (extraLoad ==
+          TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpace) {
+        calleeSavedPointer = builder.CreateAddrSpaceCast(
+            calleeSavedSlot, llvm::PointerType::get(context, 1),
+            "callee.saved.as1.slot");
+      } else if (extraLoad ==
+                 TailCallCommonRetExtraLoad::
+                     LocalFrameCrossAddressSpaceRoundTrip) {
+        llvm::Value *as1Pointer = builder.CreateAddrSpaceCast(
+            calleeSavedSlot, llvm::PointerType::get(context, 1),
+            "callee.saved.as1.slot");
+        calleeSavedPointer = builder.CreateAddrSpaceCast(
+            as1Pointer, ptrType, "callee.saved.as0.slot");
+      } else if (extraLoad ==
+                 TailCallCommonRetExtraLoad::
+                     LocalFrameCrossAddressSpacePtrIntRoundTrip) {
+        llvm::Value *as0Integer = builder.CreatePtrToInt(
+            calleeSavedSlot, i64Type, "callee.saved.as0.int");
+        llvm::Value *as1Pointer = builder.CreateIntToPtr(
+            as0Integer, llvm::PointerType::get(context, 1),
+            "callee.saved.as1.slot");
+        llvm::Value *as1Integer = builder.CreatePtrToInt(
+            as1Pointer, i64Type, "callee.saved.as1.int");
+        calleeSavedPointer = builder.CreateIntToPtr(
+            as1Integer, ptrType, "callee.saved.as0.slot");
+      } else if (extraLoad ==
+                 TailCallCommonRetExtraLoad::
+                     LocalFrameCrossAddressSpaceBitReassembly) {
+        llvm::Value *as1Pointer = builder.CreateAddrSpaceCast(
+            calleeSavedSlot, llvm::PointerType::get(context, 1),
+            "callee.saved.as1.slot");
+        llvm::Value *as1Integer = builder.CreatePtrToInt(
+            as1Pointer, i64Type, "callee.saved.as1.int");
+        llvm::Value *lowBits = builder.CreateAnd(
+            as1Integer, llvm::ConstantInt::get(i64Type, 0xffffffffULL),
+            "callee.saved.lo");
+        llvm::Value *shifted = builder.CreateLShr(
+            as1Integer, llvm::ConstantInt::get(i64Type, 32),
+            "callee.saved.hi.shift");
+        llvm::Value *highBits = builder.CreateShl(
+            shifted, llvm::ConstantInt::get(i64Type, 32),
+            "callee.saved.hi");
+        llvm::Value *reassembled =
+            builder.CreateOr(lowBits, highBits, "callee.saved.reassembled");
+        calleeSavedPointer = builder.CreateIntToPtr(
+            reassembled, ptrType, "callee.saved.as0.slot");
+      }
+      llvm::LoadInst *calleeSavedLoad = builder.CreateLoad(
+          i64Type, calleeSavedPointer, "callee.saved.load");
+      guardLoad = calleeSavedLoad;
+      if (extraLoad == TailCallCommonRetExtraLoad::VolatileLocalFrame) {
+        calleeSavedLoad->setVolatile(true);
+      } else {
+        std::string savedRegisterName = "RAX";
+        llvm::GlobalVariable *savedRegister =
+            module.getGlobalVariable(savedRegisterName);
+        if (savedRegister == nullptr) {
+          savedRegister =
+              createRegisterGlobal(module, savedRegisterName);
+        }
+        storeRegister(builder, savedRegister, calleeSavedLoad,
+                      savedRegisterName);
+      }
+    } else if (extraLoad == TailCallCommonRetExtraLoad::UnknownGlobal) {
+      auto *unknownGlobal = new llvm::GlobalVariable(
+          module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+          "tailcall_common_ret_caller_unknown_mem");
+      llvm::LoadInst *unknownLoad =
+          builder.CreateLoad(i64Type, unknownGlobal, "unknown.mem.load");
+      guardLoad = unknownLoad;
+      llvm::GlobalVariable *rax = module.getGlobalVariable("RAX");
+      if (rax == nullptr) {
+        rax = createRegisterGlobal(module, "RAX");
+      }
+      storeRegister(builder, rax, unknownLoad, "RAX");
+    }
     llvm::CallInst *tail = builder.CreateCall(callee);
     tail->setTailCall(true);
     builder.CreateBr(commonRet);
@@ -10108,6 +10233,9 @@ TailCallCommonRetFixture createTailCallCommonRetCaller(
   fixture.Caller = caller;
   fixture.Store8 = llvm::WeakTrackingVH(store8);
   fixture.Store16 = llvm::WeakTrackingVH(store16);
+  if (guardLoad != nullptr) {
+    fixture.GuardLoad = llvm::WeakTrackingVH(guardLoad);
+  }
   return fixture;
 }
 
@@ -10223,6 +10351,184 @@ bool testTailCallStackStoresKeptWhenCommonRetLoadsMemory() {
   return ok && verifyOk(module,
                         "module failed verifier after common.ret load guard "
                         "test");
+}
+
+// 正例：尾调用传出栈参 store 与 tail call 之间存在从 %notdec_stack.native
+// 合法固定偏移 32 加载 callee-saved（随后写回 @R15）的 load。本地帧对象
+// 位于 EntryStackPointer 之下，与 [RSP.entry+8/+16] 严格不相交，护栏必须
+// 放行并清理死 store，最终 @RSP 读归零。
+bool testTailCallStackStoresErasedWithLocalFrameReloadBeforeCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-local-frame-reload", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  TailCallCommonRetFixture fixture = createTailCallCommonRetCaller(
+      module, /*extraLoadInCommonRet=*/false, /*setCanaryMetadata=*/false,
+      TailCallCommonRetExtraLoad::LocalFrameFixed);
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  bool sawFrameLoad = false;
+  for (const llvm::Instruction &inst : llvm::instructions(*fixture.Caller)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        load != nullptr && load->getName() == "callee.saved.load") {
+      sawFrameLoad = true;
+    }
+  }
+  bool ok = expect(sawFrameLoad,
+                   "local-frame reload test lost its callee-saved frame load");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "local-frame reload tail-call case left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) ==
+                   nullptr,
+               "local-frame reload tail call kept the [RSP.entry+8] store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) ==
+                   nullptr,
+               "local-frame reload tail call kept the [RSP.entry+16] store");
+  llvm::Function *caller = module.getFunction("tailcall_common_ret_caller");
+  ok &= expect(caller != nullptr, "local-frame reload caller is missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "tailcall_common_ret_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "local-frame reload tail call lost its two stack arguments");
+    if (call != nullptr) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "local-frame reload tail call lost its tail marker");
+    }
+    bool sawFrameReloadAfterRewrite = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr) {
+        continue;
+      }
+      const llvm::Value *pointer = load->getPointerOperand();
+      if (load->getName() == "callee.saved.load" ||
+          (pointer != nullptr &&
+           pointer->getName() == "callee.saved.slot")) {
+        sawFrameReloadAfterRewrite = true;
+      }
+    }
+    ok &= expect(sawFrameReloadAfterRewrite,
+                 "local-frame reload tail call removed the callee-saved "
+                 "frame reload");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "local-frame reload tail call kept a residual %RSP load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after local-frame reload tail-call "
+                   "cleanup test");
+}
+
+// 负例：store 与 tail call 之间存在读取未知非帧全局地址的非 volatile
+// load、读取本地帧固定偏移的 volatile load、跨地址空间 addrspacecast
+// 本地帧 load（含往返 addrspacecast 回到 AS0）或越界偏移的本地帧 load。
+// 它们都不能证明与调用者入口栈槽不相交/无观察，护栏必须保守保留
+// [RSP.entry+8/+16] store。
+bool testTailCallStackStoresKeptWithUnknownOrVolatileLoadBeforeCall() {
+  auto runCase = [](TailCallCommonRetExtraLoad kind,
+                    llvm::StringRef moduleName, const char *description) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    if (kind == TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpace ||
+        kind ==
+            TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpaceRoundTrip ||
+        kind ==
+            TailCallCommonRetExtraLoad::
+                LocalFrameCrossAddressSpacePtrIntRoundTrip ||
+        kind == TailCallCommonRetExtraLoad::
+                    LocalFrameCrossAddressSpaceBitReassembly) {
+      module.setDataLayout("e-p:64:64-p1:64:64");
+    } else {
+      module.setDataLayout("e-p:64:64");
+    }
+    attachX64StackTestAbi(module);
+    TailCallCommonRetFixture fixture = createTailCallCommonRetCaller(
+        module, /*extraLoadInCommonRet=*/false, /*setCanaryMetadata=*/false,
+        kind);
+
+    notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+    localSsaOptions.RunStandardSimplification = false;
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+    bool ok = expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.GuardLoad) != nullptr,
+        (std::string(description) +
+         " lost its guardrail load after LocalRegisterSSA")
+            .c_str());
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+        notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+
+    auto expectWith = [](bool condition, const std::string &message) {
+      return expect(condition, message.c_str());
+    };
+    ok &= expectWith(summary.RemainingBoundaryNodes == 0,
+                     std::string(description) + " left boundary nodes");
+    ok &= expectWith(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) != nullptr,
+        std::string(description) + " erased the [RSP.entry+8] store");
+    ok &= expectWith(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) != nullptr,
+        std::string(description) + " erased the [RSP.entry+16] store");
+    llvm::Function *caller = module.getFunction("tailcall_common_ret_caller");
+    ok &= expectWith(caller != nullptr,
+                     std::string(description) + " caller is missing");
+    if (caller != nullptr) {
+      const llvm::CallBase *call =
+          findCallTo(*caller, "tailcall_common_ret_callee");
+      ok &= expectWith(
+          call != nullptr && call->arg_size() == 2,
+          std::string(description) + " tail call lost its two stack arguments");
+      if (call != nullptr) {
+        const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+        ok &= expectWith(callInst != nullptr && callInst->isTailCall(),
+                         std::string(description) +
+                             " tail call lost its marker");
+      }
+    }
+    return ok && verifyOk(module, (std::string(description) +
+                                   " failed module verifier")
+                                      .c_str());
+  };
+  bool ok = runCase(TailCallCommonRetExtraLoad::UnknownGlobal,
+                    "interface-tail-call-unknown-load",
+                    "unknown pointer load tail-call guard");
+  ok &= runCase(TailCallCommonRetExtraLoad::VolatileLocalFrame,
+                "interface-tail-call-volatile-frame-load",
+                "volatile local-frame load tail-call guard");
+  ok &= runCase(TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpace,
+                "interface-tail-call-cross-as-frame-load",
+                "cross-AS addrspacecast local-frame load tail-call guard");
+  ok &= runCase(
+      TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpaceRoundTrip,
+      "interface-tail-call-cross-as-roundtrip-frame-load",
+      "cross-AS addrspacecast roundtrip local-frame load tail-call guard");
+  ok &= runCase(
+      TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpacePtrIntRoundTrip,
+      "interface-tail-call-cross-as-ptrint-roundtrip-frame-load",
+      "cross-AS ptrtoint/inttoptr roundtrip local-frame load tail-call "
+      "guard");
+  ok &= runCase(
+      TailCallCommonRetExtraLoad::LocalFrameCrossAddressSpaceBitReassembly,
+      "interface-tail-call-cross-as-bit-reassembly-frame-load",
+      "cross-AS addrspacecast And/Shl bit-reassembly local-frame load "
+      "tail-call guard");
+  ok &= runCase(TailCallCommonRetExtraLoad::LocalFrameOutOfBounds,
+                "interface-tail-call-oob-frame-load",
+                "out-of-bounds local-frame load tail-call guard");
+  return ok;
 }
 
 // T2：caller 以单条 i80 写（10 字节）写 notdec_stack.native+0，传递
@@ -17339,6 +17645,8 @@ int main() {
   ok &= testTailCallStackStoreKeptWhenAndIdentityFlowsToRax();
   ok &= testTailCallStackStoresErasedAcrossCommonRetBranch();
   ok &= testTailCallStackStoresKeptWhenCommonRetLoadsMemory();
+  ok &= testTailCallStackStoresErasedWithLocalFrameReloadBeforeCall();
+  ok &= testTailCallStackStoresKeptWithUnknownOrVolatileLoadBeforeCall();
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
   ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
   ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();

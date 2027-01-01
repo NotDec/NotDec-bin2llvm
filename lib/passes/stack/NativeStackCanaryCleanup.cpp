@@ -160,6 +160,110 @@ std::optional<int64_t> signedConstantValue(llvm::Value *value) {
   return constant->getSExtValue();
 }
 
+llvm::Value *stripSameAddressSpacePointerCasts(llvm::Value *value) {
+  llvm::SmallPtrSet<llvm::Value *, 8> seen;
+  while (value != nullptr && seen.insert(value).second) {
+    if (llvm::isa<llvm::AddrSpaceCastOperator>(value)) {
+      break;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::BitCastOperator>(value)) {
+      value = cast->getOperand(0);
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+      if (gep->hasAllZeroIndices()) {
+        value = gep->getPointerOperand();
+        continue;
+      }
+    }
+    break;
+  }
+  return value;
+}
+
+bool fitsPointerSignedOffset(int64_t offset, unsigned width) {
+  if (width == 32) {
+    return offset >= std::numeric_limits<int32_t>::min() &&
+           offset <= std::numeric_limits<int32_t>::max();
+  }
+  return width == 64;
+}
+
+bool combinePointerOffset(int64_t lhs, int64_t rhs, bool subtract,
+                          unsigned pointerWidth, int64_t &result) {
+  bool overflow = subtract ? __builtin_sub_overflow(lhs, rhs, &result)
+                           : __builtin_add_overflow(lhs, rhs, &result);
+  if (overflow) {
+    return false;
+  }
+  if (pointerWidth == 32 && !fitsPointerSignedOffset(result, 32)) {
+    return false;
+  }
+  return true;
+}
+
+bool valueExpressionsStayInAddressSpace(
+    llvm::Value *value, unsigned addressSpace,
+    llvm::SmallPtrSetImpl<llvm::Value *> &seen, unsigned depth) {
+  if (value == nullptr || depth > 64) {
+    return false;
+  }
+  if (!seen.insert(value).second) {
+    return true;
+  }
+  if (value->getType()->isPointerTy() &&
+      value->getType()->getPointerAddressSpace() != addressSpace) {
+    return false;
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(value)) {
+    (void)cast;
+    return false;
+  }
+  if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntOperator>(value)) {
+    if (ptrToInt->getPointerAddressSpace() != addressSpace) {
+      return false;
+    }
+    return valueExpressionsStayInAddressSpace(
+        ptrToInt->getPointerOperand(), addressSpace, seen, depth + 1);
+  }
+  if (auto *op = llvm::dyn_cast<llvm::Operator>(value);
+      op != nullptr && op->getOpcode() == llvm::Instruction::IntToPtr) {
+    auto *pointerType = llvm::dyn_cast<llvm::PointerType>(value->getType());
+    if (pointerType == nullptr ||
+        pointerType->getAddressSpace() != addressSpace) {
+      return false;
+    }
+    return valueExpressionsStayInAddressSpace(
+        op->getOperand(0), addressSpace, seen, depth + 1);
+  }
+  if (auto *bitcast = llvm::dyn_cast<llvm::BitCastOperator>(value)) {
+    return valueExpressionsStayInAddressSpace(
+        bitcast->getOperand(0), addressSpace, seen, depth + 1);
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+    if (gep->getPointerAddressSpace() != addressSpace) {
+      return false;
+    }
+    return valueExpressionsStayInAddressSpace(
+        gep->getPointerOperand(), addressSpace, seen, depth + 1);
+  }
+  if (auto *op = llvm::dyn_cast<llvm::Operator>(value)) {
+    for (llvm::Use &operand : op->operands()) {
+      if (!valueExpressionsStayInAddressSpace(
+              operand.get(), addressSpace, seen, depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool valueExpressionStaysInAddressSpace(llvm::Value *value,
+                                        unsigned addressSpace) {
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  return valueExpressionsStayInAddressSpace(value, addressSpace, seen, 0);
+}
+
 bool unknownValue(llvm::Value *value) {
   value = value->stripPointerCasts();
   if (llvm::isa<llvm::UndefValue>(value) ||
@@ -516,8 +620,27 @@ bool stackAllocaPointer(llvm::Value *value) {
   return stackAllocaPointer(value, seen, nullptr);
 }
 
+unsigned pointerWidthForPointerValue(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return 0;
+  }
+  auto *pointerType = llvm::dyn_cast<llvm::PointerType>(pointer->getType());
+  if (pointerType == nullptr) {
+    return 0;
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(pointer)) {
+    llvm::Function *function = inst->getFunction();
+    if (function != nullptr && function->getParent() != nullptr) {
+      return function->getParent()->getDataLayout().getPointerSizeInBits(
+          pointerType->getAddressSpace());
+    }
+  }
+  return 0;
+}
+
 std::optional<int64_t> offsetFromFramePointer(llvm::Value *value,
-                                              std::set<llvm::Value *> &seen) {
+                                              std::set<llvm::Value *> &seen,
+                                              unsigned pointerWidth) {
   value = value->stripPointerCasts();
   if (!seen.insert(value).second) {
     return std::nullopt;
@@ -535,21 +658,39 @@ std::optional<int64_t> offsetFromFramePointer(llvm::Value *value,
     return std::nullopt;
   }
   if (op->getOpcode() == llvm::Instruction::Add) {
-    if (auto lhs = offsetFromFramePointer(op->getOperand(0), seen)) {
+    if (auto lhs = offsetFromFramePointer(op->getOperand(0), seen,
+                                          pointerWidth)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
-        return *lhs + *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/false, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
-    if (auto rhs = offsetFromFramePointer(op->getOperand(1), seen)) {
+    if (auto rhs = offsetFromFramePointer(op->getOperand(1), seen,
+                                          pointerWidth)) {
       if (auto lhs = signedConstantValue(op->getOperand(0))) {
-        return *lhs + *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/false, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
   }
   if (op->getOpcode() == llvm::Instruction::Sub) {
-    if (auto lhs = offsetFromFramePointer(op->getOperand(0), seen)) {
+    if (auto lhs = offsetFromFramePointer(op->getOperand(0), seen,
+                                          pointerWidth)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
-        return *lhs - *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/true, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
   }
@@ -561,8 +702,17 @@ bool framePointerSavedCanaryPointer(llvm::Value *pointer) {
   if (integer == nullptr) {
     return false;
   }
+  unsigned pointerWidth = pointerWidthForPointerValue(pointer);
+  if (pointerWidth == 0 && integer->getType()->isIntegerTy()) {
+    pointerWidth = integer->getType()->getIntegerBitWidth();
+  }
   std::set<llvm::Value *> seen;
-  std::optional<int64_t> offset = offsetFromFramePointer(integer, seen);
+  std::optional<int64_t> offset =
+      offsetFromFramePointer(integer, seen, pointerWidth);
+  if (pointerWidth == 32 && offset &&
+      !fitsPointerSignedOffset(*offset, 32)) {
+    return false;
+  }
   return offset && *offset < 0;
 }
 
@@ -580,7 +730,8 @@ bool isFramePointerRegister(const llvm::GlobalVariable &global,
 std::optional<std::pair<llvm::GlobalVariable *, int64_t>>
 framePointerRegisterOffsetFromInteger(llvm::Value *value,
                                       llvm::StringRef stackPointerRegister,
-                                      std::set<llvm::Value *> &seen) {
+                                      std::set<llvm::Value *> &seen,
+                                      unsigned pointerWidth) {
   value = value->stripPointerCasts();
   if (!seen.insert(value).second) {
     return std::nullopt;
@@ -602,25 +753,40 @@ framePointerRegisterOffsetFromInteger(llvm::Value *value,
   }
   if (op->getOpcode() == llvm::Instruction::Add) {
     if (auto base = framePointerRegisterOffsetFromInteger(
-            op->getOperand(0), stackPointerRegister, seen)) {
+            op->getOperand(0), stackPointerRegister, seen, pointerWidth)) {
       if (auto offset = signedConstantValue(op->getOperand(1))) {
-        base->second += *offset;
+        int64_t result = 0;
+        if (!combinePointerOffset(base->second, *offset, /*subtract=*/false,
+                                  pointerWidth, result)) {
+          return std::nullopt;
+        }
+        base->second = result;
         return base;
       }
     }
     if (auto base = framePointerRegisterOffsetFromInteger(
-            op->getOperand(1), stackPointerRegister, seen)) {
+            op->getOperand(1), stackPointerRegister, seen, pointerWidth)) {
       if (auto offset = signedConstantValue(op->getOperand(0))) {
-        base->second += *offset;
+        int64_t result = 0;
+        if (!combinePointerOffset(base->second, *offset, /*subtract=*/false,
+                                  pointerWidth, result)) {
+          return std::nullopt;
+        }
+        base->second = result;
         return base;
       }
     }
   }
   if (op->getOpcode() == llvm::Instruction::Sub) {
     if (auto base = framePointerRegisterOffsetFromInteger(
-            op->getOperand(0), stackPointerRegister, seen)) {
+            op->getOperand(0), stackPointerRegister, seen, pointerWidth)) {
       if (auto offset = signedConstantValue(op->getOperand(1))) {
-        base->second -= *offset;
+        int64_t result = 0;
+        if (!combinePointerOffset(base->second, *offset, /*subtract=*/true,
+                                  pointerWidth, result)) {
+          return std::nullopt;
+        }
+        base->second = result;
         return base;
       }
     }
@@ -635,14 +801,19 @@ framePointerRegisterOffset(llvm::Value *pointer,
   if (integer == nullptr) {
     return std::nullopt;
   }
+  unsigned pointerWidth = pointerWidthForPointerValue(pointer);
+  if (pointerWidth == 0 && integer->getType()->isIntegerTy()) {
+    pointerWidth = integer->getType()->getIntegerBitWidth();
+  }
   std::set<llvm::Value *> seen;
   return framePointerRegisterOffsetFromInteger(integer, stackPointerRegister,
-                                               seen);
+                                               seen, pointerWidth);
 }
 
 std::optional<int64_t> offsetFromRegister(llvm::Value *value,
                                           llvm::StringRef registerName,
-                                          std::set<llvm::Value *> &seen) {
+                                          std::set<llvm::Value *> &seen,
+                                          unsigned pointerWidth) {
   value = value->stripPointerCasts();
   if (!seen.insert(value).second) {
     return std::nullopt;
@@ -662,21 +833,39 @@ std::optional<int64_t> offsetFromRegister(llvm::Value *value,
     return std::nullopt;
   }
   if (op->getOpcode() == llvm::Instruction::Add) {
-    if (auto lhs = offsetFromRegister(op->getOperand(0), registerName, seen)) {
+    if (auto lhs = offsetFromRegister(op->getOperand(0), registerName, seen,
+                                      pointerWidth)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
-        return *lhs + *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/false, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
-    if (auto rhs = offsetFromRegister(op->getOperand(1), registerName, seen)) {
+    if (auto rhs = offsetFromRegister(op->getOperand(1), registerName, seen,
+                                      pointerWidth)) {
       if (auto lhs = signedConstantValue(op->getOperand(0))) {
-        return *lhs + *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/false, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
   }
   if (op->getOpcode() == llvm::Instruction::Sub) {
-    if (auto lhs = offsetFromRegister(op->getOperand(0), registerName, seen)) {
+    if (auto lhs = offsetFromRegister(op->getOperand(0), registerName, seen,
+                                      pointerWidth)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
-        return *lhs - *rhs;
+        int64_t result = 0;
+        if (combinePointerOffset(*lhs, *rhs, /*subtract=*/true, pointerWidth,
+                                 result)) {
+          return result;
+        }
+        return std::nullopt;
       }
     }
   }
@@ -692,9 +881,17 @@ bool stackPointerSavedCanaryPointer(llvm::Value *pointer,
   if (integer == nullptr) {
     return false;
   }
+  unsigned pointerWidth = pointerWidthForPointerValue(pointer);
+  if (pointerWidth == 0 && integer->getType()->isIntegerTy()) {
+    pointerWidth = integer->getType()->getIntegerBitWidth();
+  }
   std::set<llvm::Value *> seen;
   std::optional<int64_t> offset =
-      offsetFromRegister(integer, stackPointerRegister, seen);
+      offsetFromRegister(integer, stackPointerRegister, seen, pointerWidth);
+  if (pointerWidth == 32 && offset &&
+      !fitsPointerSignedOffset(*offset, 32)) {
+    return false;
+  }
   // Raw lifted x64 can still address the saved canary from the current RSP
   // before stack-frame localization, so the offset may be positive or negative.
   return offset && *offset != 0;
@@ -819,6 +1016,17 @@ std::optional<std::pair<llvm::AllocaInst *, int64_t>>
 resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
                                      const llvm::Instruction *contextInst,
                                      const llvm::DataLayout &layout,
+                                     const llvm::DominatorTree &domTree,
+                                     bool *wrapped32 = nullptr);
+
+bool pointerDerivesFromAlloca(llvm::Value *value,
+                              const llvm::AllocaInst *alloca,
+                              llvm::SmallPtrSetImpl<llvm::Value *> &seen);
+
+bool pointerNativeFrameOffsetWraps32(llvm::Value *value,
+                                     const llvm::AllocaInst &frame,
+                                     const llvm::DataLayout &layout,
+                                     const llvm::Instruction *contextInst,
                                      const llvm::DominatorTree &domTree);
 
 bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
@@ -830,11 +1038,41 @@ bool loadIsSavedCanarySlot(llvm::LoadInst &load,
   if (load.isVolatile() || load.isAtomic()) {
     return false;
   }
-  if (stackAllocaPointer(load.getPointerOperand()) ||
-      framePointerSavedCanaryPointer(load.getPointerOperand()) ||
-      stackPointerSavedCanaryPointer(load.getPointerOperand(),
-                                     stackPointerRegister)) {
-    return true;
+  llvm::Value *pointer = load.getPointerOperand();
+  if (valueExpressionStaysInAddressSpace(pointer,
+                                         load.getPointerAddressSpace())) {
+    bool stackAlloca = stackAllocaPointer(pointer);
+    if (stackAlloca) {
+      llvm::Function *function =
+          load.getParent() != nullptr ? load.getFunction() : nullptr;
+      const llvm::DataLayout *layout =
+          function != nullptr && function->getParent() != nullptr
+              ? &function->getParent()->getDataLayout()
+              : nullptr;
+      if (layout != nullptr &&
+          layout->getPointerSizeInBits(load.getPointerAddressSpace()) == 32) {
+        // 32-bit addressing wraps modulo 2^32, so a stack-alloca pointer can
+        // reach a wrapped address (e.g. And/ZExt/inttoptr wrappers) that the
+        // fast path cannot prove is the saved canary slot.  Only accept the
+        // fast path when the exact offset resolves without wraparound.
+        bool resolved32 = false;
+        if (auto slot = resolveNativeFrameConstantOffset(pointer, *layout)) {
+          resolved32 = slot->first != nullptr &&
+                       slot->first->getAddressSpace() ==
+                           load.getPointerAddressSpace() &&
+                       layout->getPointerSizeInBits(
+                           slot->first->getAddressSpace()) == 32 &&
+                       fitsPointerSignedOffset(slot->second, 32);
+        }
+        if (!resolved32) {
+          stackAlloca = false;
+        }
+      }
+    }
+    if (stackAlloca || framePointerSavedCanaryPointer(pointer) ||
+        stackPointerSavedCanaryPointer(pointer, stackPointerRegister)) {
+      return true;
+    }
   }
   if (load.getParent() == nullptr) {
     return false;
@@ -844,12 +1082,8 @@ bool loadIsSavedCanarySlot(llvm::LoadInst &load,
     return false;
   }
   const llvm::DataLayout &layout = function->getParent()->getDataLayout();
-  if (resolveNativeFrameConstantOffset(load.getPointerOperand(), layout)) {
-    return true;
-  }
   llvm::DominatorTree dominators(*function);
-  return resolveStackClashLoopExitFrameOffset(load.getPointerOperand(), &load,
-                                              layout, dominators)
+  return resolveFrameConstantOffset(pointer, &load, layout, dominators)
       .has_value();
 }
 
@@ -1694,14 +1928,30 @@ bool hasOverlappingExplicitLocalStore(
     std::optional<std::pair<llvm::AllocaInst *, int64_t>> storeSlot =
         resolveFrameConstantOffset(store->getPointerOperand(), store, layout,
                                    dominators);
-    if (!storeSlot || storeSlot->first != &frame) {
-      continue;
+    bool overlaps = false;
+    if (storeSlot) {
+      if (storeSlot->first != &frame) {
+        continue;
+      }
+      uint64_t otherSize =
+          layout.getTypeStoreSize(store->getValueOperand()->getType())
+              .getFixedValue();
+      overlaps = nativeByteRangesOverlap(slotOffset, slotSize,
+                                         storeSlot->second, otherSize);
+    } else {
+      // Wrapped 32-bit or cross-address-space aliases cannot be resolved to an
+      // exact offset; treat them conservatively as overlapping the slot.
+      if (pointerNativeFrameOffsetWraps32(store->getPointerOperand(), frame,
+                                          layout, store, dominators)) {
+        overlaps = true;
+      } else if (!valueExpressionStaysInAddressSpace(
+                     store->getPointerOperand(), frame.getAddressSpace())) {
+        llvm::SmallPtrSet<llvm::Value *, 16> seen;
+        overlaps = pointerDerivesFromAlloca(store->getPointerOperand(), &frame,
+                                            seen);
+      }
     }
-    uint64_t otherSize = layout
-                             .getTypeStoreSize(store->getValueOperand()->getType())
-                             .getFixedValue();
-    if (!nativeByteRangesOverlap(slotOffset, slotSize, storeSlot->second,
-                                  otherSize)) {
+    if (!overlaps) {
       continue;
     }
     if (storeWritesTlsCanary(*store)) {
@@ -2254,13 +2504,10 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   // otherwise record the raw-SP phase marker so a later orphan-store cleanup
   // can only use its fast path under the narrow unique-slot handoff rules.
   const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+  llvm::DominatorTree dominators(*function);
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> removedCheckSlot =
-      resolveNativeFrameConstantOffset(savedLoad->getPointerOperand(), layout);
-  if (!removedCheckSlot) {
-    llvm::DominatorTree dominators(*function);
-    removedCheckSlot = resolveStackClashLoopExitFrameOffset(
-        savedLoad->getPointerOperand(), savedLoad, layout, dominators);
-  }
+      resolveFrameConstantOffset(savedLoad->getPointerOperand(), savedLoad,
+                                 layout, dominators);
   std::optional<std::pair<std::string, int64_t>> removedCheckSlotIdentity;
   if (removedCheckSlot) {
     removedCheckSlotIdentity.emplace(removedCheckSlot->first->getName().str(),
@@ -2555,6 +2802,395 @@ void eraseDeadFailOnlyFunctions(
   }
 }
 
+// Post-SSA variant of the stack-clash probe loop exit resolver: before
+// InstCombine the loop may keep only an integer induction PHI and form the
+// exit frame address as `add/sub*(intPhi, const)` (optionally wrapped in
+// `inttoptr(...)` and outer constant GEPs already accumulated into
+// `outerOff`).  Validate the same fixed probe-loop shape and recover the
+// exact frame slot.
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveStackClashIntegerLoopExitFrameOffset(
+    llvm::Value *intValue, int64_t outerOff,
+    const llvm::Instruction *contextInst, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree, bool *wrapped32 = nullptr) {
+  if (intValue == nullptr || !intValue->getType()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  const unsigned probeIntegerWidth =
+      intValue->getType()->getIntegerBitWidth();
+  if (probeIntegerWidth != 32 && probeIntegerWidth != 64) {
+    return std::nullopt;
+  }
+  auto markWrapped32 = [&]() {
+    if (wrapped32 != nullptr) {
+      *wrapped32 = true;
+    }
+  };
+  bool outerOffWrapped32 =
+      probeIntegerWidth == 32 && !fitsPointerSignedOffset(outerOff, 32);
+
+  llvm::SmallPtrSet<llvm::Value *, 8> peeledIntegers;
+  llvm::Value *intCursor = intValue;
+  while (intCursor != nullptr) {
+    if (!peeledIntegers.insert(intCursor).second) {
+      return std::nullopt;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(intCursor);
+    if (binary == nullptr ||
+        !binary->getType()->isIntegerTy(probeIntegerWidth)) {
+      break;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      llvm::Value *nextValue = nullptr;
+      int64_t delta = 0;
+      if (std::optional<int64_t> rhs =
+              signedConstantValue(binary->getOperand(1))) {
+        nextValue = binary->getOperand(0);
+        delta = *rhs;
+      } else if (std::optional<int64_t> lhs =
+                     signedConstantValue(binary->getOperand(0))) {
+        nextValue = binary->getOperand(1);
+        delta = *lhs;
+      } else {
+        break;
+      }
+      int64_t nextOff = 0;
+      if (__builtin_add_overflow(outerOff, delta, &nextOff)) {
+        return std::nullopt;
+      }
+      if (probeIntegerWidth == 32 &&
+          !fitsPointerSignedOffset(nextOff, 32)) {
+        outerOffWrapped32 = true;
+      }
+      outerOff = nextOff;
+      intCursor = nextValue;
+      continue;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Sub) {
+      std::optional<int64_t> subtrahend =
+          signedConstantValue(binary->getOperand(1));
+      if (!subtrahend) {
+        break;
+      }
+      int64_t nextOff = 0;
+      if (__builtin_sub_overflow(outerOff, *subtrahend, &nextOff)) {
+        return std::nullopt;
+      }
+      if (probeIntegerWidth == 32 &&
+          !fitsPointerSignedOffset(nextOff, 32)) {
+        outerOffWrapped32 = true;
+      }
+      outerOff = nextOff;
+      intCursor = binary->getOperand(0);
+      continue;
+    }
+    break;
+  }
+
+  auto *intPhi = llvm::dyn_cast_or_null<llvm::PHINode>(intCursor);
+  if (intPhi == nullptr ||
+      !intPhi->getType()->isIntegerTy(probeIntegerWidth) ||
+      intPhi->getNumIncomingValues() != 2) {
+    return std::nullopt;
+  }
+  llvm::BasicBlock *loopBlock = intPhi->getParent();
+  if (loopBlock == nullptr) {
+    return std::nullopt;
+  }
+
+  llvm::BasicBlock *preheader = nullptr;
+  bool hasSelfPredecessor = false;
+  unsigned predecessorCount = 0;
+  for (llvm::BasicBlock *pred : llvm::predecessors(loopBlock)) {
+    ++predecessorCount;
+    if (pred == loopBlock) {
+      if (hasSelfPredecessor) {
+        return std::nullopt;
+      }
+      hasSelfPredecessor = true;
+    } else {
+      if (preheader != nullptr) {
+        return std::nullopt;
+      }
+      preheader = pred;
+    }
+  }
+  if (predecessorCount != 2 || !hasSelfPredecessor || preheader == nullptr) {
+    return std::nullopt;
+  }
+
+  auto *branch =
+      llvm::dyn_cast_or_null<llvm::BranchInst>(loopBlock->getTerminator());
+  if (branch == nullptr || !branch->isConditional() ||
+      branch->getNumSuccessors() != 2) {
+    return std::nullopt;
+  }
+  llvm::BasicBlock *succ0 = branch->getSuccessor(0);
+  llvm::BasicBlock *succ1 = branch->getSuccessor(1);
+  llvm::BasicBlock *exitBlock = nullptr;
+  bool exitOnTrue = false;
+  if (succ0 == loopBlock && succ1 != loopBlock) {
+    exitBlock = succ1;
+    exitOnTrue = false;
+  } else if (succ1 == loopBlock && succ0 != loopBlock) {
+    exitBlock = succ0;
+    exitOnTrue = true;
+  } else {
+    return std::nullopt;
+  }
+  if (exitBlock == nullptr || exitBlock == loopBlock ||
+      exitBlock->getUniquePredecessor() != loopBlock) {
+    return std::nullopt;
+  }
+  if (contextInst == nullptr || contextInst->getParent() == nullptr) {
+    return std::nullopt;
+  }
+  if (!domTree.isReachableFromEntry(exitBlock) ||
+      !domTree.isReachableFromEntry(contextInst->getParent())) {
+    return std::nullopt;
+  }
+  if (!domTree.dominates(exitBlock, contextInst->getParent())) {
+    return std::nullopt;
+  }
+
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+  if (cmp == nullptr) {
+    return std::nullopt;
+  }
+  bool exitRequiresEqual =
+      (exitOnTrue && cmp->getPredicate() == llvm::CmpInst::ICMP_EQ) ||
+      (!exitOnTrue && cmp->getPredicate() == llvm::CmpInst::ICMP_NE);
+  if (!exitRequiresEqual) {
+    return std::nullopt;
+  }
+
+  auto incomingForBlock = [](llvm::PHINode *phi,
+                             llvm::BasicBlock *block) -> llvm::Value * {
+    llvm::Value *found = nullptr;
+    unsigned matches = 0;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      if (phi->getIncomingBlock(i) == block) {
+        found = phi->getIncomingValue(i);
+        ++matches;
+      }
+    }
+    return matches == 1 ? found : nullptr;
+  };
+  llvm::Value *intInitValue = incomingForBlock(intPhi, preheader);
+  llvm::Value *intBackValue = incomingForBlock(intPhi, loopBlock);
+  if (intInitValue == nullptr || intBackValue == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> intInit =
+      resolveNativeFrameIntegerConstantOffset(intInitValue, layout);
+  if (!intInit) {
+    return std::nullopt;
+  }
+  llvm::AllocaInst *frame = intInit->first;
+  int64_t initOff = intInit->second;
+  const unsigned frameAddressSpace = frame->getAddressSpace();
+  if (layout.getPointerSizeInBits(frameAddressSpace) != probeIntegerWidth ||
+      layout.getIndexSizeInBits(frameAddressSpace) != probeIntegerWidth) {
+    return std::nullopt;
+  }
+  if (!valueExpressionStaysInAddressSpace(intInitValue, frameAddressSpace)) {
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(initOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  if (probeIntegerWidth == 32 && outerOffWrapped32) {
+    markWrapped32();
+    return std::nullopt;
+  }
+
+  auto parseBackStep = [&](llvm::Value *candidate, int64_t &step) -> bool {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(candidate);
+    if (binary == nullptr ||
+        !binary->getType()->isIntegerTy(probeIntegerWidth)) {
+      return false;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      for (unsigned i = 0; i < 2; ++i) {
+        if (binary->getOperand(i) != intPhi) {
+          continue;
+        }
+        std::optional<int64_t> delta =
+            signedConstantValue(binary->getOperand(1 - i));
+        if (!delta || *delta >= 0) {
+          return false;
+        }
+        step = *delta;
+        return true;
+      }
+      return false;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Sub) {
+      if (binary->getOperand(0) != intPhi) {
+        return false;
+      }
+      std::optional<int64_t> subtrahend =
+          signedConstantValue(binary->getOperand(1));
+      if (!subtrahend ||
+          *subtrahend == std::numeric_limits<int64_t>::min()) {
+        return false;
+      }
+      int64_t delta = -*subtrahend;
+      if (delta >= 0) {
+        return false;
+      }
+      step = delta;
+      return true;
+    }
+    return false;
+  };
+
+  int64_t step = 0;
+  if (!parseBackStep(intBackValue, step) || step >= 0 ||
+      step == std::numeric_limits<int64_t>::min() ||
+      !fitsPointerSignedOffset(step, probeIntegerWidth)) {
+    return std::nullopt;
+  }
+
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> lhsBound =
+      resolveNativeFrameIntegerConstantOffset(cmp->getOperand(0), layout);
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> rhsBound =
+      resolveNativeFrameIntegerConstantOffset(cmp->getOperand(1), layout);
+  bool lhsIsBound = lhsBound && lhsBound->first == frame;
+  bool rhsIsBound = rhsBound && rhsBound->first == frame;
+  llvm::Value *cmpInt = nullptr;
+  llvm::Value *boundValue = nullptr;
+  int64_t boundOff = 0;
+  if (lhsIsBound && !rhsIsBound) {
+    cmpInt = cmp->getOperand(1);
+    boundValue = cmp->getOperand(0);
+    boundOff = lhsBound->second;
+  } else if (rhsIsBound && !lhsIsBound) {
+    cmpInt = cmp->getOperand(0);
+    boundValue = cmp->getOperand(1);
+    boundOff = rhsBound->second;
+  } else {
+    return std::nullopt;
+  }
+  if (!valueExpressionStaysInAddressSpace(boundValue, frameAddressSpace)) {
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(boundOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+
+  bool requirePositiveSteps = false;
+  int64_t exitBaseOff = 0;
+  if (cmpInt == intBackValue) {
+    requirePositiveSteps = true;
+    if (__builtin_sub_overflow(boundOff, step, &exitBaseOff)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return std::nullopt;
+    }
+    if (!fitsPointerSignedOffset(exitBaseOff, probeIntegerWidth)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return std::nullopt;
+    }
+  } else if (cmpInt == intPhi) {
+    requirePositiveSteps = false;
+    exitBaseOff = boundOff;
+    if (!fitsPointerSignedOffset(exitBaseOff, probeIntegerWidth)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
+
+  int64_t diff = 0;
+  if (__builtin_sub_overflow(initOff, boundOff, &diff)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  if (diff < 0) {
+    return std::nullopt;
+  }
+  if (requirePositiveSteps && diff == 0) {
+    return std::nullopt;
+  }
+  int64_t positiveStep = -step;
+  if (positiveStep <= 0 || diff % positiveStep != 0) {
+    return std::nullopt;
+  }
+
+  int64_t exitOff = 0;
+  if (__builtin_add_overflow(exitBaseOff, outerOff, &exitOff)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(exitOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  return std::make_pair(frame, exitOff);
+}
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveStackClashIntegerIntToPtrLoopExitFrameOffset(
+    llvm::Value *value, int64_t outerOff,
+    const llvm::Instruction *contextInst, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree, bool *wrapped32 = nullptr) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  llvm::Value *intOperand = nullptr;
+  if (auto *intToPtr = llvm::dyn_cast<llvm::Operator>(value);
+      intToPtr != nullptr &&
+      intToPtr->getOpcode() == llvm::Instruction::IntToPtr &&
+      intToPtr->getNumOperands() == 1) {
+    intOperand = intToPtr->getOperand(0);
+  }
+  if (intOperand == nullptr) {
+    return std::nullopt;
+  }
+  auto *pointerType = llvm::dyn_cast<llvm::PointerType>(value->getType());
+  if (pointerType == nullptr) {
+    return std::nullopt;
+  }
+  const unsigned pointerAddressSpace = pointerType->getAddressSpace();
+  const unsigned pointerWidth =
+      layout.getPointerSizeInBits(pointerAddressSpace);
+  if (pointerWidth != layout.getIndexSizeInBits(pointerAddressSpace) ||
+      (pointerWidth != 32 && pointerWidth != 64)) {
+    return std::nullopt;
+  }
+  if (!intOperand->getType()->isIntegerTy(pointerWidth)) {
+    return std::nullopt;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> result =
+      resolveStackClashIntegerLoopExitFrameOffset(
+          intOperand, outerOff, contextInst, layout, domTree, wrapped32);
+  if (!result || result->first == nullptr ||
+      result->first->getAddressSpace() != pointerAddressSpace ||
+      !valueExpressionStaysInAddressSpace(value, pointerAddressSpace)) {
+    return std::nullopt;
+  }
+  return result;
+}
+
 // GCC -fstack-clash-protection lowers a fixed-size frame allocation into a
 // probe loop that walks a pointer phi down by one page per iteration.  After
 // the loop exits, the current phi value denotes a constant frame offset even
@@ -2565,13 +3201,20 @@ std::optional<std::pair<llvm::AllocaInst *, int64_t>>
 resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
                                      const llvm::Instruction *contextInst,
                                      const llvm::DataLayout &layout,
-                                     const llvm::DominatorTree &domTree) {
+                                     const llvm::DominatorTree &domTree,
+                                     bool *wrapped32) {
   if (ptr == nullptr) {
     return std::nullopt;
   }
+  auto markWrapped32 = [&]() {
+    if (wrapped32 != nullptr) {
+      *wrapped32 = true;
+    }
+  };
 
-  llvm::Value *value = ptr->stripPointerCasts();
+  llvm::Value *value = stripSameAddressSpacePointerCasts(ptr);
   int64_t outerOff = 0;
+  bool outerOffWrapped32 = false;
   llvm::SmallPtrSet<llvm::Value *, 8> peeled;
   while (value != nullptr && peeled.insert(value).second) {
     auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value);
@@ -2588,14 +3231,25 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
                                &nextOff)) {
       return std::nullopt;
     }
+    if (layout.getPointerSizeInBits(gep->getPointerAddressSpace()) == 32 &&
+        !fitsPointerSignedOffset(nextOff, 32)) {
+      outerOffWrapped32 = true;
+    }
     outerOff = nextOff;
-    value = gep->getPointerOperand()->stripPointerCasts();
+    value = stripSameAddressSpacePointerCasts(gep->getPointerOperand());
   }
 
   auto *ptrPhi = llvm::dyn_cast_or_null<llvm::PHINode>(value);
   if (ptrPhi == nullptr || ptrPhi->getNumIncomingValues() != 2 ||
       !ptrPhi->getType()->isPointerTy()) {
-    return std::nullopt;
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> result =
+        resolveStackClashIntegerIntToPtrLoopExitFrameOffset(
+            value, outerOff, contextInst, layout, domTree, wrapped32);
+    if (result && outerOffWrapped32) {
+      markWrapped32();
+      return std::nullopt;
+    }
+    return result;
   }
   auto *ptrPhiType = llvm::dyn_cast<llvm::PointerType>(ptrPhi->getType());
   if (ptrPhiType == nullptr) {
@@ -2609,6 +3263,9 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
     return std::nullopt;
   }
   const unsigned probeIntegerWidth = pointerWidth;
+  if (pointerWidth == 32 && !fitsPointerSignedOffset(outerOff, 32)) {
+    outerOffWrapped32 = true;
+  }
   llvm::BasicBlock *loopBlock = ptrPhi->getParent();
   if (loopBlock == nullptr) {
     return std::nullopt;
@@ -2705,11 +3362,28 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
   }
   llvm::AllocaInst *frame = ptrInit->first;
   int64_t initOff = ptrInit->second;
+  if (frame->getAddressSpace() != pointerAddressSpace ||
+      !valueExpressionStaysInAddressSpace(ptrInitValue,
+                                          frame->getAddressSpace())) {
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(initOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  if (probeIntegerWidth == 32 && outerOffWrapped32) {
+    markWrapped32();
+    return std::nullopt;
+  }
 
-  auto *stepGep =
-      llvm::dyn_cast<llvm::GEPOperator>(ptrBackValue->stripPointerCasts());
+  auto *stepGep = llvm::dyn_cast<llvm::GEPOperator>(
+      stripSameAddressSpacePointerCasts(ptrBackValue));
   if (stepGep == nullptr ||
-      stepGep->getPointerOperand()->stripPointerCasts() != ptrPhi ||
+      stepGep->getPointerAddressSpace() != pointerAddressSpace ||
+      stripSameAddressSpacePointerCasts(stepGep->getPointerOperand()) !=
+          ptrPhi ||
       !stepGep->getSourceElementType()->isIntegerTy(8) ||
       stepGep->getNumIndices() != 1) {
     return std::nullopt;
@@ -2721,7 +3395,7 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
     return std::nullopt;
   }
   int64_t step = stepConstant->getSExtValue();
-  if (step >= 0) {
+  if (step >= 0 || !fitsPointerSignedOffset(step, probeIntegerWidth)) {
     return std::nullopt;
   }
 
@@ -2734,14 +3408,27 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
   bool lhsIsBound = lhsBound && lhsBound->first == frame;
   bool rhsIsBound = rhsBound && rhsBound->first == frame;
   llvm::Value *cmpInt = nullptr;
+  llvm::Value *boundValue = nullptr;
   int64_t boundOff = 0;
   if (lhsIsBound && !rhsIsBound) {
     cmpInt = cmpRhs;
+    boundValue = cmpLhs;
     boundOff = lhsBound->second;
   } else if (rhsIsBound && !lhsIsBound) {
     cmpInt = cmpLhs;
+    boundValue = cmpRhs;
     boundOff = rhsBound->second;
   } else {
+    return std::nullopt;
+  }
+  if (!valueExpressionStaysInAddressSpace(boundValue,
+                                          frame->getAddressSpace())) {
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(boundOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
     return std::nullopt;
   }
 
@@ -2750,7 +3437,13 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
       return false;
     }
     int64_t diff = 0;
-    if (__builtin_sub_overflow(initOff, boundOff, &diff) || diff < 0) {
+    if (__builtin_sub_overflow(initOff, boundOff, &diff)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return false;
+    }
+    if (diff < 0) {
       return false;
     }
     if (requirePositiveSteps && diff == 0) {
@@ -2778,7 +3471,9 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
     }
     std::optional<std::pair<llvm::AllocaInst *, int64_t>> intInit =
         resolveNativeFrameIntegerConstantOffset(intInitValue, layout);
-    return intInit && intInit->first == frame && intInit->second == initOff;
+    return intInit && intInit->first == frame && intInit->second == initOff &&
+           valueExpressionStaysInAddressSpace(
+               intInitValue, frame->getAddressSpace());
   };
 
   auto matchAddPhiStep = [&](llvm::Value *candidate) -> llvm::PHINode * {
@@ -2810,10 +3505,28 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
     }
     int64_t exitBaseOff = 0;
     if (__builtin_sub_overflow(boundOff, step, &exitBaseOff)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return std::nullopt;
+    }
+    if (!fitsPointerSignedOffset(exitBaseOff, probeIntegerWidth)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
       return std::nullopt;
     }
     int64_t exitOff = 0;
     if (__builtin_add_overflow(exitBaseOff, outerOff, &exitOff)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
+      return std::nullopt;
+    }
+    if (!fitsPointerSignedOffset(exitOff, probeIntegerWidth)) {
+      if (probeIntegerWidth == 32) {
+        markWrapped32();
+      }
       return std::nullopt;
     }
     return std::make_pair(frame, exitOff);
@@ -2831,8 +3544,24 @@ resolveStackClashLoopExitFrameOffset(llvm::Value *ptr,
   if (!checkStepLegality(/*requirePositiveSteps=*/false)) {
     return std::nullopt;
   }
+  int64_t exitBaseOff = boundOff;
+  if (!fitsPointerSignedOffset(exitBaseOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
   int64_t exitOff = 0;
-  if (__builtin_add_overflow(boundOff, outerOff, &exitOff)) {
+  if (__builtin_add_overflow(exitBaseOff, outerOff, &exitOff)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
+    return std::nullopt;
+  }
+  if (!fitsPointerSignedOffset(exitOff, probeIntegerWidth)) {
+    if (probeIntegerWidth == 32) {
+      markWrapped32();
+    }
     return std::nullopt;
   }
   return std::make_pair(frame, exitOff);
@@ -2848,66 +3577,261 @@ resolveFrameConstantOffset(llvm::Value *value,
   }
   if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
           resolveNativeFrameConstantOffset(value, layout)) {
+    if (slot->first == nullptr ||
+        !valueExpressionStaysInAddressSpace(
+            value, slot->first->getAddressSpace())) {
+      return std::nullopt;
+    }
+    if (layout.getPointerSizeInBits(slot->first->getAddressSpace()) == 32 &&
+        !fitsPointerSignedOffset(slot->second, 32)) {
+      return std::nullopt;
+    }
     return slot;
   }
   return resolveStackClashLoopExitFrameOffset(value, contextInst, layout,
                                               domTree);
 }
 
+using InstructionContextKey =
+    std::pair<llvm::Value *, const llvm::Instruction *>;
+using InstructionContextSet = std::set<InstructionContextKey>;
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveFrameConstantOffsetAtPhiIncoming(
+    llvm::Value *incomingVal, const llvm::PHINode *phi,
+    const llvm::BasicBlock *incomingBlock, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree) {
+  if (incomingVal == nullptr) {
+    return std::nullopt;
+  }
+  if (incomingBlock != nullptr &&
+      incomingBlock->getTerminator() != nullptr) {
+    if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+            resolveFrameConstantOffset(
+                incomingVal, incomingBlock->getTerminator(), layout,
+                domTree)) {
+      return slot;
+    }
+  }
+  if (phi != nullptr && phi->getParent() != nullptr &&
+      incomingBlock != nullptr &&
+      phi->getParent()->getUniquePredecessor() == incomingBlock) {
+    return resolveFrameConstantOffset(incomingVal, phi, layout, domTree);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+resolveFrameIntegerConstantOffsetAtPhiIncoming(
+    llvm::Value *incomingVal, const llvm::PHINode *phi,
+    const llvm::BasicBlock *incomingBlock, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree) {
+  if (incomingVal == nullptr || !incomingVal->getType()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  auto resolveWithContext = [&](const llvm::Instruction *contextInst)
+      -> std::optional<std::pair<llvm::AllocaInst *, int64_t>> {
+    if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+            resolveNativeFrameIntegerConstantOffset(incomingVal, layout)) {
+      return slot;
+    }
+    if (contextInst == nullptr) {
+      return std::nullopt;
+    }
+    return resolveStackClashIntegerLoopExitFrameOffset(
+        incomingVal, 0, contextInst, layout, domTree);
+  };
+  if (incomingBlock != nullptr &&
+      incomingBlock->getTerminator() != nullptr) {
+    if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+            resolveWithContext(incomingBlock->getTerminator())) {
+      return slot;
+    }
+  }
+  if (phi != nullptr && phi->getParent() != nullptr &&
+      incomingBlock != nullptr &&
+      phi->getParent()->getUniquePredecessor() == incomingBlock) {
+    return resolveWithContext(phi);
+  }
+  return std::nullopt;
+}
+
 bool pointerDerivesFromAlloca(llvm::Value *value,
                               const llvm::AllocaInst *alloca,
                               llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
-  value = value->stripPointerCasts();
-  if (value == alloca) {
-    return true;
-  }
-  if (!seen.insert(value).second) {
+  if (value == nullptr || alloca == nullptr) {
     return false;
   }
-  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
-    return pointerDerivesFromAlloca(gep->getPointerOperand(), alloca, seen);
-  }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (pointerDerivesFromAlloca(incoming, alloca, seen)) {
+  constexpr unsigned NodeBudget = 64;
+  auto isDerivationNode = [](llvm::Value *node) {
+    if (node == nullptr) {
+      return false;
+    }
+    if (llvm::isa<llvm::AllocaInst>(node) ||
+        llvm::isa<llvm::PHINode>(node) || llvm::isa<llvm::SelectInst>(node) ||
+        llvm::isa<llvm::FreezeInst>(node) ||
+        llvm::isa<llvm::GEPOperator>(node) ||
+        llvm::isa<llvm::CastInst>(node) ||
+        llvm::isa<llvm::BinaryOperator>(node) ||
+        llvm::isa<llvm::PtrToIntOperator>(node) ||
+        llvm::isa<llvm::BitCastOperator>(node) ||
+        llvm::isa<llvm::AddrSpaceCastOperator>(node) ||
+        llvm::isa<llvm::ConstantExpr>(node)) {
+      return true;
+    }
+    auto *op = llvm::dyn_cast<llvm::Operator>(node);
+    return op != nullptr && op->getOpcode() == llvm::Instruction::IntToPtr;
+  };
+  llvm::SmallVector<llvm::Value *, 16> worklist{value};
+  auto enqueue = [&](llvm::Value *operand) {
+    if (!isDerivationNode(operand)) {
+      return true;
+    }
+    worklist.push_back(operand);
+    return worklist.size() < NodeBudget;
+  };
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr) {
+      continue;
+    }
+    current = current->stripPointerCasts();
+    if (current == alloca) {
+      return true;
+    }
+    if (!seen.insert(current).second) {
+      continue;
+    }
+    // Fail closed on budget exhaustion: the value may still derive from the
+    // frame, and callers rely on a conservative true to keep canary stores.
+    if (seen.size() >= NodeBudget) {
+      return true;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(current)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        if (!enqueue(incoming)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      if (!enqueue(select->getTrueValue()) ||
+          !enqueue(select->getFalseValue())) {
         return true;
       }
+      continue;
     }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(current)) {
+      if (!enqueue(freeze->getOperand(0))) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(current)) {
+      for (llvm::Use &operand : gep->operands()) {
+        if (!enqueue(operand.get())) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(current)) {
+      if (!enqueue(cast->getOperand(0))) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(current)) {
+      for (llvm::Use &operand : binary->operands()) {
+        if (!enqueue(operand.get())) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (auto *op = llvm::dyn_cast<llvm::Operator>(current)) {
+      if (llvm::isa<llvm::PtrToIntOperator>(op) ||
+          llvm::isa<llvm::BitCastOperator>(op) ||
+          llvm::isa<llvm::AddrSpaceCastOperator>(op) ||
+          op->getOpcode() == llvm::Instruction::IntToPtr ||
+          llvm::isa<llvm::ConstantExpr>(op)) {
+        for (llvm::Use &operand : op->operands()) {
+          if (!enqueue(operand.get())) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool valueDerivesFromFrameAcrossAddressSpace(llvm::Value *value,
+                                             const llvm::AllocaInst &frame) {
+  if (value == nullptr ||
+      valueExpressionStaysInAddressSpace(value, frame.getAddressSpace())) {
     return false;
   }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    return pointerDerivesFromAlloca(select->getTrueValue(), alloca, seen) ||
-           pointerDerivesFromAlloca(select->getFalseValue(), alloca, seen);
-  }
-  auto *op = llvm::dyn_cast<llvm::Operator>(value);
-  if (op == nullptr) {
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  return pointerDerivesFromAlloca(value, &frame, seen);
+}
+
+bool pointerNativeFrameOffsetWraps32(llvm::Value *value,
+                                     const llvm::AllocaInst &frame,
+                                     const llvm::DataLayout &layout,
+                                     const llvm::Instruction *contextInst,
+                                     const llvm::DominatorTree &domTree) {
+  if (value == nullptr || !value->getType()->isPointerTy() ||
+      layout.getPointerSizeInBits(frame.getAddressSpace()) != 32) {
     return false;
   }
-  switch (op->getOpcode()) {
-  case llvm::Instruction::IntToPtr:
-  case llvm::Instruction::PtrToInt:
-  case llvm::Instruction::Add:
-  case llvm::Instruction::Sub:
-  case llvm::Instruction::And:
-  case llvm::Instruction::Or:
-  case llvm::Instruction::ZExt:
-  case llvm::Instruction::SExt:
-  case llvm::Instruction::Trunc:
-    return llvm::any_of(op->operands(), [&](llvm::Use &operand) {
-      return pointerDerivesFromAlloca(operand.get(), alloca, seen);
-    });
-  default:
+  if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          resolveNativeFrameConstantOffset(value, layout)) {
+    return slot->first == &frame &&
+           !fitsPointerSignedOffset(slot->second, 32);
+  }
+  if (contextInst == nullptr) {
     return false;
   }
+  bool wrapped32 = false;
+  (void)resolveStackClashLoopExitFrameOffset(
+      value, contextInst, layout, domTree, &wrapped32);
+  return wrapped32;
+}
+
+bool integerNativeFrameOffsetWraps32(llvm::Value *value,
+                                     const llvm::AllocaInst &frame,
+                                     const llvm::DataLayout &layout,
+                                     const llvm::Instruction *contextInst,
+                                     const llvm::DominatorTree &domTree) {
+  if (value == nullptr || !value->getType()->isIntegerTy() ||
+      layout.getPointerSizeInBits(frame.getAddressSpace()) != 32) {
+    return false;
+  }
+  if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          resolveNativeFrameIntegerConstantOffset(value, layout)) {
+    return slot->first == &frame &&
+           !fitsPointerSignedOffset(slot->second, 32);
+  }
+  if (contextInst == nullptr) {
+    return false;
+  }
+  bool wrapped32 = false;
+  (void)resolveStackClashIntegerLoopExitFrameOffset(
+      value, 0, contextInst, layout, domTree, &wrapped32);
+  return wrapped32;
 }
 
 bool pointerMayOverlapFrameSlot(
     llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
     uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
     const llvm::DominatorTree &domTree, const llvm::Instruction *contextInst,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
-  value = value->stripPointerCasts();
-  if (!visited.insert(value).second) {
+    InstructionContextSet &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!visited.insert({value, contextInst}).second) {
     return false;
   }
   if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
@@ -2918,20 +3842,53 @@ bool pointerMayOverlapFrameSlot(
     return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+  if (valueDerivesFromFrameAcrossAddressSpace(value, frame) ||
+      pointerNativeFrameOffsetWraps32(value, frame, layout, contextInst,
+                                      domTree)) {
+    return true;
+  }
+  llvm::Value *controlValue =
+      value->getType()->isPointerTy()
+          ? value->stripPointerCastsSameRepresentation()
+          : value;
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(controlValue)) {
     if (phi->getNumIncomingValues() == 0) {
       return true;
     }
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (pointerMayOverlapFrameSlot(incoming, frame, slotOffset, slotSize,
-                                     accessSize, layout, domTree, contextInst,
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      llvm::BasicBlock *incomingBlock = phi->getIncomingBlock(i);
+      if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+              resolveFrameConstantOffsetAtPhiIncoming(
+                  incoming, phi, incomingBlock, layout, domTree)) {
+        if (slot->first == &frame &&
+            nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
+                                    accessSize)) {
+          return true;
+        }
+        continue;
+      }
+      const llvm::Instruction *edgeContext =
+          incomingBlock != nullptr && incomingBlock->getTerminator() != nullptr
+              ? incomingBlock->getTerminator()
+              : contextInst;
+      if (edgeContext != nullptr &&
+          pointerMayOverlapFrameSlot(incoming, frame, slotOffset, slotSize,
+                                     accessSize, layout, domTree, edgeContext,
+                                     visited)) {
+        return true;
+      }
+      if (incomingBlock != nullptr && phi->getParent() != nullptr &&
+          phi->getParent()->getUniquePredecessor() == incomingBlock &&
+          pointerMayOverlapFrameSlot(incoming, frame, slotOffset, slotSize,
+                                     accessSize, layout, domTree, phi,
                                      visited)) {
         return true;
       }
     }
     return false;
   }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(controlValue)) {
     return pointerMayOverlapFrameSlot(select->getTrueValue(), frame, slotOffset,
                                       slotSize, accessSize, layout, domTree,
                                       contextInst, visited) ||
@@ -2957,12 +3914,11 @@ bool pointerExplicitlyOverlapsFrameSlot(
     llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
     uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
     const llvm::DominatorTree &domTree, const llvm::Instruction *contextInst,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+    InstructionContextSet &visited) {
   if (value == nullptr) {
     return false;
   }
-  value = value->stripPointerCasts();
-  if (!visited.insert(value).second) {
+  if (!visited.insert({value, contextInst}).second) {
     return false;
   }
   if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
@@ -2973,20 +3929,53 @@ bool pointerExplicitlyOverlapsFrameSlot(
     return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+  if (valueDerivesFromFrameAcrossAddressSpace(value, frame) ||
+      pointerNativeFrameOffsetWraps32(value, frame, layout, contextInst,
+                                      domTree)) {
+    return true;
+  }
+  llvm::Value *controlValue =
+      value->getType()->isPointerTy()
+          ? value->stripPointerCastsSameRepresentation()
+          : value;
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(controlValue)) {
     if (phi->getNumIncomingValues() == 0) {
       return true;
     }
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (pointerExplicitlyOverlapsFrameSlot(
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      llvm::BasicBlock *incomingBlock = phi->getIncomingBlock(i);
+      if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+              resolveFrameConstantOffsetAtPhiIncoming(
+                  incoming, phi, incomingBlock, layout, domTree)) {
+        if (slot->first == &frame &&
+            nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
+                                    accessSize)) {
+          return true;
+        }
+        continue;
+      }
+      const llvm::Instruction *edgeContext =
+          incomingBlock != nullptr && incomingBlock->getTerminator() != nullptr
+              ? incomingBlock->getTerminator()
+              : contextInst;
+      if (edgeContext != nullptr &&
+          pointerExplicitlyOverlapsFrameSlot(
               incoming, frame, slotOffset, slotSize, accessSize, layout,
-              domTree, contextInst, visited)) {
+              domTree, edgeContext, visited)) {
+        return true;
+      }
+      if (incomingBlock != nullptr && phi->getParent() != nullptr &&
+          phi->getParent()->getUniquePredecessor() == incomingBlock &&
+          pointerExplicitlyOverlapsFrameSlot(
+              incoming, frame, slotOffset, slotSize, accessSize, layout,
+              domTree, phi, visited)) {
         return true;
       }
     }
     return false;
   }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(controlValue)) {
     return pointerExplicitlyOverlapsFrameSlot(
                select->getTrueValue(), frame, slotOffset, slotSize, accessSize,
                layout, domTree, contextInst, visited) ||
@@ -3030,7 +4019,7 @@ bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
       }
       uint64_t loadSize =
           layout.getTypeStoreSize(load->getType()).getFixedValue();
-      llvm::SmallPtrSet<llvm::Value *, 16> visited;
+      InstructionContextSet visited;
       if (pointerExplicitlyOverlapsFrameSlot(
               load->getPointerOperand(), *frame, slotOffset, slotSize,
               loadSize, layout, dominators, load, visited)) {
@@ -3080,20 +4069,57 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
     return nativeByteRangesOverlap(offset, size, addressOffset, 1);
   };
   auto pointerEscapesSlot = [&](llvm::Value *value, llvm::Instruction &inst) {
+    if (value == nullptr) {
+      return false;
+    }
+    bool staysInAddressSpace =
+        valueExpressionStaysInAddressSpace(value, frame.getAddressSpace());
+    auto derivesFromFrame = [&]() {
+      llvm::SmallPtrSet<llvm::Value *, 16> seen;
+      return pointerDerivesFromAlloca(value, &frame, seen);
+    };
+    if (!staysInAddressSpace && derivesFromFrame()) {
+      return true;
+    }
     std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
     if (value->getType()->isPointerTy()) {
       slot = resolveFrameConstantOffset(value, &inst, layout, domTree);
+      if (!slot &&
+          pointerNativeFrameOffsetWraps32(value, frame, layout, &inst,
+                                          domTree)) {
+        return true;
+      }
     } else if (value->getType()->isIntegerTy()) {
-      slot = resolveNativeFrameIntegerConstantOffset(value, layout);
+      if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> native =
+              resolveNativeFrameIntegerConstantOffset(value, layout)) {
+        slot = native;
+      } else {
+        bool wrapped32 = false;
+        slot = resolveStackClashIntegerLoopExitFrameOffset(
+            value, 0, &inst, layout, domTree, &wrapped32);
+        if (!slot && wrapped32) {
+          return true;
+        }
+      }
+      if (slot && slot->first == &frame &&
+          layout.getPointerSizeInBits(frame.getAddressSpace()) == 32 &&
+          !fitsPointerSignedOffset(slot->second, 32)) {
+        return true;
+      }
     }
     if (slot) {
-      return slot->first == &frame && slotContainsAddress(slot->second);
+      if (slot->first != &frame) {
+        return false;
+      }
+      if (!staysInAddressSpace && derivesFromFrame()) {
+        return true;
+      }
+      return slotContainsAddress(slot->second);
     }
     // An exact frame offset that does not overlap this slot is harmless. Only
     // fall back to the derivation check when the offset cannot be determined,
     // because that check also treats a non-overlapping ptrtoint as an escape.
-    llvm::SmallPtrSet<llvm::Value *, 16> seen;
-    return pointerDerivesFromAlloca(value, &frame, seen);
+    return derivesFromFrame();
   };
   for (llvm::BasicBlock &block : *function) {
     for (llvm::Instruction &inst : block) {
@@ -3104,7 +4130,7 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
         }
         uint64_t loadSize =
             layout.getTypeStoreSize(load->getType()).getFixedValue();
-        llvm::SmallPtrSet<llvm::Value *, 16> seen;
+        InstructionContextSet seen;
         if (pointerMayOverlapFrameSlot(load->getPointerOperand(), frame, offset,
                                        size, loadSize, layout, domTree, &inst,
                                        seen)) {
@@ -3171,12 +4197,11 @@ bool pointerHasDirectOverlapWithFrameSlot(
     llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
     uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
     const llvm::DominatorTree &domTree, const llvm::Instruction *contextInst,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+    InstructionContextSet &visited) {
   if (value == nullptr) {
     return false;
   }
-  value = value->stripPointerCasts();
-  if (!visited.insert(value).second) {
+  if (!visited.insert({value, contextInst}).second) {
     return false;
   }
   if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
@@ -3187,20 +4212,53 @@ bool pointerHasDirectOverlapWithFrameSlot(
     return nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
                                     accessSize);
   }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+  if (valueDerivesFromFrameAcrossAddressSpace(value, frame) ||
+      pointerNativeFrameOffsetWraps32(value, frame, layout, contextInst,
+                                      domTree)) {
+    return true;
+  }
+  llvm::Value *controlValue =
+      value->getType()->isPointerTy()
+          ? value->stripPointerCastsSameRepresentation()
+          : value;
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(controlValue)) {
     if (phi->getNumIncomingValues() == 0) {
       return true;
     }
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (pointerHasDirectOverlapWithFrameSlot(incoming, frame, slotOffset,
-                                               slotSize, accessSize, layout,
-                                               domTree, contextInst, visited)) {
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      llvm::BasicBlock *incomingBlock = phi->getIncomingBlock(i);
+      if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+              resolveFrameConstantOffsetAtPhiIncoming(
+                  incoming, phi, incomingBlock, layout, domTree)) {
+        if (slot->first == &frame &&
+            nativeByteRangesOverlap(slotOffset, slotSize, slot->second,
+                                    accessSize)) {
+          return true;
+        }
+        continue;
+      }
+      const llvm::Instruction *edgeContext =
+          incomingBlock != nullptr && incomingBlock->getTerminator() != nullptr
+              ? incomingBlock->getTerminator()
+              : contextInst;
+      if (edgeContext != nullptr &&
+          pointerHasDirectOverlapWithFrameSlot(
+              incoming, frame, slotOffset, slotSize, accessSize, layout,
+              domTree, edgeContext, visited)) {
+        return true;
+      }
+      if (incomingBlock != nullptr && phi->getParent() != nullptr &&
+          phi->getParent()->getUniquePredecessor() == incomingBlock &&
+          pointerHasDirectOverlapWithFrameSlot(
+              incoming, frame, slotOffset, slotSize, accessSize, layout,
+              domTree, phi, visited)) {
         return true;
       }
     }
     return false;
   }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(controlValue)) {
     return pointerHasDirectOverlapWithFrameSlot(select->getTrueValue(), frame,
                                                 slotOffset, slotSize, accessSize,
                                                 layout, domTree, contextInst,
@@ -3209,6 +4267,149 @@ bool pointerHasDirectOverlapWithFrameSlot(
                                                 slotOffset, slotSize, accessSize,
                                                 layout, domTree, contextInst,
                                                 visited);
+  }
+  return false;
+}
+
+bool valueDirectlyUsesOrEscapesSlot(
+    llvm::Value *value, llvm::AllocaInst &frame, int64_t offset, uint64_t size,
+    const llvm::DataLayout &layout, const llvm::DominatorTree &domTree,
+    const llvm::Instruction *contextInst, InstructionContextSet &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!visited.insert({value, contextInst}).second) {
+    return false;
+  }
+  auto slotContainsAddress = [&](int64_t addressOffset) {
+    return nativeByteRangesOverlap(offset, size, addressOffset, 1);
+  };
+  auto framePointerWidth32 = [&]() {
+    return layout.getPointerSizeInBits(frame.getAddressSpace()) == 32;
+  };
+  bool derivesFromFrame = false;
+  auto valueDerivesFromFrame = [&]() {
+    if (derivesFromFrame) {
+      return true;
+    }
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    derivesFromFrame = pointerDerivesFromAlloca(value, &frame, seen);
+    return derivesFromFrame;
+  };
+  if (!valueExpressionStaysInAddressSpace(value, frame.getAddressSpace()) &&
+      valueDerivesFromFrame()) {
+    return true;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
+  if (value->getType()->isPointerTy()) {
+    slot = resolveFrameConstantOffset(value, contextInst, layout, domTree);
+    if (!slot && pointerNativeFrameOffsetWraps32(value, frame, layout,
+                                                 contextInst, domTree)) {
+      return true;
+    }
+  } else if (value->getType()->isIntegerTy()) {
+    slot = resolveNativeFrameIntegerConstantOffset(value, layout);
+    if (!slot) {
+      bool wrapped32 = false;
+      slot = resolveStackClashIntegerLoopExitFrameOffset(
+          value, 0, contextInst, layout, domTree, &wrapped32);
+      if (!slot && wrapped32) {
+        return true;
+      }
+    }
+    if (!slot && integerNativeFrameOffsetWraps32(value, frame, layout,
+                                                 contextInst, domTree)) {
+      return true;
+    }
+  }
+  if (slot) {
+    if (slot->first != &frame) {
+      return false;
+    }
+    if (framePointerWidth32() && !fitsPointerSignedOffset(slot->second, 32)) {
+      return true;
+    }
+    if (!valueExpressionStaysInAddressSpace(value, frame.getAddressSpace()) &&
+        valueDerivesFromFrame()) {
+      return true;
+    }
+    return slotContainsAddress(slot->second);
+  }
+  if (value->getType()->isPointerTy() &&
+      pointerNativeFrameOffsetWraps32(value, frame, layout, contextInst,
+                                      domTree)) {
+    return true;
+  }
+  if (value->getType()->isIntegerTy() &&
+      integerNativeFrameOffsetWraps32(value, frame, layout, contextInst,
+                                      domTree)) {
+    return true;
+  }
+  llvm::Value *controlValue =
+      value->getType()->isPointerTy()
+          ? value->stripPointerCastsSameRepresentation()
+          : value;
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(controlValue)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return true;
+    }
+    bool pointerIncoming = value->getType()->isPointerTy();
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      llvm::BasicBlock *incomingBlock = phi->getIncomingBlock(i);
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> incomingSlot;
+      if (pointerIncoming) {
+        incomingSlot = resolveFrameConstantOffsetAtPhiIncoming(
+            incoming, phi, incomingBlock, layout, domTree);
+      } else if (incoming != nullptr &&
+                 incoming->getType()->isIntegerTy()) {
+        incomingSlot = resolveFrameIntegerConstantOffsetAtPhiIncoming(
+            incoming, phi, incomingBlock, layout, domTree);
+      }
+      if (incomingSlot) {
+        if (incomingSlot->first == &frame) {
+          if (framePointerWidth32() &&
+              !fitsPointerSignedOffset(incomingSlot->second, 32)) {
+            return true;
+          }
+          if (!valueExpressionStaysInAddressSpace(
+                  incoming, frame.getAddressSpace())) {
+            llvm::SmallPtrSet<llvm::Value *, 16> seen;
+            if (pointerDerivesFromAlloca(incoming, &frame, seen)) {
+              return true;
+            }
+          }
+          if (slotContainsAddress(incomingSlot->second)) {
+            return true;
+          }
+        }
+        continue;
+      }
+      const llvm::Instruction *edgeContext =
+          incomingBlock != nullptr && incomingBlock->getTerminator() != nullptr
+              ? incomingBlock->getTerminator()
+              : contextInst;
+      if (edgeContext != nullptr &&
+          valueDirectlyUsesOrEscapesSlot(incoming, frame, offset, size, layout,
+                                         domTree, edgeContext, visited)) {
+        return true;
+      }
+      if (incomingBlock != nullptr && phi->getParent() != nullptr &&
+          phi->getParent()->getUniquePredecessor() == incomingBlock &&
+          valueDirectlyUsesOrEscapesSlot(incoming, frame, offset, size, layout,
+                                         domTree, phi, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(controlValue)) {
+    return valueDirectlyUsesOrEscapesSlot(
+               select->getTrueValue(), frame, offset, size, layout, domTree,
+               contextInst, visited) ||
+           valueDirectlyUsesOrEscapesSlot(
+               select->getFalseValue(), frame, offset, size, layout, domTree,
+               contextInst, visited);
   }
   return false;
 }
@@ -3222,23 +4423,6 @@ bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
     return true;
   }
   const llvm::DataLayout &layout = module->getDataLayout();
-  auto slotContainsAddress = [&](int64_t addressOffset) {
-    return nativeByteRangesOverlap(offset, size, addressOffset, 1);
-  };
-  auto directSlot = [&](llvm::Value *value,
-                        const llvm::Instruction *contextInst)
-      -> std::optional<std::pair<llvm::AllocaInst *, int64_t>> {
-    if (value == nullptr) {
-      return std::nullopt;
-    }
-    if (value->getType()->isPointerTy()) {
-      return resolveFrameConstantOffset(value, contextInst, layout, domTree);
-    }
-    if (value->getType()->isIntegerTy()) {
-      return resolveNativeFrameIntegerConstantOffset(value, layout);
-    }
-    return std::nullopt;
-  };
   for (llvm::BasicBlock &block : function) {
     for (llvm::Instruction &inst : block) {
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
@@ -3247,7 +4431,7 @@ bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
         }
         uint64_t loadSize =
             layout.getTypeStoreSize(load->getType()).getFixedValue();
-        llvm::SmallPtrSet<llvm::Value *, 16> seen;
+        InstructionContextSet seen;
         if (pointerHasDirectOverlapWithFrameSlot(load->getPointerOperand(),
                                                  frame, offset, size, loadSize,
                                                  layout, domTree, &inst, seen)) {
@@ -3256,12 +4440,11 @@ bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
         continue;
       }
       if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
-        if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-                resolveFrameConstantOffset(toInt->getPointerOperand(), &inst,
-                                           layout, domTree)) {
-          if (slot->first == &frame && slotContainsAddress(slot->second)) {
-            return true;
-          }
+        InstructionContextSet seen;
+        if (valueDirectlyUsesOrEscapesSlot(toInt->getPointerOperand(), frame,
+                                           offset, size, layout, domTree, &inst,
+                                           seen)) {
+          return true;
         }
         continue;
       }
@@ -3272,37 +4455,29 @@ bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
           continue;
         }
         for (llvm::Value *arg : call->args()) {
-          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-                  directSlot(arg, &inst)) {
-            if (slot->first == &frame && slotContainsAddress(slot->second)) {
-              return true;
-            }
+          InstructionContextSet seen;
+          if (valueDirectlyUsesOrEscapesSlot(arg, frame, offset, size, layout,
+                                             domTree, &inst, seen)) {
+            return true;
           }
         }
         continue;
       }
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (store->getValueOperand()->getType()->isPointerTy()) {
-          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-                  resolveFrameConstantOffset(store->getValueOperand(), store,
-                                             layout, domTree)) {
-            if (slot->first == &frame && slotContainsAddress(slot->second)) {
-              return true;
-            }
-          }
+        InstructionContextSet seen;
+        if (valueDirectlyUsesOrEscapesSlot(store->getValueOperand(), frame,
+                                           offset, size, layout, domTree,
+                                           store, seen)) {
+          return true;
         }
         continue;
       }
       if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
-        if (ret->getReturnValue() != nullptr &&
-            ret->getReturnValue()->getType()->isPointerTy()) {
-          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-                  resolveFrameConstantOffset(ret->getReturnValue(), ret, layout,
-                                             domTree)) {
-            if (slot->first == &frame && slotContainsAddress(slot->second)) {
-              return true;
-            }
-          }
+        InstructionContextSet seen;
+        if (valueDirectlyUsesOrEscapesSlot(ret->getReturnValue(), frame,
+                                           offset, size, layout, domTree, ret,
+                                           seen)) {
+          return true;
         }
       }
     }
@@ -3694,7 +4869,7 @@ void eraseOrphanPrologueCanaryStores(
             uint64_t loadSize = layout
                                     .getTypeStoreSize(load->getType())
                                     .getFixedValue();
-            llvm::SmallPtrSet<llvm::Value *, 16> seen;
+            InstructionContextSet seen;
             if (pointerMayOverlapFrameSlot(load->getPointerOperand(),
                                            *slot->first, slot->second, size,
                                            loadSize, layout, domTree, load,

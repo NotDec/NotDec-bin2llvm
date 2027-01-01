@@ -1,5 +1,7 @@
 #include "RegisterInterfaceRewriteInternal.h"
 
+#include "llvm/IR/Operator.h"
+
 namespace notdec::bin2llvm {
 
 using namespace interface_rewrite_detail;
@@ -555,6 +557,49 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
     }
     return false;
   };
+  auto pointerDerivationStaysInAddressSpace = [](llvm::Value *start,
+                                                 unsigned expectedAddressSpace) {
+    if (start == nullptr) {
+      return false;
+    }
+    llvm::SmallPtrSet<llvm::Value *, 16> visited;
+    llvm::SmallVector<llvm::Value *, 16> worklist{start};
+    while (!worklist.empty()) {
+      llvm::Value *value = worklist.pop_back_val();
+      if (value == nullptr) {
+        return false;
+      }
+      if (!visited.insert(value).second) {
+        continue;
+      }
+      if (visited.size() > 64) {
+        return false;
+      }
+      if (llvm::isa<llvm::AddrSpaceCastOperator>(value)) {
+        return false;
+      }
+      if (value->getType()->isPointerTy() &&
+          value->getType()->getPointerAddressSpace() !=
+              expectedAddressSpace) {
+        return false;
+      }
+      bool isConstantLeaf =
+          llvm::isa<llvm::Constant>(value) &&
+          !llvm::isa<llvm::ConstantExpr>(value);
+      if (isConstantLeaf || llvm::isa<llvm::AllocaInst>(value) ||
+          llvm::isa<llvm::Argument>(value)) {
+        continue;
+      }
+      auto *op = llvm::dyn_cast<llvm::Operator>(value);
+      if (op == nullptr) {
+        continue;
+      }
+      for (llvm::Use &operand : op->operands()) {
+        worklist.push_back(operand.get());
+      }
+    }
+    return true;
+  };
   // store 之后到最终 ReturnInst 之间（含后续无条件后继块中 terminator
   // 之前的指令，跳过 PHINode）不得有非寄存器全局 load、重叠写或其他可
   // 分析调用（notdec.reg.* / notdec.register.callsite_sp.* 等辅助锚点除外）。
@@ -565,7 +610,50 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
       return false;
     }
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(cursor)) {
-      if (registerGlobalReferencedBy(load->getPointerOperand()) == nullptr) {
+      if (registerGlobalReferencedBy(load->getPointerOperand()) != nullptr) {
+        return true;
+      }
+      if (load->isVolatile() || load->isAtomic()) {
+        return false;
+      }
+      // 本地 native/aligned 帧对象位于 EntryStackPointer 之下，与调用者入口
+      // 栈槽 [RSP.entry + off]（off >= Abi.StackShift）严格不相交。仅当
+      // load 指针解析到固定大小 native/aligned alloca 的合法常量偏移，且
+      // 整条访问区间溢出安全地落在 [0, frameBytes) 内时放行（如尾调用前
+      // 从本地帧恢复 callee-saved 的 reload）。
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> frameSlot =
+          resolveNativeFrameConstantOffset(load->getPointerOperand(), layout,
+                                           /*includeAligned=*/true,
+                                           /*includeShadow=*/false);
+      if (!frameSlot || frameSlot->second < 0) {
+        return false;
+      }
+      llvm::AllocaInst *frame = frameSlot->first;
+      if (frame == nullptr || frame->getFunction() != &function ||
+          load->getPointerAddressSpace() != frame->getAddressSpace() ||
+          !pointerDerivationStaysInAddressSpace(load->getPointerOperand(),
+                                                frame->getAddressSpace())) {
+        return false;
+      }
+      std::optional<llvm::TypeSize> frameSize =
+          frame->getAllocationSize(layout);
+      if (!frameSize || !frameSize->isFixed()) {
+        return false;
+      }
+      llvm::TypeSize loadTypeSize = layout.getTypeStoreSize(load->getType());
+      if (loadTypeSize.isScalable()) {
+        return false;
+      }
+      uint64_t loadSize = loadTypeSize.getFixedValue();
+      if (loadSize == 0) {
+        return false;
+      }
+      uint64_t slotBegin = static_cast<uint64_t>(frameSlot->second);
+      uint64_t slotEnd = 0;
+      if (__builtin_add_overflow(slotBegin, loadSize, &slotEnd)) {
+        return false;
+      }
+      if (slotEnd > frameSize->getFixedValue()) {
         return false;
       }
       return true;
