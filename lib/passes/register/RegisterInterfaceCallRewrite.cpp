@@ -950,6 +950,14 @@ bool InterfaceRewriter::canEraseTailOutgoingStackStore(
         }
         return false;
       }
+      if (llvm::isa<llvm::PHINode>(user) &&
+          entryStackPointerAddressOf(user).has_value()) {
+        // entryStackPointerAddressOf 仅在 PHI 全部非自环入边归一到同一精确
+        // EntryStackPointer 时返回有值，此时该 PHI 本身也进入
+        // entryStackPointerValues，它的全部后继使用者会在同一循环中受检，
+        // 不会漏掉逃逸；偏移不同或未知则返回 std::nullopt 并保守拒绝。
+        continue;
+      }
       if (isPureAddressUser(user, use)) {
         // 结果仍是 EntryStackPointer 时会在同一全函数遍历中继续检查；
         // 否则只有无使用者（死指令）才安全，其余保守拒绝。

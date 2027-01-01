@@ -10,6 +10,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -17780,6 +17781,319 @@ bool testEpilogueOffsetEscapesKeepTailStackStore() {
   return ok;
 }
 
+enum class RspSummaryPhiTailCallMode {
+  UniformOffset,
+  DivergentOffset,
+};
+
+struct RspSummaryPhiTailCallFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::WeakTrackingVH Store;
+};
+
+// 复刻 FUN_47a2a0 的非叶尾调用形态：两分支分别计算 RSP.entry - 136（或
+// 负例中的 -128），合流块读取 @RSP 形成带 !notdec.register.summary_ssa.phi
+// name="RSP" 的 %RSP.range_summary_ssa PHI；随后经 add PHI,144 写
+// [RSP.entry+8] 尾调用栈实参，经 add PHI,88 计算 EntryStackPointer - 48
+// 的尾声死标志（lshr 63 / icmp eq 0 / trunc i8 + ctpop.i8），恢复 RSP 到
+// 入口值后尾调用 callee（读取 stack+8）并跳 common.ret 返回。
+RspSummaryPhiTailCallFixture createRspSummaryPhiTailCallCaller(
+    llvm::Module &module, RspSummaryPhiTailCallMode mode,
+    const char *callerName, const char *calleeName) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".sink").str());
+  auto *sideEffect = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".side_effect").str());
+
+  llvm::Function *callee =
+      createTailCallStackCallee(module, rsp, sink, calleeName);
+  {
+    llvm::IRBuilder<> flagClobber(callee->getEntryBlock().getTerminator());
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), sf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), zf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), pf);
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *branchA =
+      llvm::BasicBlock::Create(context, "bb1", caller);
+  llvm::BasicBlock *branchB =
+      llvm::BasicBlock::Create(context, "bb2", caller);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", caller);
+  llvm::BasicBlock *commonRet =
+      llvm::BasicBlock::Create(context, "common.ret", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *condRaw = loadRegister(builder, rdi, "RDI", "cond.raw");
+  llvm::Value *cond = builder.CreateICmpEQ(
+      condRaw, llvm::ConstantInt::get(i64Type, 0), "cond");
+  builder.CreateCondBr(cond, branchA, branchB);
+
+  builder.SetInsertPoint(branchA);
+  llvm::Value *sp1 = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::getSigned(i64Type, -136), "sp1");
+  storeRegister(builder, rsp, sp1, "RSP");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sideEffect);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(branchB);
+  const int64_t secondOffset =
+      mode == RspSummaryPhiTailCallMode::UniformOffset ? -136 : -128;
+  llvm::Value *sp2 = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::getSigned(i64Type, secondOffset), "sp2");
+  storeRegister(builder, rsp, sp2, "RSP");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 2), sideEffect);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *mergedRsp =
+      loadRegister(builder, rsp, "RSP", "RSP.merge");
+  llvm::Value *argAddress = builder.CreateAdd(
+      mergedRsp, llvm::ConstantInt::get(i64Type, 144),
+      "outgoing.stack8.address");
+  llvm::Value *argPointer = builder.CreateIntToPtr(
+      argAddress, ptrType, "outgoing.stack8.ptr");
+  llvm::StoreInst *stackStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), argPointer);
+
+  llvm::Value *flagBase = builder.CreateAdd(
+      mergedRsp, llvm::ConstantInt::get(i64Type, 88),
+      "epilogue.offset48");
+  llvm::Value *sfValue = builder.CreateTrunc(
+      builder.CreateLShr(flagBase, llvm::ConstantInt::get(i64Type, 63),
+                         "epilogue.sf.lshr"),
+      i8Type, "epilogue.sf");
+  storeRegister(builder, sf, sfValue, "SF", 1);
+  llvm::Value *zfValue = builder.CreateZExt(
+      builder.CreateICmpEQ(flagBase, llvm::ConstantInt::get(i64Type, 0),
+                           "epilogue.zf.cmp"),
+      i8Type, "epilogue.zf");
+  storeRegister(builder, zf, zfValue, "ZF", 1);
+  llvm::Value *pfTrunc = builder.CreateTrunc(
+      flagBase, i8Type, "epilogue.pf.trunc");
+  llvm::Function *ctpop = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::ctpop, {i8Type});
+  llvm::Value *pfPop =
+      builder.CreateCall(ctpop, {pfTrunc}, "epilogue.pf.pop");
+  llvm::Value *pfAnd = builder.CreateAnd(
+      pfPop, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf.and");
+  llvm::Value *pfValue = builder.CreateXor(
+      pfAnd, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf");
+  storeRegister(builder, pf, pfValue, "PF", 1);
+
+  // 尾声恢复 RSP 到入口值：尾调用（jmp）时 callee 的 [RSP+8] 正是写出
+  // 的 [RSP.entry+8]。
+  llvm::Value *callSp = builder.CreateAdd(
+      mergedRsp, llvm::ConstantInt::get(i64Type, 136), "rsp.restore");
+  storeRegister(builder, rsp, callSp, "RSP");
+  llvm::CallInst *tail = builder.CreateCall(callee);
+  tail->setTailCall(true);
+  builder.CreateBr(commonRet);
+
+  builder.SetInsertPoint(commonRet);
+  builder.CreateRetVoid();
+
+  RspSummaryPhiTailCallFixture fixture;
+  fixture.Caller = caller;
+  fixture.Store = llvm::WeakTrackingVH(stackStore);
+  return fixture;
+}
+
+// 正例：两分支 RSP.entry - 136 在合流点形成 summary-SSA RSP PHI，PHI 两条
+// 入边解析到同一个 EntryStackPointer(-136)。尾调用栈实参写入常量必须精确
+// 传到 callee 的 stack+8 形参，且被消费的传出栈 store 与 @RSP 读都被清理。
+bool testRspSummaryPhiUniformOffsetCleansTailStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-rsp-summary-phi-uniform", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  RspSummaryPhiTailCallFixture fixture = createRspSummaryPhiTailCallCaller(
+      module, RspSummaryPhiTailCallMode::UniformOffset,
+      "rsp_summary_phi_caller", "rsp_summary_phi_callee");
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  llvm::PHINode *summaryPhi = nullptr;
+  if (llvm::Function *localCaller = module.getFunction("rsp_summary_phi_caller")) {
+    for (llvm::Instruction &inst : llvm::instructions(*localCaller)) {
+      auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+      if (phi == nullptr) {
+        continue;
+      }
+      llvm::MDNode *metadata =
+          phi->getMetadata("notdec.register.summary_ssa.phi");
+      if (metadata == nullptr) {
+        continue;
+      }
+      for (const llvm::MDOperand &operand : metadata->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text != nullptr && text->getString() == "name=RSP") {
+          summaryPhi = phi;
+          break;
+        }
+      }
+    }
+  }
+  bool ok = expect(summaryPhi != nullptr,
+                   "uniform RSP branches did not produce a summary-SSA phi");
+  if (summaryPhi != nullptr && rsp != nullptr) {
+    notdec::bin2llvm::NativeStackAddressAnalysis analysis(
+        *summaryPhi->getFunction(), rsp, "RSP");
+    std::optional<notdec::bin2llvm::NativeStackAddress> address =
+        analysis.addressForIntegerValue(summaryPhi);
+    ok &= expect(address.has_value() &&
+                     address->Kind ==
+                         notdec::bin2llvm::NativeStackAddressKind::
+                             EntryStackPointer &&
+                     address->Base == nullptr && address->Offset == -136,
+                 "uniform RSP summary phi did not resolve to EntrySP -136");
+    llvm::StoreInst *outgoingStore =
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store);
+    ok &= expect(outgoingStore != nullptr,
+                 "uniform RSP outgoing stack store disappeared");
+    if (outgoingStore != nullptr) {
+      std::optional<notdec::bin2llvm::NativeStackAddress> storeAddress =
+          analysis.addressForPointer(outgoingStore->getPointerOperand());
+      ok &= expect(storeAddress.has_value() &&
+                       storeAddress->Kind ==
+                           notdec::bin2llvm::NativeStackAddressKind::
+                               EntryStackPointer &&
+                       storeAddress->Base == nullptr &&
+                       storeAddress->Offset == 8,
+                   "uniform RSP outgoing stack store did not resolve to "
+                   "EntrySP +8");
+    }
+  }
+  // 不折叠 summary-SSA PHI，直接把带未折叠 PHI 的模块送入单遍接口重建，
+  // 验证 canEraseTailOutgoingStackStore 放行同地址 EntryStackPointer PHI
+  // 传播后能直接清理传出栈 store 与 @RSP 读。
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "RSP summary phi uniform case left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store) ==
+                   nullptr,
+               "RSP summary phi uniform case kept the outgoing stack store");
+  llvm::Function *caller = module.getFunction("rsp_summary_phi_caller");
+  ok &= expect(caller != nullptr,
+               "RSP summary phi uniform caller is missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "rsp_summary_phi_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "RSP summary phi uniform tail call lost its stack argument");
+    if (call != nullptr && call->arg_size() == 1) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "RSP summary phi uniform tail call lost its marker");
+      const auto *arg = llvm::dyn_cast<llvm::ConstantInt>(
+          call->getArgOperand(0));
+      ok &= expect(arg != nullptr &&
+                       arg->getBitWidth() == 64 &&
+                       arg->getZExtValue() == 0x1122334455667788ULL,
+                   "RSP summary phi uniform tail stack argument is wrong");
+    }
+  }
+  ok &= expect(rsp != nullptr && countLoadsOfGlobal(module, rsp) == 0,
+               "RSP summary phi uniform case kept a residual %RSP load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after RSP summary phi uniform test");
+}
+
+// 负例：两分支偏移不同（-136 与 -128）→ NativeStackAddressAnalysis 绝不
+// 归并该 summary-SSA PHI，只能保守回退 RelativeStackPointer，因此解析不出
+// EntryStackPointer 的传出栈 store 必须保留。
+bool testRspSummaryPhiDivergentOffsetKeepsTailStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-rsp-summary-phi-divergent", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  RspSummaryPhiTailCallFixture fixture = createRspSummaryPhiTailCallCaller(
+      module, RspSummaryPhiTailCallMode::DivergentOffset,
+      "rsp_summary_phi_divergent_caller",
+      "rsp_summary_phi_divergent_callee");
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  llvm::PHINode *summaryPhi = nullptr;
+  if (llvm::Function *localCaller =
+          module.getFunction("rsp_summary_phi_divergent_caller")) {
+    for (llvm::Instruction &inst : llvm::instructions(*localCaller)) {
+      auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+      if (phi == nullptr) {
+        continue;
+      }
+      llvm::MDNode *metadata =
+          phi->getMetadata("notdec.register.summary_ssa.phi");
+      if (metadata == nullptr) {
+        continue;
+      }
+      for (const llvm::MDOperand &operand : metadata->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text != nullptr && text->getString() == "name=RSP") {
+          summaryPhi = phi;
+          break;
+        }
+      }
+    }
+  }
+  bool ok = expect(summaryPhi != nullptr,
+                   "divergent RSP branches did not produce a summary-SSA phi");
+  if (summaryPhi != nullptr && rsp != nullptr) {
+    notdec::bin2llvm::NativeStackAddressAnalysis analysis(
+        *summaryPhi->getFunction(), rsp, "RSP");
+    std::optional<notdec::bin2llvm::NativeStackAddress> address =
+        analysis.addressForIntegerValue(summaryPhi);
+    ok &= expect(address.has_value() &&
+                     address->Kind ==
+                         notdec::bin2llvm::NativeStackAddressKind::
+                             RelativeStackPointer &&
+                     address->Base == summaryPhi && address->Offset == 0,
+                 "divergent RSP summary phi was mistakenly unified");
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "RSP summary phi divergent case left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store) !=
+                   nullptr,
+               "divergent RSP summary phi erased the outgoing stack store");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after RSP summary phi divergent "
+                   "test");
+}
+
 } // namespace
 
 int main() {
@@ -17955,5 +18269,7 @@ int main() {
   ok &= testUnconditionalNonAbiEntryR10KeepsParamEndToEnd();
   ok &= testEpilogueOffsetFlagsAllowTailStoreCleanup();
   ok &= testEpilogueOffsetEscapesKeepTailStackStore();
+  ok &= testRspSummaryPhiUniformOffsetCleansTailStore();
+  ok &= testRspSummaryPhiDivergentOffsetKeepsTailStore();
   return ok ? 0 : 1;
 }

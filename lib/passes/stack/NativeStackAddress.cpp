@@ -371,51 +371,117 @@ bool NativeStackAddressAnalysis::isSummaryStackPointerValue(
 
 std::optional<NativeStackAddress>
 NativeStackAddressAnalysis::addressForInteger(llvm::Value *value) const {
-  llvm::SmallPtrSet<llvm::Value *, 16> seen;
-  std::function<std::optional<NativeStackAddress>(llvm::Value *)> visit =
-      [&](llvm::Value *candidate) -> std::optional<NativeStackAddress> {
-    candidate = candidate->stripPointerCasts();
-    if (!seen.insert(candidate).second) {
-      return std::nullopt;
+  // `visiting` is the active recursion stack (cycle detection); `memo` caches
+  // already-resolved DAG nodes so shared operands / diamond PHIs are resolved
+  // once instead of exponentially.  Results that depend on an active-cycle hit
+  // or on exhausting the step budget are never written into `memo`.
+  llvm::SmallPtrSet<llvm::Value *, 16> visiting;
+  llvm::SmallDenseMap<llvm::Value *, std::optional<NativeStackAddress>, 16>
+      memo;
+  constexpr size_t MaxVisitSteps = 256;
+  size_t steps = 0;
+  struct VisitResult {
+    std::optional<NativeStackAddress> Address;
+    bool Cacheable = true;
+  };
+  struct VisitingGuard {
+    llvm::SmallPtrSet<llvm::Value *, 16> &Visiting;
+    llvm::Value *Value;
+    ~VisitingGuard() { Visiting.erase(Value); }
+  };
+  std::function<VisitResult(llvm::Value *)> visit =
+      [&](llvm::Value *candidate) -> VisitResult {
+    if (candidate == nullptr) {
+      return {std::nullopt, true};
     }
+    candidate = candidate->stripPointerCasts();
+    if (auto cached = memo.find(candidate); cached != memo.end()) {
+      return {cached->second, true};
+    }
+    if (++steps > MaxVisitSteps) {
+      return {std::nullopt, false};
+    }
+    if (!visiting.insert(candidate).second) {
+      return {std::nullopt, false};
+    }
+    VisitingGuard guard{visiting, candidate};
+    bool cacheable = true;
+    auto finish =
+        [&](std::optional<NativeStackAddress> address) -> VisitResult {
+      if (cacheable) {
+        memo[candidate] = address;
+      }
+      return {address, cacheable};
+    };
+    auto descend = [&](llvm::Value *child) -> VisitResult {
+      VisitResult result = visit(child);
+      if (!result.Cacheable) {
+        cacheable = false;
+      }
+      return result;
+    };
     if (isStackPointerLoad(*candidate)) {
       auto *load = llvm::cast<llvm::LoadInst>(candidate);
-      return stackPointerBefore(*load);
+      return finish(stackPointerBefore(*load));
     }
     if (isFramePointerLoad(*candidate)) {
       auto *load = llvm::cast<llvm::LoadInst>(candidate);
-      return framePointerBefore(*load);
-    }
-    if (isSummaryStackPointerValue(*candidate)) {
-      return NativeStackAddress{NativeStackAddressKind::RelativeStackPointer,
-                                candidate, 0};
-    }
-    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(candidate)) {
-      if (std::optional<NativeStackAddress> frame =
-              addressForNativeFramePointer(ptrToInt->getPointerOperand())) {
-        return frame;
-      }
+      return finish(framePointerBefore(*load));
     }
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(candidate)) {
-      // SummarySSA can leave a loop-invariant stack base as a phi containing
-      // self edges plus one concrete entry value.  Accept only that exact form;
-      // a phi with two distinct real incoming values is not one stack address.
-      llvm::Value *concreteIncoming = nullptr;
+      // A PHI (including a summary-SSA RSP PHI) resolves to the exact stack
+      // address only when at least one non-self incoming edge exists and every
+      // non-self edge resolves to the exact same NativeStackAddress.  Direct
+      // self-loops are ignored; cross-node PHI cycles fail conservatively.
+      std::optional<NativeStackAddress> unified;
+      bool hasConcreteIncoming = false;
+      bool failed = false;
       for (llvm::Value *incoming : phi->incoming_values()) {
         if (incoming == phi) {
           continue;
         }
-        if (concreteIncoming != nullptr && concreteIncoming != incoming) {
-          return std::nullopt;
+        if (incoming == nullptr || llvm::isa<llvm::UndefValue>(incoming) ||
+            llvm::isa<llvm::PoisonValue>(incoming)) {
+          failed = true;
+          break;
         }
-        concreteIncoming = incoming;
+        VisitResult edge = descend(incoming);
+        if (!edge.Address || edge.Address->Base == phi) {
+          failed = true;
+          break;
+        }
+        if (!hasConcreteIncoming) {
+          unified = edge.Address;
+          hasConcreteIncoming = true;
+          continue;
+        }
+        if (*unified != *edge.Address) {
+          failed = true;
+          break;
+        }
       }
-      return concreteIncoming == nullptr ? std::nullopt
-                                         : visit(concreteIncoming);
+      if (!failed && hasConcreteIncoming) {
+        return finish(*unified);
+      }
+      if (isSummaryStackPointerValue(*phi)) {
+        return finish(NativeStackAddress{
+            NativeStackAddressKind::RelativeStackPointer, phi, 0});
+      }
+      return finish(std::nullopt);
+    }
+    if (isSummaryStackPointerValue(*candidate)) {
+      return finish(NativeStackAddress{
+          NativeStackAddressKind::RelativeStackPointer, candidate, 0});
+    }
+    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(candidate)) {
+      if (std::optional<NativeStackAddress> frame =
+              addressForNativeFramePointer(ptrToInt->getPointerOperand())) {
+        return finish(frame);
+      }
     }
     auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(candidate);
     if (binary == nullptr) {
-      return std::nullopt;
+      return finish(std::nullopt);
     }
     if (binary->getOpcode() == llvm::Instruction::And) {
       llvm::Value *stackOperand = nullptr;
@@ -425,19 +491,21 @@ NativeStackAddressAnalysis::addressForInteger(llvm::Value *value) const {
         stackOperand = binary->getOperand(1);
       }
       if (stackOperand != nullptr) {
-        if (std::optional<NativeStackAddress> base = visit(stackOperand);
-            base && base->Kind != NativeStackAddressKind::NativeFrame) {
-          return NativeStackAddress{
-              NativeStackAddressKind::RelativeStackPointer, binary, 0};
+        VisitResult base = descend(stackOperand);
+        if (base.Address &&
+            base.Address->Kind != NativeStackAddressKind::NativeFrame) {
+          return finish(NativeStackAddress{
+              NativeStackAddressKind::RelativeStackPointer, binary, 0});
         }
       }
-      return std::nullopt;
+      return finish(std::nullopt);
     }
     if (binary->getOpcode() != llvm::Instruction::Add &&
         binary->getOpcode() != llvm::Instruction::Sub) {
-      return std::nullopt;
+      return finish(std::nullopt);
     }
-    if (std::optional<NativeStackAddress> base = visit(binary->getOperand(0))) {
+    VisitResult base = descend(binary->getOperand(0));
+    if (base.Address) {
       if (std::optional<int64_t> offset =
               signedConstantValue(binary->getOperand(1))) {
         std::optional<int64_t> delta =
@@ -445,23 +513,24 @@ NativeStackAddressAnalysis::addressForInteger(llvm::Value *value) const {
                 ? subtractionOffset(*offset)
                 : std::optional<int64_t>(*offset);
         if (!delta) {
-          return std::nullopt;
+          return finish(std::nullopt);
         }
-        return nativeStackAddressWithOffset(*base, *delta);
+        return finish(nativeStackAddressWithOffset(*base.Address, *delta));
       }
     }
     if (binary->getOpcode() == llvm::Instruction::Add) {
-      if (std::optional<NativeStackAddress> base =
-              visit(binary->getOperand(1))) {
+      base = descend(binary->getOperand(1));
+      if (base.Address) {
         if (std::optional<int64_t> offset =
                 signedConstantValue(binary->getOperand(0))) {
-          return nativeStackAddressWithOffset(*base, *offset);
+          return finish(
+              nativeStackAddressWithOffset(*base.Address, *offset));
         }
       }
     }
-    return std::nullopt;
+    return finish(std::nullopt);
   };
-  return visit(value);
+  return visit(value).Address;
 }
 
 std::optional<NativeStackAddress>
