@@ -808,6 +808,7 @@ bool runRodataMaterializeStage(const NativeStageConfig &Stage,
   Options.SkipFunctions = &Context.PinnedFunctions;
   Options.MaterializeStrings = Config.MaterializeStrings;
   Options.MaterializeDirectData = Config.MaterializeDirectData;
+  Options.MaterializeVTables = Config.MaterializeVTables;
   NativeRodataMaterializeSummary Summary =
       runNativeRodataMaterialize(Context.Module, Options);
   if (Context.PrintSummary) {

@@ -167,6 +167,7 @@ struct NativeRodataMaterializeConfig {
   bool Enable = true;
   bool MaterializeStrings = true;
   bool MaterializeDirectData = true;
+  bool MaterializeVTables = true;
 };
 
 // Recover direct index-based switches from jump-table load switches using the

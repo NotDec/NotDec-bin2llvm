@@ -900,7 +900,8 @@ bool parseRodataMaterializeOptions(const Object &Options, StringRef Path,
                                     NativeStageConfig &Stage,
                                     std::string &Error) {
   if (!checkKeys(Options,
-                 {"enable", "materialize_strings", "materialize_direct_data"},
+                 {"enable", "materialize_strings", "materialize_direct_data",
+                  "materialize_vtables"},
                  Path, Error)) {
     return false;
   }
@@ -909,7 +910,9 @@ bool parseRodataMaterializeOptions(const Object &Options, StringRef Path,
          readBool(Options, "materialize_strings", Rodata.MaterializeStrings,
                   Path, Error) &&
          readBool(Options, "materialize_direct_data",
-                  Rodata.MaterializeDirectData, Path, Error);
+                  Rodata.MaterializeDirectData, Path, Error) &&
+         readBool(Options, "materialize_vtables", Rodata.MaterializeVTables,
+                  Path, Error);
 }
 
 bool parseJumpTableSwitchIndexOptions(const Object &Options, StringRef Path,
@@ -1905,6 +1908,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["enable"] = Rodata.Enable;
     Options["materialize_strings"] = Rodata.MaterializeStrings;
     Options["materialize_direct_data"] = Rodata.MaterializeDirectData;
+    Options["materialize_vtables"] = Rodata.MaterializeVTables;
     break;
   }
   case NativeStageKind::JumpTableSwitchIndex: {

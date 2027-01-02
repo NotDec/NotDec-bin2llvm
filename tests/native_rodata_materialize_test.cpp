@@ -15,12 +15,15 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 
 #include <algorithm>
 #include <cstring>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -100,6 +103,145 @@ ptrToIntGlobal(llvm::Value *value, llvm::StringRef expectedName,
 bool isConstantIntValue(llvm::Value *value, uint64_t expected) {
   auto *integer = llvm::dyn_cast<llvm::ConstantInt>(value);
   return integer != nullptr && integer->getZExtValue() == expected;
+}
+
+bool verifyModuleOk(llvm::Module &module, const std::string &label) {
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  bool ok = expect(!verifyFailed, label + " verify");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool matchesVTableAddressPointGEP(llvm::Value *value,
+                                  llvm::StringRef globalName,
+                                  uint64_t expectedIndex,
+                                  uint64_t expectedWords) {
+  auto *gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(value);
+  if (gep == nullptr || !gep->isInBounds() || gep->getNumIndices() != 3) {
+    return false;
+  }
+  auto *global =
+      llvm::dyn_cast<llvm::GlobalVariable>(gep->getPointerOperand());
+  if (global == nullptr || global->getName() != globalName) {
+    return false;
+  }
+  auto *structTy =
+      llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType());
+  if (structTy == nullptr || structTy->getNumElements() != 1) {
+    return false;
+  }
+  auto *arrayTy =
+      llvm::dyn_cast<llvm::ArrayType>(structTy->getElementType(0));
+  if (arrayTy == nullptr || !arrayTy->getElementType()->isPointerTy() ||
+      arrayTy->getNumElements() != expectedWords) {
+    return false;
+  }
+  for (unsigned index : {0u, 1u}) {
+    auto *indexValue =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(index + 1));
+    if (indexValue == nullptr || indexValue->getZExtValue() != 0) {
+      return false;
+    }
+  }
+  auto *elementIndex =
+      llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(3));
+  return elementIndex != nullptr &&
+         elementIndex->getZExtValue() == expectedIndex;
+}
+
+bool isPtrToIntVTableAddressPoint(llvm::Value *value,
+                                  llvm::StringRef globalName,
+                                  uint64_t expectedIndex,
+                                  uint64_t expectedWords,
+                                  unsigned expectedBits) {
+  auto *expression = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value);
+  if (expression == nullptr ||
+      expression->getOpcode() != llvm::Instruction::PtrToInt ||
+      !expression->getType()->isIntegerTy(expectedBits)) {
+    return false;
+  }
+  return matchesVTableAddressPointGEP(expression->getOperand(0), globalName,
+                                      expectedIndex, expectedWords);
+}
+
+llvm::ConstantArray *getVTableWords(llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return nullptr;
+  }
+  auto *initializer =
+      llvm::dyn_cast<llvm::ConstantStruct>(global->getInitializer());
+  if (initializer == nullptr || initializer->getNumOperands() != 1) {
+    return nullptr;
+  }
+  return llvm::dyn_cast<llvm::ConstantArray>(initializer->getOperand(0));
+}
+
+bool isIntToPtrWord(llvm::Constant *value, int64_t expected,
+                    unsigned expectedBits = 64) {
+  auto *expression = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value);
+  if (expression == nullptr ||
+      expression->getOpcode() != llvm::Instruction::IntToPtr) {
+    return false;
+  }
+  auto *integer =
+      llvm::dyn_cast<llvm::ConstantInt>(expression->getOperand(0));
+  return integer != nullptr && integer->getBitWidth() == expectedBits &&
+         integer->getSExtValue() == expected &&
+         expression->getType()->isPointerTy();
+}
+
+CxxVTableSlotEntry makeVTableSlot(CxxVTableSlotTargetKind kind,
+                                  uint64_t targetAddress = 0,
+                                  std::string targetName = {}) {
+  CxxVTableSlotEntry slot;
+  slot.TargetKind = kind;
+  slot.TargetAddress = targetAddress;
+  slot.TargetName = std::move(targetName);
+  slot.IsPureVirtual = kind == CxxVTableSlotTargetKind::PureVirtual;
+  slot.IsExternal = kind == CxxVTableSlotTargetKind::ExternalFunction ||
+                    kind == CxxVTableSlotTargetKind::PltStub;
+  return slot;
+}
+
+CxxVTableSubTableEntry makeVTableSubTable(
+    uint64_t groupStart, uint64_t headerAddress,
+    std::vector<int64_t> leading, int64_t offsetToTop,
+    uint64_t typeInfoAddress, std::string typeInfoSymbol, bool hasRtti,
+    std::vector<CxxVTableSlotEntry> slots, uint64_t pointerSize = 8) {
+  const uint64_t PtrSize = pointerSize;
+  CxxVTableSubTableEntry subTable;
+  subTable.HeaderAddress = headerAddress;
+  subTable.GroupStartAddress =
+      headerAddress - leading.size() * PtrSize;
+  subTable.AddressPoint = headerAddress + 2 * PtrSize;
+  subTable.HeaderWordIndex = (headerAddress - groupStart) / PtrSize;
+  subTable.AddressPointWordIndex =
+      (subTable.AddressPoint - groupStart) / PtrSize;
+  subTable.OffsetToTop = offsetToTop;
+  subTable.TypeInfoAddress = typeInfoAddress;
+  subTable.TypeInfoSymbol = std::move(typeInfoSymbol);
+  subTable.HasRtti = hasRtti;
+  subTable.LeadingOffsetWords = std::move(leading);
+  for (size_t index = 0; index < slots.size(); ++index) {
+    slots[index].Index = static_cast<uint32_t>(index);
+  }
+  subTable.Slots = std::move(slots);
+  return subTable;
+}
+
+void addVTableGroup(NativeAddressResolver &resolver, uint64_t headerAddress,
+                    uint64_t totalWordCount,
+                    std::vector<CxxVTableSubTableEntry> subTables) {
+  CxxVTableGroupEntry group;
+  group.HeaderAddress = headerAddress;
+  group.TotalWordCount = totalWordCount;
+  group.SubTables = std::move(subTables);
+  resolver.addCxxVTableGroup(std::move(group));
 }
 
 bool checkStringGlobal(llvm::Module &module, llvm::StringRef name,
@@ -1798,7 +1940,8 @@ bool testPipelineIntegration() {
                    "default rodata stage name");
       ok &= expect(stage.RodataMaterialize.Enable &&
                        stage.RodataMaterialize.MaterializeStrings &&
-                       stage.RodataMaterialize.MaterializeDirectData,
+                       stage.RodataMaterialize.MaterializeDirectData &&
+                       stage.RodataMaterialize.MaterializeVTables,
                    "default rodata stage options enabled");
     } else if (stage.Kind == NativeStageKind::FinalCleanup) {
       finalCleanupIndex = index;
@@ -1825,8 +1968,37 @@ bool testPipelineIntegration() {
     ok &= expect(!parsed->Pipeline[0].RodataMaterialize.Enable &&
                      parsed->Pipeline[0].RodataMaterialize.MaterializeStrings &&
                      !parsed->Pipeline[0].RodataMaterialize
-                          .MaterializeDirectData,
+                          .MaterializeDirectData &&
+                     parsed->Pipeline[0].RodataMaterialize.MaterializeVTables,
                  "parsed rodata-materialize options");
+  }
+  std::string vtablesDisabledError;
+  auto vtablesDisabled = parseNativeConfig(
+      R"({"schema_version": 1, "pipeline": [{"stage": "rodata-materialize", "options": {"materialize_vtables": false}}]})",
+      "/tmp/rodata-vtables-disabled.json", NativePipelineInput::Binary,
+      vtablesDisabledError);
+  ok &= expect(vtablesDisabled.has_value() &&
+                   !vtablesDisabled->Pipeline[0]
+                        .RodataMaterialize.MaterializeVTables,
+               "materialize_vtables=false parses: " +
+                   vtablesDisabledError);
+  if (vtablesDisabled.has_value()) {
+    std::string serialized;
+    llvm::raw_string_ostream serializedStream(serialized);
+    printNativeConfig(*vtablesDisabled, serializedStream);
+    serializedStream.flush();
+    std::string roundtripError;
+    auto roundtripped = parseNativeConfig(
+        serialized, "/tmp/rodata-vtables-roundtrip.json",
+        NativePipelineInput::Binary, roundtripError);
+    ok &= expect(serialized.find("\"materialize_vtables\"") !=
+                     std::string::npos,
+                 "materialize_vtables serialized");
+    ok &= expect(roundtripped.has_value() &&
+                     !roundtripped->Pipeline[0]
+                          .RodataMaterialize.MaterializeVTables,
+                 "materialize_vtables=false roundtrips: " +
+                     roundtripError);
   }
 
   // End-to-end stage wiring through NativePipelineContext::AddressResolver.
@@ -1869,6 +2041,69 @@ bool testPipelineIntegration() {
                    ptrToIntGlobal(call->getArgOperand(0), ".str.5000", 64) !=
                        nullptr,
                "pipeline stage rewrites call argument");
+
+  // Pipeline stage forwards MaterializeVTables from the stage config.
+  NativeAddressResolver vtableResolver;
+  vtableResolver.setPointerByteSize(8);
+  addVTableGroup(
+      vtableResolver, 0x7000, 3,
+      {makeVTableSubTable(0x7000, 0x7000, {}, 0, 0, "", false, {})});
+  llvm::LLVMContext vtableContext;
+  auto buildVTableModule = [&](const char *name, llvm::StoreInst *&store) {
+    auto vtableModule = std::make_unique<llvm::Module>(name, vtableContext);
+    vtableModule->setDataLayout("e-p:64:64");
+    llvm::Type *i64 = llvm::Type::getInt64Ty(vtableContext);
+    llvm::Type *ptrTy = llvm::PointerType::get(vtableContext, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(vtableContext);
+    llvm::Function *vtableFunction = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptrTy}, false),
+        llvm::GlobalValue::InternalLinkage, "pipeline_vtable_fn",
+        *vtableModule);
+    llvm::IRBuilder<> vtableBuilder(llvm::BasicBlock::Create(
+        vtableContext, "entry", vtableFunction));
+    store = vtableBuilder.CreateStore(llvm::ConstantInt::get(i64, 0x7010),
+                                      vtableFunction->getArg(0));
+    vtableBuilder.CreateRetVoid();
+    return vtableModule;
+  };
+  auto runVTablePipeline = [&](llvm::Module &vtableModule,
+                               bool materializeVTables,
+                               llvm::StoreInst *store) {
+    NativeConfig vtableConfig;
+    NativeStageConfig vtableStage;
+    vtableStage.Kind = NativeStageKind::RodataMaterialize;
+    vtableStage.Name = "rodata-materialize";
+    vtableStage.RodataMaterialize.MaterializeVTables = materializeVTables;
+    vtableConfig.Pipeline.push_back(vtableStage);
+    NativePipelineContext vtablePipelineContext{vtableModule, vtableConfig};
+    vtablePipelineContext.AddressResolver = &vtableResolver;
+    std::string vtablePipelineError;
+    ok &= expect(runNativePipeline(vtablePipelineContext,
+                                   vtablePipelineError),
+                 "pipeline runs vtable rodata stage");
+    if (materializeVTables) {
+      ok &= expect(vtableModule.getNamedGlobal("notdec.vtable.7000") !=
+                       nullptr &&
+                       isPtrToIntVTableAddressPoint(
+                           store->getValueOperand(), "notdec.vtable.7000", 2,
+                           3, 64),
+                   "pipeline stage materializes vtable by default");
+    } else {
+      ok &= expect(vtableModule.getNamedGlobal("notdec.vtable.7000") ==
+                       nullptr &&
+                       isConstantIntValue(store->getValueOperand(), 0x7010),
+                   "pipeline stage honors materialize_vtables=false");
+    }
+    ok &= verifyModuleOk(vtableModule, "pipeline vtable module");
+  };
+  llvm::StoreInst *enabledStore = nullptr;
+  auto enabledVTableModule =
+      buildVTableModule("pipeline-vtable-on", enabledStore);
+  runVTablePipeline(*enabledVTableModule, true, enabledStore);
+  llvm::StoreInst *disabledStore = nullptr;
+  auto disabledVTableModule =
+      buildVTableModule("pipeline-vtable-off", disabledStore);
+  runVTablePipeline(*disabledVTableModule, false, disabledStore);
   return ok;
 }
 
@@ -2370,6 +2605,1727 @@ bool testSharedConstantExprMultipleUsesDeterministic() {
   return ok;
 }
 
+bool testVTableSingleInheritancePrimary() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-single-primary", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  constexpr uint64_t kHeader = 0x7000;
+  addVTableGroup(
+      resolver, kHeader, 4,
+      {makeVTableSubTable(
+          kHeader, kHeader, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1000,
+                          "FUN_1"),
+           makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1010,
+                          "FUN_2")})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "single primary vtable group stored");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  for (const char *name : {"FUN_1", "FUN_2"}) {
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateRetVoid();
+  }
+  llvm::Function *primary = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "primary", module);
+  primary->getArg(0)->setName("this");
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", primary));
+  llvm::StoreInst *store = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x7010), primary->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "single primary creates one vtable global");
+  ok &= expect(summary.VTableAddressPointsRewritten == 1,
+               "single primary rewrites one address point");
+
+  llvm::GlobalVariable *global =
+      module.getNamedGlobal("notdec.vtable.7000");
+  ok &= expect(global != nullptr, "notdec.vtable.7000 exists");
+  if (global != nullptr) {
+    ok &= expect(global->isConstant(), "vtable global is constant");
+    ok &= expect(global->hasInternalLinkage(),
+                 "vtable global is internal linkage");
+    ok &= expect(global->getAlign() == llvm::Align(8),
+                 "vtable global alignment is pointer size");
+    auto *structTy =
+        llvm::dyn_cast<llvm::StructType>(global->getValueType());
+    ok &= expect(structTy != nullptr && structTy->getNumElements() == 1,
+                 "vtable global type is a single-element struct");
+    if (structTy != nullptr && structTy->getNumElements() == 1) {
+      auto *arrayTy =
+          llvm::dyn_cast<llvm::ArrayType>(structTy->getElementType(0));
+      ok &= expect(arrayTy != nullptr &&
+                       arrayTy->getElementType()->isPointerTy() &&
+                       arrayTy->getNumElements() == 4,
+                   "vtable global type is { [4 x ptr] }");
+    }
+    llvm::ConstantArray *words = getVTableWords(global);
+    ok &= expect(words != nullptr && words->getNumOperands() == 4,
+                 "vtable initializer has 4 words");
+    if (words != nullptr && words->getNumOperands() == 4) {
+      ok &= expect(
+          llvm::isa<llvm::ConstantPointerNull>(words->getOperand(0)),
+          "offset-to-top zero is null");
+      ok &= expect(
+          llvm::isa<llvm::ConstantPointerNull>(words->getOperand(1)),
+          "typeinfo absent is null");
+      ok &= expect(words->getOperand(2) == module.getFunction("FUN_1"),
+                   "slot 0 points to FUN_1");
+      ok &= expect(words->getOperand(3) == module.getFunction("FUN_2"),
+                   "slot 1 points to FUN_2");
+    }
+  }
+  ok &= expect(isPtrToIntVTableAddressPoint(store->getValueOperand(),
+                                            "notdec.vtable.7000", 2, 4, 64),
+               "store promoted to ptrtoint address point GEP");
+
+  std::string ir;
+  llvm::raw_string_ostream irStream(ir);
+  module.print(irStream, nullptr);
+  irStream.flush();
+  const std::string expectedStore =
+      "store i64 ptrtoint (ptr getelementptr inbounds ({ [4 x ptr] }, ptr "
+      "@notdec.vtable.7000, i32 0, i32 0, i64 2) to i64), ptr %this";
+  ok &= expect(ir.find(expectedStore) != std::string::npos,
+               "emitted store matches Itanium vtable address point form");
+  ok &= verifyModuleOk(module, "single primary vtable module");
+  return ok;
+}
+
+bool testVTableMultipleInheritanceSameGroup() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-multiple-inheritance", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  constexpr uint64_t kHeader = 0x8000;
+  addVTableGroup(
+      resolver, kHeader, 7,
+      {makeVTableSubTable(
+           kHeader, 0x8000, {}, 0, 0, "", false,
+           {makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1000,
+                           "FUN_A"),
+            makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1010,
+                           "FUN_B")}),
+       makeVTableSubTable(
+           kHeader, 0x8020, {}, -16, 0, "", false,
+           {makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1020,
+                           "FUN_C")})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "multi-inheritance vtable group stored as one group");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  for (const char *name : {"FUN_A", "FUN_B", "FUN_C"}) {
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateRetVoid();
+  }
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "multi", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *primaryStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x8010), function->getArg(0));
+  llvm::StoreInst *secondaryStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x8030), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "primary and secondary share one vtable global");
+  ok &= expect(summary.VTableAddressPointsRewritten == 2,
+               "primary and secondary address points both rewritten");
+  ok &= expect(module.getNamedGlobal("notdec.vtable.8000") != nullptr,
+               "notdec.vtable.8000 exists");
+  ok &= expect(isPtrToIntVTableAddressPoint(primaryStore->getValueOperand(),
+                                            "notdec.vtable.8000", 2, 7, 64),
+               "primary address point uses word index 2");
+  ok &= expect(isPtrToIntVTableAddressPoint(
+                   secondaryStore->getValueOperand(),
+                   "notdec.vtable.8000", 6, 7, 64),
+               "secondary address point uses word index 6");
+  llvm::ConstantArray *words =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.8000"));
+  ok &= expect(words != nullptr && words->getNumOperands() == 7,
+               "multi-inheritance vtable has 7 words");
+  if (words != nullptr && words->getNumOperands() == 7) {
+    ok &= expect(words->getOperand(2) == module.getFunction("FUN_A") &&
+                     words->getOperand(3) == module.getFunction("FUN_B") &&
+                     words->getOperand(6) == module.getFunction("FUN_C"),
+                 "multi-inheritance slots point to primary/secondary funcs");
+    ok &= expect(isIntToPtrWord(words->getOperand(4), -16),
+                 "secondary offset-to-top is inttoptr -16");
+  }
+  ok &= verifyModuleOk(module, "multiple inheritance vtable module");
+  return ok;
+}
+
+bool testVTableLeadingOffsetsRttiAndPureVirtual() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-leading-rtti-pure", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  constexpr uint64_t kHeader = 0x9000;
+  addVTableGroup(
+      resolver, kHeader, 6,
+      {makeVTableSubTable(
+          kHeader, 0x9010, {-8, 16}, 0, 0x9500, "", true,
+          {makeVTableSlot(CxxVTableSlotTargetKind::PureVirtual),
+           makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0,
+                          "ext_vararg_fn")})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "virtual-inheritance vtable group stored");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "leading", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *store = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x9020), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "leading offsets create one vtable global");
+  ok &= expect(summary.VTableAddressPointsRewritten == 1,
+               "leading offsets rewrite one address point");
+  llvm::GlobalVariable *global =
+      module.getNamedGlobal("notdec.vtable.9000");
+  llvm::ConstantArray *words = getVTableWords(global);
+  ok &= expect(words != nullptr && words->getNumOperands() == 6,
+               "virtual-inheritance vtable has 6 words");
+  if (words != nullptr && words->getNumOperands() == 6) {
+    ok &= expect(isIntToPtrWord(words->getOperand(0), -8) &&
+                     isIntToPtrWord(words->getOperand(1), 16),
+                 "leading offset words materialized in order");
+    ok &= expect(
+        llvm::isa<llvm::ConstantPointerNull>(words->getOperand(2)),
+        "zero offset-to-top materialized as null");
+    llvm::GlobalVariable *rtti =
+        module.getNamedGlobal("notdec.rtti.9500");
+    ok &= expect(rtti != nullptr && words->getOperand(3) == rtti,
+                 "anonymous RTTI marker reused in typeinfo slot");
+    if (rtti != nullptr) {
+      auto *rttiArrayTy =
+          llvm::dyn_cast<llvm::ArrayType>(rtti->getValueType());
+      ok &= expect(rtti->isConstant() && rtti->hasInternalLinkage() &&
+                       rttiArrayTy != nullptr &&
+                       rttiArrayTy->getNumElements() == 1 &&
+                       rttiArrayTy->getElementType()->isPointerTy() &&
+                       llvm::isa<llvm::ConstantAggregateZero>(
+                           rtti->getInitializer()),
+                   "RTTI marker is internal constant [1 x ptr] zeroinit");
+    }
+    llvm::Function *pureVirtual =
+        module.getFunction("__cxa_pure_virtual");
+    ok &= expect(pureVirtual != nullptr && pureVirtual->isDeclaration() &&
+                     pureVirtual->getReturnType()->isVoidTy() &&
+                     !pureVirtual->isVarArg() &&
+                     words->getOperand(4) == pureVirtual,
+                 "pure virtual slot declares __cxa_pure_virtual");
+    llvm::Function *external = module.getFunction("ext_vararg_fn");
+    ok &= expect(external != nullptr && external->isDeclaration() &&
+                     external->getReturnType()->isVoidTy() &&
+                     external->isVarArg() &&
+                     words->getOperand(5) == external,
+                 "external vtable slot declares vararg function");
+  }
+  ok &= expect(isPtrToIntVTableAddressPoint(store->getValueOperand(),
+                                            "notdec.vtable.9000", 4, 6, 64),
+               "virtual-inheritance address point uses word index 4");
+  ok &= verifyModuleOk(module, "leading/RTTI/pure virtual vtable module");
+  return ok;
+}
+
+bool testVTableExternalRttiAndConflictFallback() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-external-rtti", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0xa000, 3,
+      {makeVTableSubTable(0xa000, 0xa000, {}, 0, 0xa100, "_ZTI3Foo", true,
+                          {})});
+  addVTableGroup(
+      resolver, 0xb000, 3,
+      {makeVTableSubTable(0xb000, 0xb000, {}, 0, 0xb500, "_ZTI3Bad", true,
+                          {})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 2,
+               "external RTTI vtable groups stored");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *conflict = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, false),
+      llvm::GlobalValue::InternalLinkage, "_ZTI3Bad", module);
+  llvm::IRBuilder<> conflictBuilder(
+      llvm::BasicBlock::Create(context, "entry", conflict));
+  conflictBuilder.CreateRetVoid();
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "rtti_refs", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *firstStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0xa010), function->getArg(0));
+  llvm::StoreInst *secondStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0xb010), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 2,
+               "external RTTI groups create two vtable globals");
+  ok &= expect(summary.VTableAddressPointsRewritten == 2,
+               "external RTTI groups rewrite two address points");
+  ok &= expect(isPtrToIntVTableAddressPoint(firstStore->getValueOperand(),
+                                            "notdec.vtable.a000", 2, 3, 64) &&
+                   isPtrToIntVTableAddressPoint(
+                       secondStore->getValueOperand(),
+                       "notdec.vtable.b000", 2, 3, 64),
+               "external RTTI address points promoted");
+  llvm::ConstantArray *firstWords =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a000"));
+  ok &= expect(firstWords != nullptr &&
+                   firstWords->getNumOperands() == 3,
+               "external RTTI vtable has 3 words");
+  if (firstWords != nullptr && firstWords->getNumOperands() == 3) {
+    llvm::GlobalVariable *typeInfo = module.getNamedGlobal("_ZTI3Foo");
+    ok &= expect(typeInfo != nullptr && typeInfo->isDeclaration() &&
+                     typeInfo->isConstant() &&
+                     typeInfo->hasExternalLinkage() &&
+                     typeInfo->getValueType()->isPointerTy() &&
+                     firstWords->getOperand(1) == typeInfo,
+                 "_ZTI3Foo external constant ptr declaration reused");
+  }
+  llvm::GlobalVariable *fallbackRtti =
+      module.getNamedGlobal("notdec.rtti.b500");
+  llvm::ConstantArray *secondWords =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.b000"));
+  ok &= expect(fallbackRtti != nullptr &&
+                   module.getNamedGlobal("_ZTI3Bad") == nullptr &&
+                   module.getFunction("_ZTI3Bad") != nullptr,
+               "non-global typeinfo symbol conflict avoided");
+  ok &= expect(secondWords != nullptr &&
+                   secondWords->getNumOperands() == 3 &&
+                   secondWords->getOperand(1) == fallbackRtti,
+               "conflicting typeinfo symbol falls back to notdec.rtti marker");
+  ok &= verifyModuleOk(module, "external RTTI/conflict vtable module");
+  return ok;
+}
+
+bool testVTableIntToPtrAndConstantExprReplacement() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-inttoptr", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0xc000, 3,
+      {makeVTableSubTable(
+          0xc000, 0xc000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction,
+                          0x1000, "FUN_D")})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "inttoptr vtable group stored");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *target = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, false),
+      llvm::GlobalValue::InternalLinkage, "FUN_D", module);
+  llvm::IRBuilder<> targetBuilder(
+      llvm::BasicBlock::Create(context, "entry", target));
+  targetBuilder.CreateRetVoid();
+
+  llvm::Function *instructionFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "inttoptr_fn", module);
+  llvm::BasicBlock *instructionEntry =
+      llvm::BasicBlock::Create(context, "entry", instructionFn);
+  llvm::IRBuilder<> instructionBuilder(instructionEntry);
+  auto *pointer = new llvm::IntToPtrInst(
+      llvm::ConstantInt::get(i64, 0xc010), ptrTy, "ap", instructionEntry);
+  llvm::StoreInst *instructionStore =
+      instructionBuilder.CreateStore(pointer, instructionFn->getArg(0));
+  instructionBuilder.CreateRetVoid();
+
+  llvm::Function *expressionFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "constexpr_fn", module);
+  llvm::IRBuilder<> expressionBuilder(
+      llvm::BasicBlock::Create(context, "entry", expressionFn));
+  llvm::Constant *expression = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64, 0xc010), ptrTy);
+  llvm::StoreInst *expressionStore =
+      expressionBuilder.CreateStore(expression, expressionFn->getArg(0));
+  expressionBuilder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "inttoptr vtable creates one global");
+  ok &= expect(summary.IntToPtrRewritten == 1,
+               "inttoptr instruction counted");
+  ok &= expect(summary.ConstantExprIntToPtrRewritten == 1,
+               "constantexpr inttoptr counted");
+  ok &= expect(summary.VTableAddressPointsRewritten == 2,
+               "inttoptr and constantexpr rewrites counted as vtable refs");
+  ok &= expect(matchesVTableAddressPointGEP(
+                   instructionStore->getValueOperand(),
+                   "notdec.vtable.c000", 2, 3),
+               "inttoptr instruction replaced with address point GEP");
+  ok &= expect(matchesVTableAddressPointGEP(
+                   expressionStore->getValueOperand(),
+                   "notdec.vtable.c000", 2, 3),
+               "ConstantExpr inttoptr replaced with address point GEP");
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      ok &= expect(llvm::dyn_cast<llvm::IntToPtrInst>(&instruction) == nullptr,
+                   "no IntToPtrInst remains after vtable replacement");
+    }
+  }
+  ok &= verifyModuleOk(module, "inttoptr vtable module");
+  return ok;
+}
+
+bool testVTableSelectPhiCallArgAndZExtNonNeg() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-operand-rewrites", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0xd000, 3,
+      {makeVTableSubTable(
+          0xd000, 0xd000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "operand rewrite vtable group stored");
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+
+  llvm::Function *selectFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_fn", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selectFn));
+  llvm::SelectInst *select = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(selectFn->getArg(0),
+                           llvm::ConstantInt::get(i64, 0xd010),
+                           selectFn->getArg(1), "addr"));
+  builder.CreateCall(sink, {select});
+  builder.CreateRetVoid();
+
+  llvm::Function *phiFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "phi_fn", module);
+  llvm::BasicBlock *phiEntry =
+      llvm::BasicBlock::Create(context, "entry", phiFn);
+  llvm::BasicBlock *phiLeft =
+      llvm::BasicBlock::Create(context, "left", phiFn);
+  llvm::BasicBlock *phiRight =
+      llvm::BasicBlock::Create(context, "right", phiFn);
+  llvm::BasicBlock *phiJoin =
+      llvm::BasicBlock::Create(context, "join", phiFn);
+  builder.SetInsertPoint(phiEntry);
+  builder.CreateCondBr(phiFn->getArg(0), phiLeft, phiRight);
+  builder.SetInsertPoint(phiLeft);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiRight);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiJoin);
+  llvm::PHINode *phi = builder.CreatePHI(i64, 2, "addr");
+  phi->addIncoming(llvm::ConstantInt::get(i64, 0xd010), phiLeft);
+  phi->addIncoming(phiFn->getArg(1), phiRight);
+  builder.CreateCall(sink, {phi});
+  builder.CreateRetVoid();
+
+  llvm::Function *callFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, false),
+      llvm::GlobalValue::InternalLinkage, "call_fn", module);
+  builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", callFn));
+  llvm::CallInst *call = builder.CreateCall(
+      sink, {llvm::ConstantInt::get(i64, 0xd010)});
+  builder.CreateRetVoid();
+
+  llvm::Function *retFn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, false),
+      llvm::GlobalValue::InternalLinkage, "ret_fn", module);
+  builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", retFn));
+  llvm::ReturnInst *ret = builder.CreateRet(
+      llvm::ConstantInt::get(i64, 0xd010));
+
+  llvm::Function *directNarrowFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, false),
+      llvm::GlobalValue::InternalLinkage, "direct_narrow_fn", module);
+  llvm::BasicBlock *directEntry =
+      llvm::BasicBlock::Create(context, "entry", directNarrowFn);
+  auto *directZext = new llvm::ZExtInst(
+      llvm::ConstantInt::get(i32, 0xd010), i64, "wide", directEntry);
+  directZext->setNonNeg(true);
+  builder.SetInsertPoint(directEntry);
+  builder.CreateCall(sink, {directZext});
+  builder.CreateRetVoid();
+
+  llvm::Function *narrowSelectFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_select_fn", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", narrowSelectFn));
+  llvm::SelectInst *narrowSelect = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(narrowSelectFn->getArg(0),
+                           llvm::ConstantInt::get(i32, 0xd010),
+                           llvm::ConstantInt::get(i32, 0), "narrow_addr"));
+  auto *wideSelect = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(narrowSelect, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sink, {wideSelect});
+  builder.CreateRetVoid();
+
+  llvm::Function *narrowPhiFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i32}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_phi_fn", module);
+  llvm::BasicBlock *narrowPhiEntry =
+      llvm::BasicBlock::Create(context, "entry", narrowPhiFn);
+  llvm::BasicBlock *narrowPhiLeft =
+      llvm::BasicBlock::Create(context, "left", narrowPhiFn);
+  llvm::BasicBlock *narrowPhiRight =
+      llvm::BasicBlock::Create(context, "right", narrowPhiFn);
+  llvm::BasicBlock *narrowPhiJoin =
+      llvm::BasicBlock::Create(context, "join", narrowPhiFn);
+  builder.SetInsertPoint(narrowPhiEntry);
+  builder.CreateCondBr(narrowPhiFn->getArg(0), narrowPhiLeft, narrowPhiRight);
+  builder.SetInsertPoint(narrowPhiLeft);
+  builder.CreateBr(narrowPhiJoin);
+  builder.SetInsertPoint(narrowPhiRight);
+  builder.CreateBr(narrowPhiJoin);
+  builder.SetInsertPoint(narrowPhiJoin);
+  llvm::PHINode *narrowPhi = builder.CreatePHI(i32, 2, "narrow_addr");
+  narrowPhi->addIncoming(llvm::ConstantInt::get(i32, 0xd010), narrowPhiLeft);
+  narrowPhi->addIncoming(narrowPhiFn->getArg(1), narrowPhiRight);
+  auto *widePhi = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(narrowPhi, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sink, {widePhi});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "operand rewrites create one vtable global");
+  ok &= expect(summary.VTableAddressPointsRewritten == 7,
+               "seven vtable operand references rewritten");
+  ok &= expect(isPtrToIntVTableAddressPoint(select->getTrueValue(),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "select arm rewritten to vtable address point");
+  ok &= expect(isPtrToIntVTableAddressPoint(phi->getIncomingValue(0),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "phi incoming rewritten to vtable address point");
+  ok &= expect(isPtrToIntVTableAddressPoint(call->getArgOperand(0),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "call argument rewritten to vtable address point");
+  ok &= expect(isPtrToIntVTableAddressPoint(ret->getReturnValue(),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "return value rewritten to vtable address point");
+  ok &= expect(isPtrToIntVTableAddressPoint(directZext->getOperand(0),
+                                            "notdec.vtable.d000", 2, 3, 32),
+               "narrow zext operand rewritten to vtable address point");
+  ok &= expect(!directZext->hasNonNeg(),
+               "direct narrow zext nneg flag cleared");
+  ok &= expect(isPtrToIntVTableAddressPoint(narrowSelect->getTrueValue(),
+                                            "notdec.vtable.d000", 2, 3, 32),
+               "narrow select arm rewritten to vtable address point");
+  ok &= expect(!wideSelect->hasNonNeg(),
+               "narrow select downstream zext nneg flag cleared");
+  ok &= expect(isPtrToIntVTableAddressPoint(narrowPhi->getIncomingValue(0),
+                                            "notdec.vtable.d000", 2, 3, 32),
+               "narrow phi incoming rewritten to vtable address point");
+  ok &= expect(!widePhi->hasNonNeg(),
+               "narrow phi downstream zext nneg flag cleared");
+  ok &= verifyModuleOk(module, "operand rewrite vtable module");
+  return ok;
+}
+
+bool testVTableMaterializeDisabled() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-disabled", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  std::vector<uint8_t> bytes(0x40, 0);
+  putString(bytes, 0x5000, 0x5000, "disabled vtable string");
+  resolver.addReadOnlyMemorySegment(0x5000, bytes);
+  resolver.addImmutableDataRange(0x5000, bytes.size());
+  addVTableGroup(
+      resolver, 0xe000, 3,
+      {makeVTableSubTable(0xe000, 0xe000, {}, 0, 0, "", false, {})});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "disabled vtable group stored");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "disabled_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *store = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0xe010), function->getArg(0));
+  llvm::StoreInst *stringStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x5000), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  options.MaterializeVTables = false;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 0 &&
+                   summary.VTableAddressPointsRewritten == 0,
+               "disabled vtable materialization reports zero counts");
+  ok &= expect(module.getNamedGlobal("notdec.vtable.e000") == nullptr,
+               "disabled vtable materialization creates no global");
+  ok &= expect(isConstantIntValue(store->getValueOperand(), 0xe010),
+               "disabled vtable store stays constant int");
+  ok &= expect(checkStringGlobal(module, ".str.5000",
+                                 "disabled vtable string") &&
+                   ptrToIntGlobal(stringStore->getValueOperand(),
+                                  ".str.5000", 64) != nullptr,
+               "string materialization still applies when vtables are disabled");
+  ok &= verifyModuleOk(module, "disabled vtable module");
+  return ok;
+}
+
+bool testVTableInvalidGroupsFailClosed() {
+  bool ok = true;
+  auto checkRejected = [&](CxxVTableGroupEntry group,
+                           const std::string &label) {
+    NativeAddressResolver resolver;
+    resolver.setPointerByteSize(8);
+    resolver.addCxxVTableGroup(std::move(group));
+    ok &= expect(resolver.cxxVTableGroups().size() == 1,
+                 label + " group stored");
+    if (resolver.cxxVTableGroups().empty()) {
+      return;
+    }
+    llvm::LLVMContext context;
+    llvm::Module module("vtable-rejected-" + label, context);
+    module.setDataLayout("e-p:64:64");
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptrTy}, false),
+        llvm::GlobalValue::InternalLinkage, "rejected_fn", module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::StoreInst *store = builder.CreateStore(
+        llvm::ConstantInt::get(i64, 0x7010), function->getArg(0));
+    builder.CreateRetVoid();
+
+    NativeRodataMaterializeOptions options;
+    options.Resolver = &resolver;
+    NativeRodataMaterializeSummary summary =
+        runNativeRodataMaterialize(module, options);
+    ok &= expect(summary.VTableGlobalsCreated == 0 &&
+                     summary.VTableAddressPointsRewritten == 0,
+                 label + " reports zero vtable materialization");
+    ok &= expect(module.getNamedGlobal("notdec.vtable.7000") == nullptr,
+                 label + " creates no vtable global");
+    ok &= expect(isConstantIntValue(store->getValueOperand(), 0x7010),
+                 label + " leaves store constant untouched");
+    ok &= verifyModuleOk(module, label + " vtable module");
+  };
+
+  auto makeGroup = [](uint64_t totalWordCount,
+                      std::vector<CxxVTableSubTableEntry> subTables) {
+    CxxVTableGroupEntry group;
+    group.HeaderAddress = 0x7000;
+    group.TotalWordCount = totalWordCount;
+    group.SubTables = std::move(subTables);
+    return group;
+  };
+
+  checkRejected(makeGroup(0, {makeVTableSubTable(
+                                 0x7000, 0x7000, {}, 0, 0, "", false, {})}),
+                "zero total word count");
+  checkRejected(makeGroup(5000, {makeVTableSubTable(
+                                     0x7000, 0x7000, {}, 0, 0, "", false, {})}),
+                "total word count over 4096");
+  checkRejected(makeGroup(2, {makeVTableSubTable(
+                                 0x7000, 0x7000, {}, 0, 0, "", false, {})}),
+                "address point word index out of range");
+  CxxVTableSubTableEntry badSlotSubTable = makeVTableSubTable(
+      0x7000, 0x7000, {}, 0, 0, "", false,
+      {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)});
+  badSlotSubTable.Slots[0].Index = 5;
+  checkRejected(makeGroup(4, {std::move(badSlotSubTable)}),
+                "slot word index out of range");
+  return ok;
+}
+
+bool testVTablePrintableBytesPriority() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-printable-priority", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  constexpr uint64_t DataStart = 0x7000;
+  std::vector<uint8_t> bytes(0x40, 0);
+  putString(bytes, DataStart, 0x7000, "HDR");
+  const uint8_t printableAddressPoint[8] = {0x41, 0x41, 0x41, 0,
+                                            0,    0,    0,    0};
+  putBytes(bytes, DataStart, 0x7010,
+           llvm::ArrayRef<uint8_t>(printableAddressPoint, 8));
+  resolver.addReadOnlyMemorySegment(DataStart, bytes);
+  resolver.addImmutableDataRange(DataStart, bytes.size());
+  addVTableGroup(
+      resolver, 0x7000, 4,
+      {makeVTableSubTable(
+          0x7000, 0x7000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x414141),
+           makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x424242)})});
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkPtr = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_ptr", module);
+  llvm::IRBuilder<> builder(context);
+
+  llvm::Function *storeApFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "store_ap", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", storeApFn));
+  llvm::StoreInst *apStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x7010), storeApFn->getArg(0));
+  builder.CreateRetVoid();
+
+  llvm::Function *storeHeaderFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "store_header", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", storeHeaderFn));
+  llvm::StoreInst *headerStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x7000), storeHeaderFn->getArg(0));
+  builder.CreateRetVoid();
+
+  llvm::Function *intToPtrApFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "inttoptr_ap", module);
+  llvm::BasicBlock *intToPtrApEntry =
+      llvm::BasicBlock::Create(context, "entry", intToPtrApFn);
+  auto *intToPtrAp = new llvm::IntToPtrInst(
+      llvm::ConstantInt::get(i64, 0x7010), ptrTy, "ap", intToPtrApEntry);
+  builder.SetInsertPoint(intToPtrApEntry);
+  builder.CreateCall(sinkPtr, {intToPtrAp});
+  builder.CreateRetVoid();
+
+  llvm::Function *intToPtrHeaderFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "inttoptr_header", module);
+  llvm::BasicBlock *intToPtrHeaderEntry =
+      llvm::BasicBlock::Create(context, "entry", intToPtrHeaderFn);
+  auto *intToPtrHeader = new llvm::IntToPtrInst(
+      llvm::ConstantInt::get(i64, 0x7000), ptrTy, "hdr", intToPtrHeaderEntry);
+  builder.SetInsertPoint(intToPtrHeaderEntry);
+  builder.CreateCall(sinkPtr, {intToPtrHeader});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "printable vtable bytes still create one vtable global");
+  ok &= expect(summary.VTableAddressPointsRewritten == 2,
+               "store and inttoptr address points prefer vtable");
+  ok &= expect(summary.IntToPtrRewritten == 1,
+               "only the address point inttoptr is rewritten");
+  ok &= expect(summary.StringGlobalsCreated == 0 &&
+                   summary.DataGlobalsCreated == 0,
+               "vtable bytes are never materialized as string/data");
+  ok &= expect(module.getNamedGlobal(".str.7010") == nullptr &&
+                   module.getNamedGlobal(".str.7000") == nullptr &&
+                   module.getNamedGlobal("__notdec_rodata_7010") == nullptr &&
+                   module.getNamedGlobal("__notdec_rodata_7000") == nullptr,
+               "no competing string/data globals for vtable addresses");
+  ok &= expect(isPtrToIntVTableAddressPoint(apStore->getValueOperand(),
+                                            "notdec.vtable.7000", 2, 4, 64),
+               "store i64 address point is a vtable GEP despite printable bytes");
+  ok &= expect(isConstantIntValue(headerStore->getValueOperand(), 0x7000),
+               "non-address-point vtable header store stays constant");
+  llvm::CallInst *apCall = findCall(intToPtrApFn, "sink_ptr");
+  ok &= expect(apCall != nullptr &&
+                   matchesVTableAddressPointGEP(apCall->getArgOperand(0),
+                                                "notdec.vtable.7000", 2, 4),
+               "inttoptr address point prefers vtable GEP");
+  llvm::CallInst *headerCall = findCall(intToPtrHeaderFn, "sink_ptr");
+  ok &= expect(headerCall != nullptr &&
+                   llvm::isa<llvm::IntToPtrInst>(
+                       headerCall->getArgOperand(0)),
+               "inttoptr vtable header is not materialized as string/data");
+  ok &= verifyModuleOk(module, "printable vtable priority module");
+  return ok;
+}
+
+bool testVTable64BitSelectPhiAddressContext() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-select-phi-context", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0xd000, 3,
+      {makeVTableSubTable(
+          0xd000, 0xd000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)})});
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::Function *sinkPtr = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_ptr", module);
+  llvm::IRBuilder<> builder(context);
+
+  // Negative 64-bit selects and PHIs feeding add/sub/icmp must stay numeric.
+  llvm::Function *selAddFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_add", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selAddFn));
+  llvm::SelectInst *selAdd = llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+      selAddFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+      selAddFn->getArg(1), "sel"));
+  builder.CreateCall(
+      sinkI64,
+      {builder.CreateAdd(selAdd, llvm::ConstantInt::get(i64, 8), "sum")});
+  builder.CreateRetVoid();
+
+  llvm::Function *selSubFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_sub", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selSubFn));
+  llvm::SelectInst *selSub = llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+      selSubFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+      selSubFn->getArg(1), "sel"));
+  builder.CreateCall(
+      sinkI64,
+      {builder.CreateSub(selSub, llvm::ConstantInt::get(i64, 8), "diff")});
+  builder.CreateRetVoid();
+
+  llvm::Function *selCmpFn = llvm::Function::Create(
+      llvm::FunctionType::get(i1, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_cmp", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selCmpFn));
+  llvm::SelectInst *selCmp = llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+      selCmpFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+      selCmpFn->getArg(1), "sel"));
+  builder.CreateRet(
+      builder.CreateICmpEQ(selCmp, llvm::ConstantInt::get(i64, 0), "cmp"));
+
+  auto createNegativePhi = [&](const char *name,
+                               int operation) -> llvm::PHINode * {
+    llvm::Function *fn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {i1, i64}, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", fn);
+    llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", fn);
+    llvm::BasicBlock *right = llvm::BasicBlock::Create(context, "right", fn);
+    llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", fn);
+    builder.SetInsertPoint(entry);
+    builder.CreateCondBr(fn->getArg(0), left, right);
+    builder.SetInsertPoint(left);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(right);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    llvm::PHINode *phi = builder.CreatePHI(i64, 2, "phi");
+    phi->addIncoming(llvm::ConstantInt::get(i64, 0xd010), left);
+    phi->addIncoming(fn->getArg(1), right);
+    llvm::Value *result = nullptr;
+    if (operation == 0) {
+      result = builder.CreateAdd(phi, llvm::ConstantInt::get(i64, 8), "sum");
+    } else if (operation == 1) {
+      result = builder.CreateSub(phi, llvm::ConstantInt::get(i64, 8), "diff");
+    } else {
+      llvm::Value *cmp =
+          builder.CreateICmpEQ(phi, llvm::ConstantInt::get(i64, 0), "cmp");
+      result = builder.CreateZExt(cmp, i64, "cmp.wide");
+    }
+    builder.CreateCall(sinkI64, {result});
+    builder.CreateRetVoid();
+    return phi;
+  };
+  llvm::PHINode *phiAdd = createNegativePhi("phi_add", 0);
+  llvm::PHINode *phiSub = createNegativePhi("phi_sub", 1);
+  llvm::PHINode *phiCmp = createNegativePhi("phi_cmp", 2);
+
+  llvm::Function *narrowCmpFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i32}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_select_add", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", narrowCmpFn));
+  llvm::SelectInst *narrowAddSel =
+      llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+          narrowCmpFn->getArg(0), llvm::ConstantInt::get(i32, 0xd010),
+          narrowCmpFn->getArg(1), "narrow.sel"));
+  llvm::Value *narrowSum =
+      builder.CreateAdd(narrowAddSel, llvm::ConstantInt::get(i32, 1), "sum");
+  builder.CreateCall(
+      sinkI64, {builder.CreateZExt(narrowSum, i64, "sum.wide")});
+  builder.CreateRetVoid();
+
+  // Positive 64-bit selects and PHIs flowing to store/call/ret/inttoptr.
+  llvm::Function *selStoreFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64, ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "select_store", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selStoreFn));
+  llvm::SelectInst *selStore =
+      llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+          selStoreFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+          selStoreFn->getArg(1), "sel"));
+  builder.CreateStore(selStore, selStoreFn->getArg(2));
+  builder.CreateRetVoid();
+
+  llvm::Function *selRetFn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_ret", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selRetFn));
+  llvm::SelectInst *selRet =
+      llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+          selRetFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+          selRetFn->getArg(1), "sel"));
+  builder.CreateRet(selRet);
+
+  llvm::Function *selIntToPtrFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "select_inttoptr", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selIntToPtrFn));
+  llvm::SelectInst *selIntToPtr =
+      llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+          selIntToPtrFn->getArg(0), llvm::ConstantInt::get(i64, 0xd010),
+          selIntToPtrFn->getArg(1), "sel"));
+  builder.CreateCall(
+      sinkPtr,
+      {builder.CreateIntToPtr(selIntToPtr, ptrTy, "sel.ptr")});
+  builder.CreateRetVoid();
+
+  llvm::Function *phiCallFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "phi_call", module);
+  llvm::BasicBlock *phiCallEntry =
+      llvm::BasicBlock::Create(context, "entry", phiCallFn);
+  llvm::BasicBlock *phiCallLeft =
+      llvm::BasicBlock::Create(context, "left", phiCallFn);
+  llvm::BasicBlock *phiCallRight =
+      llvm::BasicBlock::Create(context, "right", phiCallFn);
+  llvm::BasicBlock *phiCallJoin =
+      llvm::BasicBlock::Create(context, "join", phiCallFn);
+  builder.SetInsertPoint(phiCallEntry);
+  builder.CreateCondBr(phiCallFn->getArg(0), phiCallLeft, phiCallRight);
+  builder.SetInsertPoint(phiCallLeft);
+  builder.CreateBr(phiCallJoin);
+  builder.SetInsertPoint(phiCallRight);
+  builder.CreateBr(phiCallJoin);
+  builder.SetInsertPoint(phiCallJoin);
+  llvm::PHINode *phiCall = builder.CreatePHI(i64, 2, "phi");
+  phiCall->addIncoming(llvm::ConstantInt::get(i64, 0xd010), phiCallLeft);
+  phiCall->addIncoming(phiCallFn->getArg(1), phiCallRight);
+  builder.CreateCall(sinkI64, {phiCall});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "select/phi address context test creates one vtable");
+  ok &= expect(summary.VTableAddressPointsRewritten == 4,
+               "only address-context select/phi constants are rewritten");
+  ok &= expect(isConstantIntValue(selAdd->getTrueValue(), 0xd010) &&
+                   isConstantIntValue(selSub->getTrueValue(), 0xd010) &&
+                   isConstantIntValue(selCmp->getTrueValue(), 0xd010),
+               "64-bit select arms flowing into add/sub/icmp stay constant");
+  ok &= expect(isConstantIntValue(phiAdd->getIncomingValue(0), 0xd010) &&
+                   isConstantIntValue(phiSub->getIncomingValue(0), 0xd010) &&
+                   isConstantIntValue(phiCmp->getIncomingValue(0), 0xd010),
+               "64-bit phi incoming values flowing into add/sub/icmp stay constant");
+  ok &= expect(isConstantIntValue(narrowAddSel->getTrueValue(), 0xd010),
+               "narrow select flowing into add stays constant");
+  ok &= expect(isPtrToIntVTableAddressPoint(selStore->getTrueValue(),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "select store value rewritten");
+  ok &= expect(isPtrToIntVTableAddressPoint(selRet->getTrueValue(),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "select return value rewritten");
+  ok &= expect(isPtrToIntVTableAddressPoint(selIntToPtr->getTrueValue(),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "select inttoptr operand rewritten");
+  ok &= expect(isPtrToIntVTableAddressPoint(phiCall->getIncomingValue(0),
+                                            "notdec.vtable.d000", 2, 3, 64),
+               "phi call argument rewritten");
+  ok &= expect(module.getNamedGlobal(".str.d010") == nullptr,
+               "select/phi negative cases create no string global");
+  ok &= verifyModuleOk(module, "select/phi address context module");
+  return ok;
+}
+
+bool testVTableSlotConflictNoNullAndInternalFailClosed() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("vtable-slot-conflicts", context);
+    module.setDataLayout("e-p:64:64");
+    NativeAddressResolver resolver;
+    resolver.setPointerByteSize(8);
+    auto addConflictGlobal = [&](llvm::StringRef name) {
+      return new llvm::GlobalVariable(
+          module, llvm::Type::getInt8Ty(context), /*isConstant=*/true,
+          llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), 0), name);
+    };
+    llvm::GlobalVariable *pureDefault =
+        addConflictGlobal("__cxa_pure_virtual");
+    llvm::GlobalVariable *pureZero =
+        addConflictGlobal("pure_conflict_zero");
+    addConflictGlobal("ext_conflict_addr");
+    llvm::GlobalVariable *extZero = addConflictGlobal("ext_conflict_zero");
+    llvm::GlobalVariable *pltZero = addConflictGlobal("plt_conflict_zero");
+    addVTableGroup(
+        resolver, 0x7000, 9,
+        {makeVTableSubTable(
+            0x7000, 0x7000, {}, 0, 0, "", false,
+            {makeVTableSlot(CxxVTableSlotTargetKind::PureVirtual, 0x1111),
+             makeVTableSlot(CxxVTableSlotTargetKind::PureVirtual, 0,
+                            "pure_conflict_zero"),
+             makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0x2222,
+                            "ext_conflict_addr"),
+             makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0,
+                            "ext_conflict_zero"),
+             makeVTableSlot(CxxVTableSlotTargetKind::PltStub, 0,
+                            "plt_conflict_zero"),
+             makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x3333,
+                            "missing_with_addr"),
+             makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0,
+                            "")})});
+
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptrTy}, false),
+        llvm::GlobalValue::InternalLinkage, "conflict_fn", module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateStore(llvm::ConstantInt::get(i64, 0x7010),
+                        function->getArg(0));
+    builder.CreateRetVoid();
+
+    NativeRodataMaterializeOptions options;
+    options.Resolver = &resolver;
+    NativeRodataMaterializeSummary summary =
+        runNativeRodataMaterialize(module, options);
+    ok &= expect(summary.VTableGlobalsCreated == 1,
+                 "slot conflict group creates one vtable global");
+    ok &= expect(summary.VTableAddressPointsRewritten == 1,
+                 "slot conflict group rewrites address point");
+    llvm::ConstantArray *words =
+        getVTableWords(module.getNamedGlobal("notdec.vtable.7000"));
+    ok &= expect(words != nullptr && words->getNumOperands() == 9,
+                 "slot conflict vtable has 9 words");
+    if (words != nullptr && words->getNumOperands() == 9) {
+      ok &= expect(
+          !llvm::isa<llvm::ConstantPointerNull>(words->getOperand(2)) &&
+              isIntToPtrWord(words->getOperand(2), 0x1111),
+          "pure virtual conflict with address falls back to address");
+      ok &= expect(words->getOperand(3) == pureZero,
+                   "pure virtual zero-address conflict uses existing global");
+      ok &= expect(isIntToPtrWord(words->getOperand(4), 0x2222),
+                   "external conflict with address falls back to address");
+      ok &= expect(words->getOperand(5) == extZero,
+                   "external zero-address conflict uses existing global");
+      ok &= expect(words->getOperand(6) == pltZero,
+                   "plt stub zero-address conflict uses existing global");
+      ok &= expect(isIntToPtrWord(words->getOperand(7), 0x3333),
+                   "missing internal function with address uses address");
+      ok &= expect(
+          !llvm::isa<llvm::ConstantPointerNull>(words->getOperand(8)) &&
+              llvm::isa<llvm::Function>(words->getOperand(8)),
+          "empty external zero-address slot gets unique declaration");
+    }
+    ok &= expect(module.getFunction("__cxa_pure_virtual") == nullptr &&
+                     module.getNamedGlobal("__cxa_pure_virtual") ==
+                         pureDefault &&
+                     module.getNamedGlobal("pure_conflict_zero") == pureZero &&
+                     module.getNamedGlobal("ext_conflict_zero") == extZero &&
+                     module.getNamedGlobal("plt_conflict_zero") == pltZero,
+                 "conflicting globals are preserved and no null slot was written");
+    ok &= verifyModuleOk(module, "slot conflict vtable module");
+  }
+  {
+    NativeAddressResolver resolver;
+    resolver.setPointerByteSize(8);
+    addVTableGroup(
+        resolver, 0x8000, 4,
+        {makeVTableSubTable(
+            0x8000, 0x8000, {}, 0, 0x8500, "rtti_should_not_exist", true,
+            {makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0x4444,
+                            "ext_should_not_exist"),
+             makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0,
+                            "MISSING_INTERNAL")})});
+    llvm::LLVMContext context;
+    llvm::Module module("vtable-internal-missing", context);
+    module.setDataLayout("e-p:64:64");
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptrTy}, false),
+        llvm::GlobalValue::InternalLinkage, "rejected_fn", module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::StoreInst *store = builder.CreateStore(
+        llvm::ConstantInt::get(i64, 0x8010), function->getArg(0));
+    builder.CreateRetVoid();
+    const size_t globalsBefore = module.global_size();
+    const size_t functionsBefore = module.size();
+    NativeRodataMaterializeOptions options;
+    options.Resolver = &resolver;
+    NativeRodataMaterializeSummary summary =
+        runNativeRodataMaterialize(module, options);
+    ok &= expect(summary.VTableGlobalsCreated == 0 &&
+                     summary.VTableAddressPointsRewritten == 0,
+                 "missing internal zero-address slot fail-closes group");
+    ok &= expect(module.global_size() == globalsBefore &&
+                     module.size() == functionsBefore &&
+                     module.getNamedGlobal("notdec.vtable.8000") == nullptr &&
+                     module.getNamedGlobal("rtti_should_not_exist") ==
+                         nullptr &&
+                     module.getFunction("ext_should_not_exist") == nullptr &&
+                     module.getNamedGlobal("notdec.rtti.8500") == nullptr,
+                 "missing internal slot leaves zero residual declarations");
+    ok &= expect(isConstantIntValue(store->getValueOperand(), 0x8010),
+                 "missing internal slot leaves store constant");
+    ok &= verifyModuleOk(module, "missing internal slot fail-closed module");
+  }
+  return ok;
+}
+
+bool testVTableMalformedGroupPrevalidationFailClosed() {
+  bool ok = true;
+  auto makeBaseGroup = []() {
+    CxxVTableGroupEntry group;
+    group.HeaderAddress = 0x7000;
+    group.TotalWordCount = 7;
+    group.SubTables.push_back(makeVTableSubTable(
+        0x7000, 0x7000, {}, 0, 0x7500, "rtti_should_not_exist", true,
+        {makeVTableSlot(CxxVTableSlotTargetKind::ExternalFunction, 0x4444,
+                        "ext_should_not_exist")}));
+    group.SubTables.push_back(makeVTableSubTable(
+        0x7000, 0x7018, {}, -16, 0, "", false,
+        {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x5555)}));
+    return group;
+  };
+  auto checkRejected =
+      [&](const std::string &label, CxxVTableGroupEntry group,
+          std::function<void(CxxVTableGroupEntry &)> mutate = {}) {
+        NativeAddressResolver resolver;
+        resolver.setPointerByteSize(8);
+        resolver.addCxxVTableGroup(std::move(group));
+        ok &= expect(resolver.cxxVTableGroups().size() == 1,
+                     label + " group stored");
+        if (resolver.cxxVTableGroups().empty()) {
+          return;
+        }
+        if (mutate) {
+          auto &stored = const_cast<std::vector<CxxVTableGroupEntry> &>(
+              resolver.cxxVTableGroups());
+          mutate(stored.back());
+        }
+        llvm::LLVMContext context;
+        llvm::Module module("vtable-malformed-" + label, context);
+        module.setDataLayout("e-p:64:64");
+        llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+        llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+        llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+        llvm::Function *function = llvm::Function::Create(
+            llvm::FunctionType::get(voidTy, {ptrTy}, false),
+            llvm::GlobalValue::InternalLinkage, "rejected_fn", module);
+        llvm::IRBuilder<> builder(
+            llvm::BasicBlock::Create(context, "entry", function));
+        llvm::StoreInst *store = builder.CreateStore(
+            llvm::ConstantInt::get(i64, 0x7010), function->getArg(0));
+        builder.CreateRetVoid();
+        const size_t globalsBefore = module.global_size();
+        const size_t functionsBefore = module.size();
+        NativeRodataMaterializeOptions options;
+        options.Resolver = &resolver;
+        NativeRodataMaterializeSummary summary =
+            runNativeRodataMaterialize(module, options);
+        ok &= expect(summary.VTableGlobalsCreated == 0 &&
+                         summary.VTableAddressPointsRewritten == 0,
+                     label + " rejects whole group");
+        ok &= expect(module.global_size() == globalsBefore &&
+                         module.size() == functionsBefore,
+                     label + " leaves zero residual globals/functions");
+        ok &= expect(module.getNamedGlobal("notdec.vtable.7000") == nullptr &&
+                         module.getNamedGlobal("rtti_should_not_exist") ==
+                             nullptr &&
+                         module.getFunction("ext_should_not_exist") ==
+                             nullptr,
+                     label + " leaves no vtable/RTTI/external side effects");
+        ok &= expect(isConstantIntValue(store->getValueOperand(), 0x7010),
+                     label + " leaves store constant");
+        ok &= verifyModuleOk(module, label + " malformed vtable module");
+      };
+
+  checkRejected("sibling-out-of-bounds", makeBaseGroup(),
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[1].HeaderWordIndex = 100;
+                  group.SubTables[1].AddressPointWordIndex = 102;
+                });
+  checkRejected("header-addresspoint-mismatch", makeBaseGroup(),
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[1].AddressPointWordIndex = 6;
+                });
+  checkRejected("overlapping-subtables", makeBaseGroup(),
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[1].HeaderWordIndex = 1;
+                  group.SubTables[1].AddressPointWordIndex = 3;
+                  group.SubTables[1].Slots[0].Index = 0;
+                });
+  checkRejected("slot-index-crosses-sibling", makeBaseGroup(),
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[0].Slots[0].Index = 3;
+                });
+  checkRejected("leading-offset-underflow", makeBaseGroup(),
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[1].LeadingOffsetWords = {-8, -16, -24, -32};
+                });
+  CxxVTableGroupEntry duplicateSlotGroup;
+  duplicateSlotGroup.HeaderAddress = 0x7000;
+  duplicateSlotGroup.TotalWordCount = 4;
+  duplicateSlotGroup.SubTables.push_back(makeVTableSubTable(
+      0x7000, 0x7000, {}, 0, 0, "", false,
+      {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1111),
+       makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x2222)}));
+  checkRejected("duplicate-slot-index", duplicateSlotGroup,
+                [](CxxVTableGroupEntry &group) {
+                  group.SubTables[0].Slots[1].Index = 0;
+                });
+  return ok;
+}
+
+bool testVTableConstantExprZExtNonNeg() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-constexpr-nneg", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0x7000, 3,
+      {makeVTableSubTable(
+          0x7000, 0x7000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)})});
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+  auto makeNestedPtrToInt = [&]() -> llvm::Constant * {
+    llvm::Constant *inner = llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64, 0x7010), ptrTy);
+    return llvm::ConstantExpr::getPtrToInt(inner, i32);
+  };
+
+  llvm::Function *zextFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "nested_zext", module);
+  llvm::BasicBlock *zextEntry =
+      llvm::BasicBlock::Create(context, "entry", zextFn);
+  auto *nestedZext =
+      new llvm::ZExtInst(makeNestedPtrToInt(), i64, "wide", zextEntry);
+  nestedZext->setNonNeg(true);
+  builder.SetInsertPoint(zextEntry);
+  builder.CreateCall(sinkI64, {nestedZext});
+  builder.CreateRetVoid();
+
+  llvm::Function *selectFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i32}, false),
+      llvm::GlobalValue::InternalLinkage, "nested_select", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", selectFn));
+  llvm::SelectInst *nestedSelect =
+      llvm::cast<llvm::SelectInst>(builder.CreateSelect(
+          selectFn->getArg(0), makeNestedPtrToInt(), selectFn->getArg(1),
+          "sel"));
+  auto *wideSelect = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(nestedSelect, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {wideSelect});
+  builder.CreateRetVoid();
+
+  llvm::Function *phiFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i32}, false),
+      llvm::GlobalValue::InternalLinkage, "nested_phi", module);
+  llvm::BasicBlock *phiEntry =
+      llvm::BasicBlock::Create(context, "entry", phiFn);
+  llvm::BasicBlock *phiLeft =
+      llvm::BasicBlock::Create(context, "left", phiFn);
+  llvm::BasicBlock *phiRight =
+      llvm::BasicBlock::Create(context, "right", phiFn);
+  llvm::BasicBlock *phiJoin =
+      llvm::BasicBlock::Create(context, "join", phiFn);
+  builder.SetInsertPoint(phiEntry);
+  builder.CreateCondBr(phiFn->getArg(0), phiLeft, phiRight);
+  builder.SetInsertPoint(phiLeft);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiRight);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiJoin);
+  llvm::PHINode *nestedPhi = builder.CreatePHI(i32, 2, "phi");
+  nestedPhi->addIncoming(makeNestedPtrToInt(), phiLeft);
+  nestedPhi->addIncoming(phiFn->getArg(1), phiRight);
+  auto *widePhi = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(nestedPhi, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {widePhi});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.VTableGlobalsCreated == 1,
+               "nested ConstantExpr vtable creates one global");
+  ok &= expect(summary.ConstantExprIntToPtrRewritten >= 1,
+               "nested ConstantExpr inttoptr rewritten");
+  ok &= expect(
+      isPtrToIntVTableAddressPoint(nestedZext->getOperand(0),
+                                   "notdec.vtable.7000", 2, 3, 32) &&
+          !nestedZext->hasNonNeg(),
+      "nested ConstantExpr zext nneg cleans its nneg flag");
+  ok &= expect(
+      isPtrToIntVTableAddressPoint(nestedSelect->getTrueValue(),
+                                   "notdec.vtable.7000", 2, 3, 32) &&
+          !wideSelect->hasNonNeg(),
+      "nested ConstantExpr in narrow select arm clears downstream nneg");
+  ok &= expect(
+      isPtrToIntVTableAddressPoint(nestedPhi->getIncomingValue(0),
+                                   "notdec.vtable.7000", 2, 3, 32) &&
+          !widePhi->hasNonNeg(),
+      "nested ConstantExpr in narrow phi arm clears downstream nneg");
+  ok &= verifyModuleOk(module, "nested ConstantExpr nneg module");
+  return ok;
+}
+
+bool testVTablePointerWidth32() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-pointer-width-32", context);
+  module.setDataLayout("e-p:32:32");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(4);
+  addVTableGroup(
+      resolver, 0x7000, 6,
+      {makeVTableSubTable(
+          0x7000, 0x7008, {-4, 8}, -4, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::InternalFunction, 0x1000,
+                          "FUN32"),
+           makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)},
+          /*pointerSize=*/4)});
+  ok &= expect(resolver.cxxVTableGroups().size() == 1,
+               "32-bit vtable group stored");
+
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *target = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, false),
+      llvm::GlobalValue::InternalLinkage, "FUN32", module);
+  llvm::IRBuilder<> targetBuilder(
+      llvm::BasicBlock::Create(context, "entry", target));
+  targetBuilder.CreateRetVoid();
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "vtable32_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *store = builder.CreateStore(
+      llvm::ConstantInt::get(i32, 0x7010), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 1 &&
+                   summary.VTableAddressPointsRewritten == 1,
+               "32-bit vtable materializes address point");
+  llvm::GlobalVariable *global =
+      module.getNamedGlobal("notdec.vtable.7000");
+  ok &= expect(global != nullptr && global->isConstant() &&
+                   global->hasInternalLinkage() &&
+                   global->getAlign() == llvm::Align(4),
+               "32-bit vtable global uses 4-byte alignment");
+  llvm::ConstantArray *words = getVTableWords(global);
+  ok &= expect(words != nullptr && words->getNumOperands() == 6,
+               "32-bit vtable has 6 words");
+  if (words != nullptr && words->getNumOperands() == 6) {
+    ok &= expect(isIntToPtrWord(words->getOperand(0), -4, 32) &&
+                     isIntToPtrWord(words->getOperand(1), 8, 32),
+                 "32-bit leading offset words truncate to i32");
+    ok &= expect(isIntToPtrWord(words->getOperand(2), -4, 32),
+                 "32-bit negative offset-to-top truncates to i32");
+    ok &= expect(
+        llvm::isa<llvm::ConstantPointerNull>(words->getOperand(3)),
+        "32-bit typeinfo absent is null");
+    ok &= expect(words->getOperand(4) == target,
+                 "32-bit internal slot points to function");
+    ok &= expect(isIntToPtrWord(words->getOperand(5), 0x1234, 32),
+                 "32-bit unresolved slot encoded as i32 inttoptr");
+  }
+  ok &= expect(isPtrToIntVTableAddressPoint(store->getValueOperand(),
+                                            "notdec.vtable.7000", 4, 6, 32),
+               "32-bit store uses i32 address point GEP");
+  ok &= verifyModuleOk(module, "32-bit vtable module");
+  return ok;
+}
+
+bool testVTablePointerWidthMismatchSkipsVTable() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-pointer-width-mismatch", context);
+  module.setDataLayout("e-p:32:32");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0x7000, 3,
+      {makeVTableSubTable(
+          0x7000, 0x7000, {}, 0, 0, "", false,
+          {makeVTableSlot(CxxVTableSlotTargetKind::Unresolved, 0x1234)})});
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "mismatch_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::StoreInst *store = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 0x7010), function->getArg(0));
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 0 &&
+                   summary.VTableAddressPointsRewritten == 0,
+               "data layout pointer-size mismatch skips vtable materialization");
+  ok &= expect(module.getNamedGlobal("notdec.vtable.7000") == nullptr,
+               "pointer-size mismatch creates no vtable global");
+  ok &= expect(isConstantIntValue(store->getValueOperand(), 0x7010),
+               "pointer-size mismatch leaves store constant");
+  ok &= verifyModuleOk(module, "pointer-size mismatch module");
+  return ok;
+}
+
+bool testVTableRttiIdentityDedup() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("vtable-rtti-identity", context);
+  module.setDataLayout("e-p:64:64");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  addVTableGroup(
+      resolver, 0xa000, 3,
+      {makeVTableSubTable(0xa000, 0xa000, {}, 0, 0xa100, "_ZTI3Foo", true,
+                          {})});
+  addVTableGroup(
+      resolver, 0xa200, 3,
+      {makeVTableSubTable(0xa200, 0xa200, {}, 0, 0xa100, "", true, {})});
+  addVTableGroup(
+      resolver, 0xa400, 3,
+      {makeVTableSubTable(0xa400, 0xa400, {}, 0, 0, "_ZTI3BadOne", true,
+                          {})});
+  addVTableGroup(
+      resolver, 0xa600, 3,
+      {makeVTableSubTable(0xa600, 0xa600, {}, 0, 0, "_ZTI3BadTwo", true,
+                          {})});
+  addVTableGroup(
+      resolver, 0xa800, 3,
+      {makeVTableSubTable(0xa800, 0xa800, {}, 0, 0, "_ZTI3BadOne", true,
+                          {})});
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  auto *existingVTableNameCollision = new llvm::GlobalVariable(
+      module, i8, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8, 0), "notdec.vtable.a000");
+  for (const char *name : {"_ZTI3BadOne", "_ZTI3BadTwo"}) {
+    llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, false),
+        llvm::GlobalValue::ExternalLinkage, name, module);
+  }
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrTy}, false),
+      llvm::GlobalValue::InternalLinkage, "rtti_refs", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::SmallVector<llvm::StoreInst *, 5> stores;
+  for (uint64_t va : {0xa010, 0xa210, 0xa410, 0xa610, 0xa810}) {
+    stores.push_back(
+        builder.CreateStore(llvm::ConstantInt::get(i64, va),
+                            function->getArg(0)));
+  }
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+  ok &= expect(summary.VTableGlobalsCreated == 5 &&
+                   summary.VTableAddressPointsRewritten == 5,
+               "RTTI identity groups all materialize");
+  llvm::GlobalVariable *renamedVTable =
+      module.getNamedGlobal("notdec.vtable.a000_1");
+  ok &= expect(renamedVTable != nullptr &&
+                   existingVTableNameCollision->getName() ==
+                       "notdec.vtable.a000" &&
+                   isPtrToIntVTableAddressPoint(
+                       stores[0]->getValueOperand(),
+                       "notdec.vtable.a000_1", 2, 3, 64),
+               "notdec.vtable name collision is uniquified");
+  llvm::ConstantArray *wordsA =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a000_1"));
+  llvm::ConstantArray *wordsB =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a200"));
+  llvm::ConstantArray *wordsC =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a400"));
+  llvm::ConstantArray *wordsD =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a600"));
+  llvm::ConstantArray *wordsE =
+      getVTableWords(module.getNamedGlobal("notdec.vtable.a800"));
+  ok &= expect(wordsA != nullptr && wordsB != nullptr && wordsC != nullptr &&
+                   wordsD != nullptr && wordsE != nullptr,
+               "all RTTI vtable word arrays exist");
+  if (wordsA != nullptr && wordsB != nullptr && wordsC != nullptr &&
+      wordsD != nullptr && wordsE != nullptr &&
+      wordsA->getNumOperands() == 3 && wordsB->getNumOperands() == 3 &&
+      wordsC->getNumOperands() == 3 && wordsD->getNumOperands() == 3 &&
+      wordsE->getNumOperands() == 3) {
+    llvm::GlobalVariable *foo =
+        module.getNamedGlobal("_ZTI3Foo");
+    ok &= expect(foo != nullptr && foo->isDeclaration() &&
+                     foo->isConstant() &&
+                     wordsA->getOperand(1) == foo &&
+                     wordsB->getOperand(1) == foo &&
+                     module.getNamedGlobal("notdec.rtti.a100") == nullptr,
+                 "symbol and anonymous RTTI paths share address identity");
+    llvm::GlobalVariable *rttiOne =
+        llvm::dyn_cast<llvm::GlobalVariable>(wordsC->getOperand(1));
+    llvm::GlobalVariable *rttiTwo =
+        llvm::dyn_cast<llvm::GlobalVariable>(wordsD->getOperand(1));
+    ok &= expect(rttiOne != nullptr && rttiTwo != nullptr &&
+                     rttiOne != rttiTwo &&
+                     wordsE->getOperand(1) == rttiOne,
+                 "zero-address conflicting RTTI symbols get distinct markers");
+    ok &= expect(rttiOne != nullptr &&
+                     (rttiOne->getName() == "notdec.rtti.0" ||
+                      rttiTwo->getName() == "notdec.rtti.0") &&
+                     rttiTwo != nullptr &&
+                     rttiOne->getName() != rttiTwo->getName(),
+                 "zero-address conflicting markers do not share a name");
+  }
+  ok &= verifyModuleOk(module, "RTTI identity dedup module");
+  return ok;
+}
+
+bool testMaterializeVTablesConfigValidation() {
+  bool ok = true;
+  for (const char *config :
+       {R"({"schema_version": 1, "pipeline": [{"stage": "rodata-materialize", "options": {"materialize_vtables": "false"}}]})",
+        R"({"schema_version": 1, "pipeline": [{"stage": "rodata-materialize", "options": {"materialize_vtables": 1}}]})",
+        R"({"schema_version": 1, "pipeline": [{"stage": "rodata-materialize", "options": {"materialize_vtables": null}}]})"}) {
+    std::string error;
+    auto parsed = parseNativeConfig(config, "/tmp/rodata-vtables-invalid.json",
+                                    NativePipelineInput::Binary, error);
+    ok &= expect(!parsed.has_value() &&
+                     error.find("materialize_vtables") != std::string::npos,
+                 "invalid materialize_vtables type rejected: " + error);
+  }
+  return ok;
+}
+
+bool testPureCNoVTableImpact() {
+  bool ok = true;
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  std::vector<uint8_t> bytes(0x20, 0);
+  putString(bytes, 0x5000, 0x5000, "pure-c string");
+  resolver.addReadOnlyMemorySegment(0x5000, bytes);
+  resolver.addImmutableDataRange(0x5000, 0x20);
+  ok &= expect(resolver.cxxVTableGroups().empty(),
+               "pure C resolver has no vtable groups");
+
+  auto populate = [](llvm::Module &module) {
+    llvm::LLVMContext &context = module.getContext();
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    llvm::Function *sink = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {i64}, false),
+        llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptrTy}, false),
+        llvm::GlobalValue::InternalLinkage, "pure_c_fn", module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateCall(sink, {llvm::ConstantInt::get(i64, 0x5000)});
+    builder.CreateStore(llvm::ConstantInt::get(i64, 42),
+                        function->getArg(0));
+    builder.CreateRetVoid();
+  };
+
+  llvm::LLVMContext context;
+  llvm::Module enabledModule("pure-c", context);
+  enabledModule.setDataLayout("e-p:64:64");
+  llvm::Module disabledModule("pure-c", context);
+  disabledModule.setDataLayout("e-p:64:64");
+  populate(enabledModule);
+  populate(disabledModule);
+
+  NativeRodataMaterializeOptions enabledOptions;
+  enabledOptions.Resolver = &resolver;
+  NativeRodataMaterializeOptions disabledOptions = enabledOptions;
+  disabledOptions.MaterializeVTables = false;
+  NativeRodataMaterializeSummary enabledSummary =
+      runNativeRodataMaterialize(enabledModule, enabledOptions);
+  NativeRodataMaterializeSummary disabledSummary =
+      runNativeRodataMaterialize(disabledModule, disabledOptions);
+  ok &= expect(enabledSummary.VTableGlobalsCreated == 0 &&
+                   enabledSummary.VTableAddressPointsRewritten == 0 &&
+                   disabledSummary.VTableGlobalsCreated == 0 &&
+                   disabledSummary.VTableAddressPointsRewritten == 0,
+               "pure C vtable counts remain zero");
+  ok &= expect(enabledModule.getNamedGlobal("notdec.vtable.5000") ==
+                   nullptr,
+               "pure C has no vtable globals");
+
+  std::string enabledIR;
+  std::string disabledIR;
+  llvm::raw_string_ostream enabledStream(enabledIR);
+  llvm::raw_string_ostream disabledStream(disabledIR);
+  enabledModule.print(enabledStream, nullptr);
+  disabledModule.print(disabledStream, nullptr);
+  enabledStream.flush();
+  disabledStream.flush();
+  ok &= expect(enabledIR == disabledIR,
+               "pure C IR is byte-identical with MaterializeVTables on/off");
+  ok &= expect(enabledIR.find("notdec.vtable") == std::string::npos,
+               "pure C IR contains no vtable globals");
+  ok &= expect(enabledModule.getNamedGlobal(".str.5000") != nullptr,
+               "pure C string materialization still applies");
+  ok &= verifyModuleOk(enabledModule, "pure C enabled module");
+  ok &= verifyModuleOk(disabledModule, "pure C disabled module");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2391,5 +4347,23 @@ int main() {
   ok &= testSharedEmptyCStringBoundaryRejections();
   ok &= testDeterministicMaterializationOrder();
   ok &= testSharedConstantExprMultipleUsesDeterministic();
+  ok &= testVTableSingleInheritancePrimary();
+  ok &= testVTableMultipleInheritanceSameGroup();
+  ok &= testVTableLeadingOffsetsRttiAndPureVirtual();
+  ok &= testVTableExternalRttiAndConflictFallback();
+  ok &= testVTableIntToPtrAndConstantExprReplacement();
+  ok &= testVTableSelectPhiCallArgAndZExtNonNeg();
+  ok &= testVTableMaterializeDisabled();
+  ok &= testVTableInvalidGroupsFailClosed();
+  ok &= testVTablePrintableBytesPriority();
+  ok &= testVTable64BitSelectPhiAddressContext();
+  ok &= testVTableSlotConflictNoNullAndInternalFailClosed();
+  ok &= testVTableMalformedGroupPrevalidationFailClosed();
+  ok &= testVTableConstantExprZExtNonNeg();
+  ok &= testVTablePointerWidth32();
+  ok &= testVTablePointerWidthMismatchSkipsVTable();
+  ok &= testVTableRttiIdentityDedup();
+  ok &= testMaterializeVTablesConfigValidation();
+  ok &= testPureCNoVTableImpact();
   return ok ? 0 : 1;
 }

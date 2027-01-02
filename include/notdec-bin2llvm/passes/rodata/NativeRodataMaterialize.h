@@ -23,6 +23,7 @@ struct NativeRodataMaterializeOptions {
   const std::set<std::string> *SkipFunctions = nullptr;
   bool MaterializeStrings = true;
   bool MaterializeDirectData = true;
+  bool MaterializeVTables = true;
   // Upper bounds (bytes) for materialized string literals and direct data
   // globals.  Strings include the terminating NUL byte.
   uint64_t MaxStringBytes = 4096;
@@ -39,6 +40,8 @@ struct NativeRodataMaterializeSummary {
   uint64_t DataGlobalsUpgraded = 0;
   uint64_t IntToPtrDataRewritten = 0;
   uint64_t SkippedAmbiguousData = 0;
+  uint64_t VTableGlobalsCreated = 0;
+  uint64_t VTableAddressPointsRewritten = 0;
 };
 
 NativeRodataMaterializeSummary
