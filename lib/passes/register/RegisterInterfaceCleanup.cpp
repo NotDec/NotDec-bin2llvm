@@ -137,6 +137,7 @@ bool collectFrameLoadReachingStores(
   const uint64_t initialMask =
       loadSize == 64 ? ~0ULL : ((1ULL << loadSize) - 1ULL);
   bool sawStore = false;
+  bool sawVolatileOrAtomic = false;
   auto scanBlock = [&](llvm::BasicBlock *block, llvm::Instruction *before,
                        uint64_t &mask) -> bool {
     if (block == nullptr) {
@@ -162,6 +163,11 @@ bool collectFrameLoadReachingStores(
           !nativeByteRangesOverlap(begin, storeSize, loadOffset, loadSize)) {
         continue;
       }
+      if (store->isVolatile() || store->isAtomic()) {
+        // volatile/atomic 写不是纯保存链的一部分，无法证明到达写完全封闭。
+        sawVolatileOrAtomic = true;
+        return false;
+      }
       sawStore = true;
       outReachingStores.push_back(store);
       const __int128 storeBegin = begin;
@@ -183,7 +189,11 @@ bool collectFrameLoadReachingStores(
   };
 
   uint64_t mask = initialMask;
-  if (scanBlock(load.getParent(), &load, mask)) {
+  bool covered = scanBlock(load.getParent(), &load, mask);
+  if (sawVolatileOrAtomic) {
+    return false;
+  }
+  if (covered) {
     return sawStore;
   }
   if (predecessors(load.getParent()).empty()) {
@@ -205,7 +215,11 @@ bool collectFrameLoadReachingStores(
       continue;
     }
     uint64_t currentMask = stateMask;
-    if (scanBlock(block, nullptr, currentMask)) {
+    bool blockCovered = scanBlock(block, nullptr, currentMask);
+    if (sawVolatileOrAtomic) {
+      return false;
+    }
+    if (blockCovered) {
       continue;
     }
     if (predecessors(block).empty()) {
@@ -218,6 +232,382 @@ bool collectFrameLoadReachingStores(
   return sawStore;
 }
 
+struct RegisterParamMeta {
+  llvm::GlobalVariable *Global = nullptr;
+  unsigned OffsetBits = 0;
+  unsigned SizeBits = 0;
+};
+
+// 解析函数级 !notdec.register.params。只接受 5 操作数 MDNode 且字段合法的
+// 寄存器槽；栈槽、重复 argIndex、歧义名称或类型/位宽不匹配的条目保守丢弃。
+llvm::DenseMap<unsigned, RegisterParamMeta>
+collectRegisterParamMeta(
+    llvm::Function &function,
+    const std::map<std::string, llvm::GlobalVariable *> &unitNameToGlobal,
+    const llvm::SmallPtrSetImpl<const llvm::GlobalVariable *> &liveGlobals) {
+  llvm::DenseMap<unsigned, RegisterParamMeta> result;
+  llvm::MDNode *metadata = function.getMetadata("notdec.register.params");
+  if (metadata == nullptr) {
+    return result;
+  }
+  auto readUnsigned = [](const llvm::MDOperand &operand,
+                         unsigned &out) -> bool {
+    auto *constant =
+        llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(operand.get());
+    if (constant == nullptr) {
+      return false;
+    }
+    auto *integer = llvm::dyn_cast<llvm::ConstantInt>(constant->getValue());
+    if (integer == nullptr) {
+      return false;
+    }
+    const llvm::APInt &value = integer->getValue();
+    if (value.isNegative() || value.getActiveBits() > 32) {
+      return false;
+    }
+    out = static_cast<unsigned>(
+        value.getLimitedValue(std::numeric_limits<unsigned>::max()));
+    return true;
+  };
+  std::set<unsigned> seenIndices;
+  std::set<unsigned> duplicateIndices;
+  // 先预扫所有 index 可解析的条目（哪怕其余字段畸形），重复 argIndex 一律
+  // 拒绝，避免畸形条目只被跳过而放行同索引的另一条合法条目。
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (entry == nullptr || entry->getNumOperands() == 0) {
+      continue;
+    }
+    unsigned index = 0;
+    if (!readUnsigned(entry->getOperand(0), index)) {
+      continue;
+    }
+    if (!seenIndices.insert(index).second) {
+      duplicateIndices.insert(index);
+    }
+  }
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (entry == nullptr || entry->getNumOperands() != 5) {
+      continue;
+    }
+    unsigned index = 0;
+    if (!readUnsigned(entry->getOperand(0), index)) {
+      continue;
+    }
+    if (duplicateIndices.count(index) != 0) {
+      continue;
+    }
+    unsigned kind = 0;
+    unsigned offsetBits = 0;
+    unsigned sizeBits = 0;
+    if (!readUnsigned(entry->getOperand(1), kind) ||
+        !readUnsigned(entry->getOperand(3), offsetBits) ||
+        !readUnsigned(entry->getOperand(4), sizeBits)) {
+      continue;
+    }
+    if (kind != static_cast<unsigned>(
+                    NativeSignatureSlotKind::IntegerRegister) &&
+        kind != static_cast<unsigned>(
+                    NativeSignatureSlotKind::FloatRegister)) {
+      continue;
+    }
+    auto *unitNameNode =
+        llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(2).get());
+    if (unitNameNode == nullptr || index >= function.arg_size()) {
+      continue;
+    }
+    auto *argIntegerType = llvm::dyn_cast<llvm::IntegerType>(
+        function.getArg(index)->getType());
+    if (argIntegerType == nullptr || sizeBits == 0 ||
+        argIntegerType->getBitWidth() != sizeBits) {
+      continue;
+    }
+    const std::string wantedUnitName = unitNameNode->getString().str();
+    auto globalIt = unitNameToGlobal.find(wantedUnitName);
+    if (globalIt == unitNameToGlobal.end() || globalIt->second == nullptr) {
+      continue;
+    }
+    llvm::GlobalVariable *matchedGlobal = globalIt->second;
+    if (liveGlobals.count(matchedGlobal) == 0) {
+      continue;
+    }
+    // Units 在早期快照里可能还保留已经删除的声明全局；只有仍挂在模块中的
+    // 全局才能安全解引用，且元数据名字必须与存活对象一致。
+    if (matchedGlobal->getMetadata("notdec.register") == nullptr ||
+        unitName(*matchedGlobal) != wantedUnitName) {
+      continue;
+    }
+    auto *registerType =
+        llvm::dyn_cast<llvm::IntegerType>(matchedGlobal->getValueType());
+    if (registerType == nullptr || registerType->getBitWidth() == 0) {
+      continue;
+    }
+    unsigned fullWidth = registerType->getBitWidth();
+    if (offsetBits > fullWidth || sizeBits > fullWidth - offsetBits) {
+      continue;
+    }
+    result.try_emplace(index,
+                       RegisterParamMeta{matchedGlobal, offsetBits, sizeBits});
+  }
+  return result;
+}
+
+// 识别 Phase 3 位精确拆拼重组表达式：整型纯 Or 树，每个叶子只能是
+// `zext(notdec.partial_read(@G, off, width))` 或 `shl(zext(partial_read), off)`，
+// 或者对应的 `zext(%arg)` / `shl(zext(%arg), off)`（`%arg` 必须由
+// `!notdec.register.params` 精确映射到同一寄存器全宽切片）。只有所有叶子
+// 解析为同一已证保留寄存器 G、至少同时含一个 partial_read 叶和一个参数叶、
+// 各位段两两不重叠且精确覆盖 [0, exprWidth) 全部位、preservedMask 为全 1 时，
+// 才把整个表达式作为原子 ValidLeaf 返回。任何不符合该精确形态的节点都返回
+// NotALeaf，让 CalleeSavedSaveAnalysis 沿原有 Or/load/partial_read 路径继续。
+CalleeSavedLeafMatch matchPreservedSplitEntryReassembly(
+    llvm::Value *candidate, const llvm::Function &function,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::map<std::string, llvm::APInt> &preserved,
+    const llvm::DenseMap<unsigned, RegisterParamMeta> &paramMetaByArg,
+    unsigned maxObservedBits) {
+  auto *root = llvm::dyn_cast_or_null<llvm::BinaryOperator>(candidate);
+  if (root == nullptr || root->getOpcode() != llvm::Instruction::Or ||
+      !root->getType()->isIntegerTy()) {
+    return {};
+  }
+  const unsigned exprWidth = root->getType()->getIntegerBitWidth();
+  if (exprWidth == 0) {
+    return {};
+  }
+  // 该表达式必须把寄存器全宽保存槽完整覆盖；更窄观察位宽意味着外层有截断/
+  // 掩码等非重组包装，不能当作原子全宽保存。
+  if (maxObservedBits != 0 && maxObservedBits != exprWidth) {
+    return {};
+  }
+
+  constexpr unsigned kMaxSplitOrDepth = 32;
+  constexpr unsigned kMaxSplitOrNodes = 32;
+  llvm::SmallVector<llvm::Value *, 8> leaves;
+  unsigned visitedNodes = 0;
+  auto flattenOr = [&](auto &&self, llvm::Value *node,
+                       unsigned depth) -> bool {
+    if (node == nullptr || depth > kMaxSplitOrDepth ||
+        visitedNodes >= kMaxSplitOrNodes) {
+      return false;
+    }
+    ++visitedNodes;
+    // 零常量 `or(x, 0)` 是恒等操作，跳过；非零常量和其他常量直接拒绝。
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(node)) {
+      return constant->isZero();
+    }
+    if (llvm::isa<llvm::Constant>(node)) {
+      return false;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(node)) {
+      if (binary->getOpcode() == llvm::Instruction::Or) {
+        return self(self, binary->getOperand(0), depth + 1) &&
+               self(self, binary->getOperand(1), depth + 1);
+      }
+    }
+    if (llvm::isa<llvm::PHINode>(node) ||
+        llvm::isa<llvm::SelectInst>(node)) {
+      return false;
+    }
+    leaves.push_back(node);
+    return true;
+  };
+  if (!flattenOr(flattenOr, root, 0) || leaves.empty()) {
+    return {};
+  }
+
+  struct SplitSlice {
+    llvm::GlobalVariable *Global = nullptr;
+    unsigned OffsetBits = 0;
+    unsigned SizeBits = 0;
+    bool IsReadLeaf = false;
+  };
+  auto readShift = [&](llvm::ConstantInt *constant,
+                       unsigned &shift) -> bool {
+    const llvm::APInt &value = constant->getValue();
+    if (value.isNegative() || value.getActiveBits() > 32) {
+      return false;
+    }
+    const uint64_t raw =
+        value.getLimitedValue(static_cast<uint64_t>(exprWidth));
+    if (raw >= exprWidth) {
+      return false;
+    }
+    shift = static_cast<unsigned>(raw);
+    return true;
+  };
+  auto parseLeaf = [&](llvm::Value *leaf, SplitSlice &slice) -> bool {
+    if (leaf == nullptr || !leaf->getType()->isIntegerTy() ||
+        leaf->getType()->getIntegerBitWidth() != exprWidth) {
+      return false;
+    }
+    unsigned shift = 0;
+    llvm::Value *inner = leaf;
+    if (auto *shl = llvm::dyn_cast<llvm::BinaryOperator>(leaf);
+        shl != nullptr && shl->getOpcode() == llvm::Instruction::Shl) {
+      if (shl->hasNoSignedWrap()) {
+        return false;
+      }
+      auto *shiftConstant =
+          llvm::dyn_cast<llvm::ConstantInt>(shl->getOperand(1));
+      if (shiftConstant == nullptr || !readShift(shiftConstant, shift)) {
+        return false;
+      }
+      inner = shl->getOperand(0);
+    }
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inner);
+    if (zext == nullptr || !zext->getType()->isIntegerTy() ||
+        zext->getType()->getIntegerBitWidth() != exprWidth ||
+        zext->getSrcTy() == nullptr || !zext->getSrcTy()->isIntegerTy()) {
+      return false;
+    }
+    const unsigned leafWidth = zext->getSrcTy()->getIntegerBitWidth();
+    if (leafWidth == 0) {
+      return false;
+    }
+    llvm::Value *source = zext->getOperand(0);
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(source)) {
+      std::optional<NativeRegisterPartialReadInfo> partial =
+          parseNativeRegisterPartialRead(*call);
+      if (!partial || partial->Global == nullptr ||
+          partial->FullWidth != exprWidth ||
+          partial->ReadWidth != leafWidth ||
+          partial->BitOffset >= exprWidth ||
+          static_cast<uint64_t>(partial->ReadWidth) >
+              static_cast<uint64_t>(exprWidth) - partial->BitOffset ||
+          static_cast<uint64_t>(shift) != partial->BitOffset) {
+        return false;
+      }
+      if (!call->getType()->isIntegerTy() ||
+          call->getType()->getIntegerBitWidth() != leafWidth) {
+        return false;
+      }
+      slice = SplitSlice{partial->Global,
+                         static_cast<unsigned>(partial->BitOffset),
+                         leafWidth, true};
+      return true;
+    }
+    if (auto *arg = llvm::dyn_cast<llvm::Argument>(source)) {
+      if (arg->getParent() != &function) {
+        return false;
+      }
+      auto metaIt = paramMetaByArg.find(arg->getArgNo());
+      if (metaIt == paramMetaByArg.end()) {
+        return false;
+      }
+      const RegisterParamMeta &meta = metaIt->second;
+      if (meta.Global == nullptr) {
+        return false;
+      }
+      auto *globalType =
+          llvm::dyn_cast<llvm::IntegerType>(meta.Global->getValueType());
+      if (globalType == nullptr || globalType->getBitWidth() != exprWidth ||
+          meta.SizeBits != leafWidth || meta.SizeBits == 0 ||
+          meta.OffsetBits >= exprWidth ||
+          meta.SizeBits > exprWidth - meta.OffsetBits ||
+          shift != meta.OffsetBits) {
+        return false;
+      }
+      slice = SplitSlice{meta.Global, meta.OffsetBits, meta.SizeBits, false};
+      return true;
+    }
+    return false;
+  };
+
+  llvm::GlobalVariable *sharedGlobal = nullptr;
+  bool sawReadLeaf = false;
+  bool sawArgLeaf = false;
+  llvm::APInt coveredMask = llvm::APInt::getZero(exprWidth);
+  for (llvm::Value *leaf : leaves) {
+    SplitSlice slice;
+    if (!parseLeaf(leaf, slice)) {
+      return {};
+    }
+    if (slice.Global == nullptr ||
+        (sharedGlobal != nullptr && sharedGlobal != slice.Global)) {
+      return {};
+    }
+    sharedGlobal = slice.Global;
+    if (slice.IsReadLeaf) {
+      sawReadLeaf = true;
+    } else {
+      sawArgLeaf = true;
+    }
+    if (slice.SizeBits == 0 || slice.OffsetBits >= exprWidth ||
+        slice.SizeBits > exprWidth - slice.OffsetBits) {
+      return {};
+    }
+    llvm::APInt sliceMask =
+        llvm::APInt::getLowBitsSet(exprWidth, slice.SizeBits)
+            .shl(slice.OffsetBits);
+    if ((coveredMask & sliceMask) != 0) {
+      return {};
+    }
+    coveredMask |= sliceMask;
+  }
+  if (!sawReadLeaf || !sawArgLeaf || sharedGlobal == nullptr ||
+      !coveredMask.isAllOnes()) {
+    return {};
+  }
+  auto unitIt = units.find(sharedGlobal);
+  if (unitIt == units.end()) {
+    return {};
+  }
+  auto preservedIt = preserved.find(unitIt->second.Name);
+  if (preservedIt == preserved.end()) {
+    return {};
+  }
+  const llvm::APInt &preservedMask = preservedIt->second;
+  if (preservedMask.getBitWidth() != exprWidth ||
+      !preservedMask.isAllOnes()) {
+    return {};
+  }
+  const unsigned effectiveBits =
+      (maxObservedBits > 0 && maxObservedBits < exprWidth)
+          ? maxObservedBits
+          : exprWidth;
+  const llvm::APInt effectiveMask =
+      llvm::APInt::getLowBitsSet(exprWidth, effectiveBits);
+  if ((preservedMask & effectiveMask) != effectiveMask) {
+    return {};
+  }
+  return {CalleeSavedLeafMatchKind::ValidLeaf, sharedGlobal};
+}
+
+bool orChainContainsNonZeroConstantOrOverflow(const llvm::Value *root) {
+  if (root == nullptr) {
+    return false;
+  }
+  constexpr unsigned kMaxOrNodes = 64;
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  llvm::SmallVector<const llvm::Value *, 16> worklist;
+  worklist.push_back(root);
+  while (!worklist.empty()) {
+    const llvm::Value *node = worklist.pop_back_val();
+    if (!visited.insert(node).second) {
+      continue;
+    }
+    if (visited.size() > kMaxOrNodes) {
+      // 预算耗尽必须 fail-closed，绝不能放行尚未检查的子树。
+      return true;
+    }
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(node)) {
+      if (!constant->isZero()) {
+        return true;
+      }
+      continue;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(node);
+    if (binary == nullptr || binary->getOpcode() != llvm::Instruction::Or) {
+      continue;
+    }
+    worklist.push_back(binary->getOperand(0));
+    worklist.push_back(binary->getOperand(1));
+  }
+  return false;
+}
+
 // native frame 的死保存消除：入口寄存器只被保存进帧槽、而该槽从来没有被读过
 // 时，这条 store（和它的入口读）没有任何语义。
 uint64_t eraseDeadNativeFrameSaves(
@@ -226,6 +616,20 @@ uint64_t eraseDeadNativeFrameSaves(
     const std::map<std::string, std::map<std::string, llvm::APInt>>
         &preservedCalleeSaved) {
   uint64_t erased = 0;
+  // 循环只删除指令、不删除全局变量，存活全局集合与寄存器名映射可在循环外
+  // 建一次，避免每轮都遍历 module.globals() 或线性扫描 units。
+  llvm::SmallPtrSet<const llvm::GlobalVariable *, 16> liveGlobals;
+  for (llvm::GlobalVariable &global : module.globals()) {
+    liveGlobals.insert(&global);
+  }
+  std::map<std::string, llvm::GlobalVariable *> unitNameToGlobal;
+  for (const auto &[global, unit] : units) {
+    auto [it, inserted] = unitNameToGlobal.emplace(unit.Name, global);
+    if (!inserted) {
+      // 同名歧义寄存器名绝不能被元数据唯一解析到某一个全局。
+      it->second = nullptr;
+    }
+  }
   bool changed = true;
   while (changed) {
     changed = false;
@@ -238,6 +642,8 @@ uint64_t eraseDeadNativeFrameSaves(
     if (preservedIt != preservedCalleeSaved.end()) {
       preserved = &preservedIt->second;
     }
+    const llvm::DenseMap<unsigned, RegisterParamMeta> paramMetaByArg =
+        collectRegisterParamMeta(function, unitNameToGlobal, liveGlobals);
     std::vector<llvm::AllocaInst *> frames;
     for (llvm::Instruction &inst : llvm::instructions(function)) {
       auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
@@ -471,6 +877,23 @@ uint64_t eraseDeadNativeFrameSaves(
       };
       auto matchLeaf = [&](llvm::Value *candidate,
                            unsigned maxObservedBits) -> CalleeSavedLeafMatch {
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(candidate)) {
+          if (binary->getOpcode() == llvm::Instruction::Or &&
+              preserved != nullptr) {
+            CalleeSavedLeafMatch split =
+                matchPreservedSplitEntryReassembly(
+                    candidate, function, units, *preserved, paramMetaByArg,
+                    maxObservedBits);
+            if (split.Kind != CalleeSavedLeafMatchKind::NotALeaf) {
+              return split;
+            }
+            // Or 树中出现非零常量或节点数超限时保守拒绝整个表达式，避免
+            // 通用 Or 逻辑跳过常量后继续接受内层重组。
+            if (orChainContainsNonZeroConstantOrOverflow(candidate)) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+          }
+        }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(candidate)) {
           if (load->isVolatile() || load->isAtomic()) {
             return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
@@ -573,8 +996,55 @@ uint64_t eraseDeadNativeFrameSaves(
         return collectFrameLoadReachingStores(
             load, loadOffset, loadSize, frame, storesByBlock, out);
       };
+      auto proveDeadPreservedSave =
+          [&](llvm::Value *storedValue,
+              const std::pair<int64_t, uint64_t> &range) -> bool {
+        llvm::GlobalVariable *provenGlobal =
+            provePreservedCalleeSavedSaveGlobal(
+                storedValue, matchLeaf, collectFrameReachingStoresForLoad);
+        if (provenGlobal == nullptr) {
+          return false;
+        }
+        llvm::Type *provenType = provenGlobal->getValueType();
+        llvm::Type *storedType = storedValue->getType();
+        if (provenType->isIntegerTy() && storedType->isIntegerTy()) {
+          const unsigned registerWidth =
+              llvm::cast<llvm::IntegerType>(provenType)->getBitWidth();
+          const unsigned storedWidth =
+              llvm::cast<llvm::IntegerType>(storedType)->getBitWidth();
+          if (registerWidth == 0 || storedWidth == 0 ||
+              storedWidth > registerWidth) {
+            return false;
+          }
+          if (storedWidth == registerWidth) {
+            return static_cast<unsigned __int128>(range.second) * 8 ==
+                   registerWidth;
+          }
+          return true;
+        }
+        // 非整型标量/向量（如 <2 x i64>）按 DataLayout 存储字节与寄存器
+        // 全局的存储字节精确匹配；不可固定大小或位宽不匹配均 fail-closed。
+        const llvm::DataLayout &dataLayout = module.getDataLayout();
+        const llvm::TypeSize registerSize =
+            dataLayout.getTypeStoreSize(provenType);
+        const llvm::TypeSize storedSize =
+            dataLayout.getTypeStoreSize(storedType);
+        if (registerSize.isScalable() || storedSize.isScalable()) {
+          return false;
+        }
+        const uint64_t registerBytes = registerSize.getFixedValue();
+        const uint64_t storedBytes = storedSize.getFixedValue();
+        if (registerBytes == 0 || storedBytes == 0 ||
+            storedBytes != range.second) {
+          return false;
+        }
+        return range.second == registerBytes;
+      };
       bool erasedPlainStore = false;
       for (auto &[store, range] : stores) {
+        if (store->isVolatile() || store->isAtomic()) {
+          continue;
+        }
         bool read = false;
         for (auto &[load, loadRange] : frameLoads) {
           (void)load;
@@ -605,9 +1075,7 @@ uint64_t eraseDeadNativeFrameSaves(
             storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
-        if (provePreservedCalleeSavedSaveGlobal(
-                storedValue, matchLeaf,
-                collectFrameReachingStoresForLoad) == nullptr) {
+        if (!proveDeadPreservedSave(storedValue, range)) {
           continue;
         }
         forgetStore(store);
@@ -650,9 +1118,7 @@ uint64_t eraseDeadNativeFrameSaves(
         if (storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
-        if (provePreservedCalleeSavedSaveGlobal(
-                store->getValueOperand(), matchLeaf,
-                collectFrameReachingStoresForLoad) == nullptr) {
+        if (!proveDeadPreservedSave(store->getValueOperand(), range)) {
           continue;
         }
         candidateStores.insert(store);

@@ -1,9 +1,12 @@
 #include "RegisterTestHarness.h"
 
+#include "../lib/passes/register/RegisterModel.h"
+
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Attributes.h"
@@ -12,6 +15,17 @@
 #include "llvm/IR/ValueHandle.h"
 
 #include <limits>
+
+namespace notdec::bin2llvm {
+namespace interface_rewrite_detail {
+uint64_t eraseDeadNativeFrameSaves(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::map<std::string, std::map<std::string, llvm::APInt>>
+        &preservedCalleeSaved);
+void runInterfaceSimplification(llvm::Module &module);
+} // namespace interface_rewrite_detail
+} // namespace notdec::bin2llvm
 
 namespace notdec::bin2llvm {
 // 单测通过 PromoteSlots=false 在提升前直接检查拆出 alloca 的对齐。
@@ -13685,6 +13699,1494 @@ bool testDrapAlignedFrameMultiWriteStackArgLoadsThroughFrame() {
                    "module failed verifier after aligned multi-write test");
 }
 
+struct EscapedDeadSaveFixture {
+  llvm::LLVMContext Context;
+  llvm::Module Module;
+  llvm::Type *I8;
+  llvm::Type *I32;
+  llvm::Type *I64;
+  llvm::Type *Ptr;
+  llvm::GlobalVariable *Rbx;
+  llvm::GlobalVariable *Rdi;
+  llvm::FunctionCallee Keep;
+  llvm::Function *EscapeSink;
+  llvm::Function *TargetFunction;
+  llvm::BasicBlock *Entry;
+  llvm::AllocaInst *Frame;
+
+  EscapedDeadSaveFixture(const char *moduleName, const char *functionName,
+                         unsigned argBits, unsigned secondArgBits = 0)
+      : Context(), Module(moduleName, Context),
+        I8(llvm::Type::getInt8Ty(Context)),
+        I32(llvm::Type::getInt32Ty(Context)),
+        I64(llvm::Type::getInt64Ty(Context)),
+        Ptr(llvm::PointerType::get(Context, 0)),
+        Rbx(createRegisterGlobal(Module, "RBX")),
+        Rdi(createRegisterGlobal(Module, "RDI")),
+        Keep(Module.getOrInsertFunction(
+            "notdec.register.native_frame.keep",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {Ptr},
+                                    false))) {
+    Module.setDataLayout("e-p:64:64");
+    EscapeSink = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {I64}, false),
+        llvm::GlobalValue::ExternalLinkage,
+        std::string(moduleName) + ".escape_sink", Module);
+    llvm::SmallVector<llvm::Type *, 2> argTypes;
+    if (argBits != 0) {
+      argTypes.push_back(llvm::IntegerType::get(Context, argBits));
+    }
+    if (secondArgBits != 0) {
+      argTypes.push_back(llvm::IntegerType::get(Context, secondArgBits));
+    }
+    TargetFunction = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(Context), argTypes,
+                                false),
+        llvm::GlobalValue::InternalLinkage, functionName, Module);
+    Entry = llvm::BasicBlock::Create(Context, "entry", TargetFunction);
+    llvm::IRBuilder<> builder(Entry);
+    Frame = builder.CreateAlloca(llvm::ArrayType::get(I8, 128), nullptr,
+                                 "notdec_stack.native");
+    builder.CreateCall(Keep, {Frame});
+  }
+
+  void attachSingleRegisterParam(unsigned index, unsigned kind,
+                                 llvm::StringRef unitName,
+                                 unsigned offsetBits, unsigned sizeBits) {
+    llvm::Metadata *fields[] = {
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32, index)),
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32, kind)),
+        llvm::MDString::get(Context, unitName),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(I32, offsetBits)),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(I32, sizeBits)),
+    };
+    llvm::MDNode *entry = llvm::MDNode::get(Context, fields);
+    llvm::Metadata *entries[] = {entry};
+    TargetFunction->setMetadata("notdec.register.params",
+                                llvm::MDNode::get(Context, entries));
+  }
+
+  void addEscape(llvm::IRBuilder<> &builder, uint64_t offset) {
+    llvm::Value *base =
+        builder.CreatePtrToInt(Frame, I64, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(offset), "frame.escape");
+    builder.CreateCall(EscapeSink, {escaped});
+  }
+};
+
+llvm::Value *buildSplitPartialReadRegisterValue(
+    llvm::Module &module, llvm::IRBuilder<> &builder,
+    llvm::GlobalVariable *highRegister, llvm::Value *low32,
+    const char *name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i32, 64, 32);
+  partialRead->setMemoryEffects(
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+  partialRead->addFnAttr(llvm::Attribute::NoUnwind);
+  partialRead->addFnAttr(llvm::Attribute::WillReturn);
+  llvm::Value *high = builder.CreateCall(
+      partialRead, {highRegister, builder.getInt64(32)},
+      llvm::Twine(name) + ".gap_read");
+  llvm::Value *highWide =
+      builder.CreateZExt(high, i64, llvm::Twine(name) + ".hi.wide");
+  llvm::Value *highShifted = builder.CreateShl(
+      highWide, builder.getInt64(32), llvm::Twine(name) + ".hi.shl");
+  llvm::Value *lowWide =
+      builder.CreateZExt(low32, i64, llvm::Twine(name) + ".lo.wide");
+  llvm::Value *assembled = builder.CreateOr(highShifted, lowWide, name);
+  if (auto *disjoint =
+          llvm::dyn_cast<llvm::PossiblyDisjointInst>(assembled)) {
+    disjoint->setIsDisjoint(true);
+  }
+  return assembled;
+}
+
+std::map<std::string, std::map<std::string, llvm::APInt>>
+makePreservedCalleeSavedMap(llvm::StringRef functionName,
+                            std::initializer_list<llvm::StringRef> unitNames,
+                            unsigned width = 64) {
+  std::map<std::string, std::map<std::string, llvm::APInt>> preserved;
+  for (llvm::StringRef unitName : unitNames) {
+    preserved[functionName.str()][unitName.str()] =
+        llvm::APInt::getAllOnes(width);
+  }
+  return preserved;
+}
+
+unsigned countFrameStoresAtOffset(const llvm::Function &function,
+                                  const llvm::AllocaInst *frame,
+                                  uint64_t wanted) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *gep =
+        llvm::dyn_cast<llvm::GetElementPtrInst>(store->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand() != frame) {
+      continue;
+    }
+    const auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+unsigned countFrameLoadsAtOffset(const llvm::Function &function,
+                                 const llvm::AllocaInst *frame,
+                                 uint64_t wanted) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    const auto *gep =
+        llvm::dyn_cast<llvm::GetElementPtrInst>(load->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand() != frame) {
+      continue;
+    }
+    const auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+llvm::StoreInst *findFrameStoreAtOffset(llvm::Function &function,
+                                        const llvm::AllocaInst *frame,
+                                        uint64_t wanted) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *gep =
+        llvm::dyn_cast<llvm::GetElementPtrInst>(store->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand() != frame) {
+      continue;
+    }
+    const auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      return store;
+    }
+  }
+  return nullptr;
+}
+
+llvm::Metadata *makeRegisterParamEntry(
+    llvm::LLVMContext &context, llvm::Type *i32, llvm::Metadata *index,
+    unsigned kind, llvm::StringRef unitName, unsigned offsetBits,
+    unsigned sizeBits) {
+  llvm::Metadata *fields[] = {
+      index,
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, kind)),
+      llvm::MDString::get(context, unitName),
+      llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i32, offsetBits)),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, sizeBits)),
+  };
+  return llvm::MDNode::get(context, fields);
+}
+
+llvm::Value *buildPartialReadSliceValue(
+    llvm::Module &module, llvm::IRBuilder<> &builder,
+    llvm::GlobalVariable *global, unsigned fullWidth, unsigned readWidth,
+    uint64_t readOffset, unsigned exprWidth, uint64_t shift,
+    llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *readType = llvm::IntegerType::get(context, readWidth);
+  auto *exprType = llvm::IntegerType::get(context, exprWidth);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, readType, fullWidth, readWidth);
+  partialRead->setMemoryEffects(
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+  partialRead->addFnAttr(llvm::Attribute::NoUnwind);
+  partialRead->addFnAttr(llvm::Attribute::WillReturn);
+  llvm::Value *read = builder.CreateCall(
+      partialRead, {global, builder.getInt64(readOffset)},
+      llvm::Twine(name) + ".gap_read");
+  llvm::Value *wide = builder.CreateZExt(read, exprType,
+                                         llvm::Twine(name) + ".wide");
+  if (shift != 0) {
+    wide = builder.CreateShl(wide, builder.getInt64(shift),
+                             llvm::Twine(name) + ".shl");
+  }
+  return wide;
+}
+
+llvm::Value *buildArgumentSliceValue(llvm::IRBuilder<> &builder,
+                                     llvm::Value *arg, unsigned exprWidth,
+                                     uint64_t shift, llvm::StringRef name) {
+  auto *exprType =
+      llvm::IntegerType::get(builder.getContext(), exprWidth);
+  llvm::Value *wide =
+      builder.CreateZExt(arg, exprType, llvm::Twine(name) + ".wide");
+  if (shift != 0) {
+    wide = builder.CreateShl(wide, builder.getInt64(shift),
+                             llvm::Twine(name) + ".shl");
+  }
+  return wide;
+}
+
+bool expectDeadFrameSaveKept(EscapedDeadSaveFixture &fixture,
+                             const char *message,
+                             const char *verifyMessage) {
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  bool ok = expect(erased == 0, message);
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 1,
+               "conservatively kept dead frame save store disappeared");
+  ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                           fixture.Rbx),
+               "conservatively kept dead frame save lost its RBX read");
+  return ok && verifyOk(fixture.Module, verifyMessage);
+}
+
+bool testDeadFrameSaveRbxArgumentLeafErased() {
+  EscapedDeadSaveFixture fixture("stack-dead-frame-save-rbx-arg",
+                                 "dead_frame_save_rbx_arg_callee", 32);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+      fixture.Module, builder, fixture.Rbx,
+      fixture.TargetFunction->getArg(0), "rbx.save");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "rbx.slot");
+  builder.CreateStore(assembled, slot);
+  fixture.addEscape(builder, 16);
+  builder.CreateRetVoid();
+  fixture.attachSingleRegisterParam(
+      0,
+      /*IntegerRegister=*/0,
+      "RBX", 0, 32);
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  notdec::bin2llvm::interface_rewrite_detail::runInterfaceSimplification(
+      fixture.Module);
+  bool ok = expect(erased >= 1,
+                   "RBX argument-leaf dead frame save was not erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 0,
+               "RBX argument-leaf dead frame save store survived");
+  ok &= expect(!functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                           fixture.Rbx),
+               "RBX argument-leaf dead frame save kept a register read");
+  ok &= expect(!hasPartialReadCall(*fixture.TargetFunction),
+               "RBX argument-leaf dead frame save kept a gap_read");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after RBX argument-leaf test");
+}
+
+bool testDeadFrameSaveRbxArgumentLeafClosedCycleErased() {
+  EscapedDeadSaveFixture fixture("stack-dead-frame-save-rbx-cycle",
+                                 "dead_frame_save_rbx_cycle_callee", 32);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(
+      fixture.Context, "loop", fixture.TargetFunction);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(
+      fixture.Context, "exit", fixture.TargetFunction);
+  llvm::Value *entryAssembled = nullptr;
+  {
+    llvm::IRBuilder<> builder(fixture.Entry);
+    entryAssembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "rbx.cycle.save");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "rbx.cycle.slot");
+    builder.CreateStore(entryAssembled, slot);
+    builder.CreateBr(loop);
+  }
+  auto *condition = new llvm::GlobalVariable(
+      fixture.Module, llvm::Type::getInt1Ty(fixture.Context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dead_frame_save_cycle_condition");
+  {
+    llvm::IRBuilder<> builder(loop);
+    llvm::PHINode *phi = builder.CreatePHI(fixture.I64, 2, "rbx.save.phi");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "rbx.cycle.slot");
+    builder.CreateStore(phi, slot);
+    llvm::Value *reload =
+        builder.CreateLoad(fixture.I64, slot, "rbx.cycle.reload");
+    llvm::Value *take =
+        builder.CreateLoad(llvm::Type::getInt1Ty(fixture.Context), condition,
+                           "loop.take");
+    builder.CreateCondBr(take, exit, loop);
+    phi->addIncoming(entryAssembled, fixture.Entry);
+    phi->addIncoming(reload, loop);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+  }
+  fixture.attachSingleRegisterParam(
+      0,
+      /*IntegerRegister=*/0,
+      "RBX", 0, 32);
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  notdec::bin2llvm::interface_rewrite_detail::runInterfaceSimplification(
+      fixture.Module);
+  bool ok = expect(erased >= 1,
+                   "RBX argument-leaf dead save cycle was not erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 0,
+               "RBX argument-leaf dead save cycle kept a frame store");
+  ok &= expect(countFrameLoadsAtOffset(*fixture.TargetFunction,
+                                       fixture.Frame, 64) == 0,
+               "RBX argument-leaf dead save cycle kept a frame load");
+  ok &= expect(!functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                           fixture.Rbx),
+               "RBX argument-leaf dead save cycle kept a register read");
+  ok &= expect(!hasPartialReadCall(*fixture.TargetFunction),
+               "RBX argument-leaf dead save cycle kept a gap_read");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after RBX argument-leaf cycle test");
+}
+
+bool testDeadFrameSaveNarrowArgumentWriteKept() {
+  EscapedDeadSaveFixture fixture("stack-dead-frame-save-narrow-arg",
+                                 "dead_frame_save_narrow_arg_callee", 32);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "buf.slot");
+  builder.CreateStore(fixture.TargetFunction->getArg(0), slot);
+  fixture.addEscape(builder, 16);
+  builder.CreateRetVoid();
+  fixture.attachSingleRegisterParam(
+      0,
+      /*IntegerRegister=*/0,
+      "RBX", 0, 32);
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  bool ok = expect(erased == 0,
+                   "narrow RBX argument write to escaped frame was erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 1,
+               "narrow RBX argument write to escaped frame was lost");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after narrow RBX argument test");
+}
+
+bool testDeadFrameSaveFullWidthPureArgumentWriteKept() {
+  EscapedDeadSaveFixture fixture("stack-dead-frame-save-full-arg",
+                                 "dead_frame_save_full_arg_callee", 64);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "arg.slot");
+  builder.CreateStore(fixture.TargetFunction->getArg(0), slot);
+  fixture.addEscape(builder, 16);
+  builder.CreateRetVoid();
+  fixture.attachSingleRegisterParam(
+      0,
+      /*IntegerRegister=*/0,
+      "RBX", 0, 64);
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  bool ok = expect(erased == 0,
+                   "full-width pure RBX argument write was erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 1,
+               "full-width pure RBX argument write to escaped frame was lost");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after full RBX argument test");
+}
+
+bool testDeadFrameSaveNonPreservedOrMixedArgumentKept() {
+  bool ok = true;
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-frame-save-unpreserved-arg",
+                                   "dead_frame_save_unpreserved_arg_callee",
+                                   32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "rbx.rdi.unpreserved");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "arg.slot");
+    builder.CreateStore(assembled, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0,
+        /*IntegerRegister=*/0,
+        "RDI", 0, 32);
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(erased == 0,
+                 "non-preserved RDI argument save was mistakenly erased");
+    ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                          fixture.Frame, 64) == 1,
+                 "non-preserved RDI argument save store was lost");
+    ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                             fixture.Rbx),
+                 "non-preserved RDI argument save lost RBX read");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after non-preserved RDI argument test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-frame-save-mixed-arg",
+                                   "dead_frame_save_mixed_arg_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "rbx.rdi.mixed");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "arg.slot");
+    builder.CreateStore(assembled, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0,
+        /*IntegerRegister=*/0,
+        "RDI", 0, 32);
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX", "RDI"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(erased == 0,
+                 "mixed RBX/RDI argument save was mistakenly erased");
+    ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                          fixture.Frame, 64) == 1,
+                 "mixed RBX/RDI argument save store was lost");
+    ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                             fixture.Rbx),
+                 "mixed RBX/RDI argument save lost RBX read");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after mixed RBX/RDI argument test");
+  }
+  return ok;
+}
+
+bool testDeadFrameSaveEscapedSlotArgumentLeafKept() {
+  EscapedDeadSaveFixture fixture("stack-dead-frame-save-escaped-slot",
+                                 "dead_frame_save_escaped_slot_callee", 32);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+      fixture.Module, builder, fixture.Rbx,
+      fixture.TargetFunction->getArg(0), "rbx.escaped");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "rbx.slot");
+  builder.CreateStore(assembled, slot);
+  fixture.addEscape(builder, 64);
+  builder.CreateRetVoid();
+  fixture.attachSingleRegisterParam(
+      0,
+      /*IntegerRegister=*/0,
+      "RBX", 0, 32);
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  bool ok = expect(erased == 0,
+                   "escaped-slot RBX argument save was mistakenly erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 1,
+               "escaped-slot RBX argument save store was lost");
+  ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                           fixture.Rbx),
+               "escaped-slot RBX argument save lost RBX read");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after escaped-slot argument test");
+}
+
+bool testDeadFrameSaveSplitEntryBypassesKept() {
+  bool ok = true;
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-select",
+                                   "split_bypass_select_callee", 64);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    auto *condition = new llvm::GlobalVariable(
+        fixture.Module, llvm::Type::getInt1Ty(fixture.Context), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr,
+        "split_bypass_select_condition");
+    llvm::Value *take = builder.CreateLoad(
+        llvm::Type::getInt1Ty(fixture.Context), condition, "take");
+    llvm::Value *loaded =
+        builder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.entry");
+    llvm::Value *selected = builder.CreateSelect(
+        take, fixture.TargetFunction->getArg(0), loaded, "bypass.select");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(selected, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    llvm::Metadata *entry = makeRegisterParamEntry(
+        fixture.Context, fixture.I32,
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(fixture.I32, 0)),
+        /*IntegerRegister=*/0, "RBX", 0, 64);
+    llvm::Metadata *entries[] = {entry};
+    fixture.TargetFunction->setMetadata(
+        "notdec.register.params",
+        llvm::MDNode::get(fixture.Context, entries));
+    ok &= expectDeadFrameSaveKept(
+        fixture,
+        "select(arg, load @RBX) split bypass was mistakenly erased",
+        "module failed verifier after select split bypass test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-phi",
+                                   "split_bypass_phi_callee", 64);
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(fixture.Context, "left",
+                                 fixture.TargetFunction);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(fixture.Context, "right",
+                                 fixture.TargetFunction);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(fixture.Context, "merge",
+                                 fixture.TargetFunction);
+    llvm::IRBuilder<> entryBuilder(fixture.Entry);
+    auto *condition = new llvm::GlobalVariable(
+        fixture.Module, llvm::Type::getInt1Ty(fixture.Context), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr, "split_bypass_phi_cond");
+    llvm::Value *take = entryBuilder.CreateLoad(
+        llvm::Type::getInt1Ty(fixture.Context), condition, "take");
+    entryBuilder.CreateCondBr(take, left, right);
+    llvm::IRBuilder<> leftBuilder(left);
+    llvm::Value *loaded =
+        leftBuilder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.entry");
+    leftBuilder.CreateBr(merge);
+    llvm::IRBuilder<> rightBuilder(right);
+    rightBuilder.CreateBr(merge);
+    llvm::IRBuilder<> mergeBuilder(merge);
+    llvm::PHINode *phi =
+        mergeBuilder.CreatePHI(fixture.I64, 2, "bypass.phi");
+    phi->addIncoming(loaded, left);
+    phi->addIncoming(fixture.TargetFunction->getArg(0), right);
+    llvm::Value *slot = mergeBuilder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {mergeBuilder.getInt64(64)},
+        "save.slot");
+    mergeBuilder.CreateStore(phi, slot);
+    fixture.addEscape(mergeBuilder, 16);
+    mergeBuilder.CreateRetVoid();
+    llvm::Metadata *entry = makeRegisterParamEntry(
+        fixture.Context, fixture.I32,
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(fixture.I32, 0)),
+        /*IntegerRegister=*/0, "RBX", 0, 64);
+    llvm::Metadata *entries[] = {entry};
+    fixture.TargetFunction->setMetadata(
+        "notdec.register.params",
+        llvm::MDNode::get(fixture.Context, entries));
+    ok &= expectDeadFrameSaveKept(
+        fixture, "phi(arg, load @RBX) split bypass was mistakenly erased",
+        "module failed verifier after phi split bypass test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-zext-or",
+                                   "split_bypass_zext_or_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *loaded =
+        builder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.entry");
+    llvm::Value *low = builder.CreateTrunc(loaded, fixture.I32, "rbx.low");
+    llvm::Value *combined = builder.CreateOr(
+        fixture.TargetFunction->getArg(0), low, "bypass.or");
+    llvm::Value *wide =
+        builder.CreateZExt(combined, fixture.I64, "bypass.zext");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(wide, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    llvm::Metadata *entry = makeRegisterParamEntry(
+        fixture.Context, fixture.I32,
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(fixture.I32, 0)),
+        /*IntegerRegister=*/0, "RBX", 0, 32);
+    llvm::Metadata *entries[] = {entry};
+    fixture.TargetFunction->setMetadata(
+        "notdec.register.params",
+        llvm::MDNode::get(fixture.Context, entries));
+    ok &= expectDeadFrameSaveKept(
+        fixture,
+        "zext(or(arg, trunc(load @RBX))) bypass was mistakenly erased",
+        "module failed verifier after zext-or split bypass test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-const",
+                                   "split_bypass_const_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "split.const");
+    llvm::Value *withConstant =
+        builder.CreateOr(assembled, builder.getInt64(1), "split.const.or");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(withConstant, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    ok &= expectDeadFrameSaveKept(
+        fixture,
+        "or(split reassembly, nonzero constant) was mistakenly erased",
+        "module failed verifier after constant split bypass test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-overlap",
+                                   "split_bypass_overlap_callee", 40);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *high = buildPartialReadSliceValue(
+        fixture.Module, builder, fixture.Rbx, 64, 40, 24, 64, 24,
+        "overlap.hi");
+    llvm::Value *low = buildArgumentSliceValue(
+        builder, fixture.TargetFunction->getArg(0), 64, 0, "overlap.lo");
+    llvm::Value *combined =
+        builder.CreateOr(high, low, "overlap.assembled");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(combined, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 40);
+    ok &= expectDeadFrameSaveKept(
+        fixture, "overlapping split slices were mistakenly erased",
+        "module failed verifier after overlapping split slices test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-hole",
+                                   "split_bypass_hole_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *high = buildPartialReadSliceValue(
+        fixture.Module, builder, fixture.Rbx, 64, 16, 48, 64, 48,
+        "hole.hi");
+    llvm::Value *low = buildArgumentSliceValue(
+        builder, fixture.TargetFunction->getArg(0), 64, 0, "hole.lo");
+    llvm::Value *combined = builder.CreateOr(high, low, "hole.assembled");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(combined, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    ok &= expectDeadFrameSaveKept(
+        fixture, "split reassembly with bit hole was mistakenly erased",
+        "module failed verifier after split hole test");
+  }
+  {
+    EscapedDeadSaveFixture fixture("stack-split-bypass-wrong-shift",
+                                   "split_bypass_wrong_shift_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *high = buildPartialReadSliceValue(
+        fixture.Module, builder, fixture.Rbx, 64, 32, 32, 64, 16,
+        "wrong.shift");
+    llvm::Value *low = buildArgumentSliceValue(
+        builder, fixture.TargetFunction->getArg(0), 64, 0, "wrong.lo");
+    llvm::Value *combined =
+        builder.CreateOr(high, low, "wrong.assembled");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(combined, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    ok &= expectDeadFrameSaveKept(
+        fixture, "split reassembly with wrong shl offset was mistakenly erased",
+        "module failed verifier after wrong shift split test");
+  }
+  return ok;
+}
+
+bool testDeadFrameSaveZeroConstantOrIdentityErased() {
+  bool ok = true;
+  // 正例 1：or(and(load @RBX, mask), 0) 中零常量是恒等操作，不能阻止死保存消除。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-zero-or-masked",
+                                   "dead_save_zero_or_masked_callee", 0);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *loaded =
+        builder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.entry");
+    llvm::Value *masked = builder.CreateAnd(
+        loaded, builder.getInt64(0xFFFFFFFFULL), "rbx.masked");
+    llvm::Value *withZero =
+        builder.CreateOr(masked, builder.getInt64(0), "rbx.or.zero");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(withZero, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(
+        erased >= 1,
+        "or(and(load @RBX, mask), 0) dead frame save was not erased");
+    ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                          fixture.Frame, 64) == 0,
+                 "or(and(load @RBX, mask), 0) dead frame save store survived");
+    ok &= expect(!functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                              fixture.Rbx),
+                 "or(and(load @RBX, mask), 0) kept an RBX register read");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after zero-or masked load test");
+  }
+  // 正例 2：or(split_reassembly, 0) 仍可直接被原子重组匹配并消除死保存。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-zero-or-split",
+                                   "dead_save_zero_or_split_callee", 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "rbx.split.zero");
+    llvm::Value *withZero =
+        builder.CreateOr(assembled, builder.getInt64(0), "rbx.split.or.zero");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(withZero, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    notdec::bin2llvm::interface_rewrite_detail::runInterfaceSimplification(
+        fixture.Module);
+    ok &= expect(erased >= 1,
+                 "or(split reassembly, 0) dead frame save was not erased");
+    ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                          fixture.Frame, 64) == 0,
+                 "or(split reassembly, 0) dead frame save store survived");
+    ok &= expect(!functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                              fixture.Rbx),
+                 "or(split reassembly, 0) kept an RBX register read");
+    ok &= expect(!hasPartialReadCall(*fixture.TargetFunction),
+                 "or(split reassembly, 0) kept a gap_read");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after zero-or split reassembly test");
+  }
+  return ok;
+}
+
+bool testDeadFrameSaveOverflowAndSharedDagKept() {
+  bool ok = true;
+  // 反例 1：深度/节点数超过 64 的 or(1, deep_rbx_or_chain) 预算耗尽必须
+  // fail-closed 拒绝，不能放行整条保存链。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-deep-or",
+                                   "dead_save_deep_or_callee", 0);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *chain =
+        builder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.deep.load");
+    for (unsigned i = 0; i < 70; ++i) {
+      chain = builder.CreateOr(chain, builder.getInt64(0), "rbx.deep.or");
+    }
+    llvm::Value *root =
+        builder.CreateOr(builder.getInt64(1), chain, "rbx.deep.root");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(root, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    ok &= expectDeadFrameSaveKept(
+        fixture, "deep or chain (>64 nodes) was mistakenly erased fail-open",
+        "module failed verifier after deep or overflow test");
+  }
+  // 反例 2：共享 DAG 含非零常量，visited 去重后仍须检出非零常量并拒绝。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-shared-dag",
+                                   "dead_save_shared_dag_callee", 0);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *loaded =
+        builder.CreateLoad(fixture.I64, fixture.Rbx, "rbx.dag.load");
+    llvm::Value *shared =
+        builder.CreateOr(loaded, builder.getInt64(1), "rbx.dag.shared");
+    for (unsigned i = 0; i < 40; ++i) {
+      shared = builder.CreateOr(shared, shared, "rbx.dag.diamond");
+    }
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    builder.CreateStore(shared, slot);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    ok &= expectDeadFrameSaveKept(
+        fixture, "shared DAG with nonzero constant was mistakenly erased",
+        "module failed verifier after shared DAG test");
+  }
+  return ok;
+}
+
+bool testDeadFrameSaveSplitEntryTwoArgSlicesWithoutReadKept() {
+  EscapedDeadSaveFixture fixture("stack-split-bypass-two-args",
+                                 "split_bypass_two_args_callee", 32, 32);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *low = buildArgumentSliceValue(
+      builder, fixture.TargetFunction->getArg(0), 64, 0, "twoarg.lo");
+  llvm::Value *high = buildArgumentSliceValue(
+      builder, fixture.TargetFunction->getArg(1), 64, 32, "twoarg.hi");
+  llvm::Value *assembled = builder.CreateOr(low, high, "twoarg.or");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+  builder.CreateStore(assembled, slot);
+  fixture.addEscape(builder, 16);
+  builder.CreateRetVoid();
+
+  llvm::Metadata *entries[] = {
+      makeRegisterParamEntry(
+          fixture.Context, fixture.I32,
+          llvm::ConstantAsMetadata::get(
+              llvm::ConstantInt::get(fixture.I32, 0)),
+          /*IntegerRegister=*/0, "RBX", 0, 32),
+      makeRegisterParamEntry(
+          fixture.Context, fixture.I32,
+          llvm::ConstantAsMetadata::get(
+              llvm::ConstantInt::get(fixture.I32, 1)),
+          /*IntegerRegister=*/0, "RBX", 32, 32),
+  };
+  fixture.TargetFunction->setMetadata(
+      "notdec.register.params", llvm::MDNode::get(fixture.Context, entries));
+
+  auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+  auto preserved = makePreservedCalleeSavedMap(
+      fixture.TargetFunction->getName(), {"RBX"});
+  uint64_t erased =
+      notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+          fixture.Module, units, preserved);
+  bool ok = expect(
+      erased == 0,
+      "two argument slices without read leaf were mistakenly erased");
+  ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) == 1,
+               "two argument slices without read leaf lost their frame store");
+  ok &= expect(fixture.TargetFunction->arg_size() == 2,
+               "two argument slices without read leaf dropped function args");
+  return ok &&
+         verifyOk(fixture.Module,
+                  "module failed verifier after two argument slices test");
+}
+
+enum class RegisterParamMetaNegativeCase {
+  FourOperands,
+  SixOperands,
+  NegativeIndex,
+  TooWideIndex,
+  DuplicateValidValid,
+  DuplicateValidMalformed,
+  DuplicateMalformedValid,
+  IntegerStackKind,
+  ArgWidthMismatch,
+};
+
+bool runRegisterParamMetaNegativeCase(RegisterParamMetaNegativeCase mode,
+                                      const char *moduleName,
+                                      const char *functionName) {
+  EscapedDeadSaveFixture fixture(moduleName, functionName, 32);
+  llvm::IRBuilder<> builder(fixture.Entry);
+  llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+      fixture.Module, builder, fixture.Rbx,
+      fixture.TargetFunction->getArg(0), "meta.negative");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+  builder.CreateStore(assembled, slot);
+  fixture.addEscape(builder, 16);
+  builder.CreateRetVoid();
+
+  llvm::LLVMContext &context = fixture.Context;
+  llvm::Type *i32 = fixture.I32;
+  llvm::Metadata *index0 = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(i32, 0));
+  llvm::Metadata *kind0 = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(i32, 0));
+  llvm::Metadata *unit = llvm::MDString::get(context, "RBX");
+  llvm::Metadata *offset0 = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(i32, 0));
+  llvm::Metadata *size32 = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(i32, 32));
+  llvm::Metadata *extra0 = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(i32, 0));
+  auto makeRawEntry = [&](std::initializer_list<llvm::Metadata *> fields) {
+    llvm::SmallVector<llvm::Metadata *, 8> operands(fields);
+    return llvm::MDNode::get(context, operands);
+  };
+  auto validEntry = [&]() -> llvm::Metadata * {
+    return makeRegisterParamEntry(context, i32, index0, 0, "RBX", 0, 32);
+  };
+  llvm::SmallVector<llvm::Metadata *, 4> entries;
+  switch (mode) {
+  case RegisterParamMetaNegativeCase::FourOperands:
+    entries.push_back(makeRawEntry({index0, kind0, unit, offset0}));
+    break;
+  case RegisterParamMetaNegativeCase::SixOperands:
+    entries.push_back(
+        makeRawEntry({index0, kind0, unit, offset0, size32, extra0}));
+    break;
+  case RegisterParamMetaNegativeCase::NegativeIndex: {
+    llvm::Metadata *negativeIndex = llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::getSigned(i32, -1));
+    entries.push_back(makeRegisterParamEntry(context, i32, negativeIndex, 0,
+                                             "RBX", 0, 32));
+    break;
+  }
+  case RegisterParamMetaNegativeCase::TooWideIndex: {
+    llvm::Metadata *wideIndex = llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(fixture.I64, 1ULL << 32));
+    entries.push_back(
+        makeRegisterParamEntry(context, i32, wideIndex, 0, "RBX", 0, 32));
+    break;
+  }
+  case RegisterParamMetaNegativeCase::DuplicateValidValid:
+    entries.push_back(validEntry());
+    entries.push_back(validEntry());
+    break;
+  case RegisterParamMetaNegativeCase::DuplicateValidMalformed:
+    entries.push_back(validEntry());
+    entries.push_back(makeRawEntry({index0, kind0, unit, offset0}));
+    break;
+  case RegisterParamMetaNegativeCase::DuplicateMalformedValid:
+    entries.push_back(makeRawEntry({index0, kind0, unit, offset0}));
+    entries.push_back(validEntry());
+    break;
+  case RegisterParamMetaNegativeCase::IntegerStackKind:
+    entries.push_back(makeRegisterParamEntry(
+        context, i32, index0, /*IntegerStack=*/2,
+        "RBX", 0, 32));
+    break;
+  case RegisterParamMetaNegativeCase::ArgWidthMismatch:
+    entries.push_back(
+        makeRegisterParamEntry(context, i32, index0, 0, "RBX", 0, 64));
+    break;
+  }
+  fixture.TargetFunction->setMetadata(
+      "notdec.register.params", llvm::MDNode::get(context, entries));
+  return expectDeadFrameSaveKept(
+      fixture, "malformed register params metadata was accepted",
+      "module failed verifier after malformed metadata negative test");
+}
+
+bool testDeadFrameSaveRegisterParamMetaMalformedKept() {
+  bool ok = true;
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::FourOperands,
+      "stack-meta-four-operands", "meta_four_operands_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::SixOperands,
+      "stack-meta-six-operands", "meta_six_operands_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::NegativeIndex,
+      "stack-meta-negative-index", "meta_negative_index_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::TooWideIndex,
+      "stack-meta-too-wide-index", "meta_too_wide_index_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::DuplicateValidValid,
+      "stack-meta-duplicate-valid", "meta_duplicate_valid_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::DuplicateValidMalformed,
+      "stack-meta-duplicate-valid-malformed",
+      "meta_duplicate_valid_malformed_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::DuplicateMalformedValid,
+      "stack-meta-duplicate-malformed-valid",
+      "meta_duplicate_malformed_valid_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::IntegerStackKind,
+      "stack-meta-integer-stack", "meta_integer_stack_callee");
+  ok &= runRegisterParamMetaNegativeCase(
+      RegisterParamMetaNegativeCase::ArgWidthMismatch,
+      "stack-meta-arg-width-mismatch", "meta_arg_width_mismatch_callee");
+  return ok;
+}
+
+bool testDeadFrameSaveVolatileAtomicGuardsKeep() {
+  bool ok = true;
+  // 未逃逸帧上的 volatile/atomic store 即使无读者也必须保守保留。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-plain-volatile-atomic",
+                                   "dead_save_plain_volatile_atomic_callee",
+                                   0);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *volatileSlot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "volatile.slot");
+    llvm::StoreInst *volatileStore = builder.CreateStore(
+        builder.getInt64(42), volatileSlot);
+    volatileStore->setVolatile(true);
+    llvm::Value *atomicSlot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(72)}, "atomic.slot");
+    llvm::StoreInst *atomicStore =
+        builder.CreateStore(builder.getInt64(7), atomicSlot);
+    atomicStore->setAtomic(llvm::AtomicOrdering::Monotonic);
+    atomicStore->setAlignment(llvm::Align(8));
+    builder.CreateRetVoid();
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(erased == 0,
+                 "plain dead volatile/atomic frame store was erased");
+    llvm::StoreInst *volatileAfter = findFrameStoreAtOffset(
+        *fixture.TargetFunction, fixture.Frame, 64);
+    ok &= expect(volatileAfter != nullptr && volatileAfter->isVolatile(),
+                 "plain dead volatile frame store disappeared");
+    llvm::StoreInst *atomicAfter = findFrameStoreAtOffset(
+        *fixture.TargetFunction, fixture.Frame, 72);
+    ok &= expect(atomicAfter != nullptr && atomicAfter->isAtomic(),
+                 "plain dead atomic frame store disappeared");
+    ok &= verifyOk(fixture.Module,
+                   "module failed verifier after plain volatile/atomic test");
+  }
+  // 逃逸帧上的 volatile / atomic 重组保存 store 必须保守保留。
+  for (bool atomic : {false, true}) {
+    const char *moduleName = atomic
+                                 ? "stack-dead-save-escaped-atomic-save"
+                                 : "stack-dead-save-escaped-volatile-save";
+    const char *functionName = atomic
+                                   ? "dead_save_escaped_atomic_save_callee"
+                                   : "dead_save_escaped_volatile_save_callee";
+    EscapedDeadSaveFixture fixture(moduleName, functionName, 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "escaped.atomicity");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "save.slot");
+    llvm::StoreInst *store = builder.CreateStore(assembled, slot);
+    if (atomic) {
+      store->setAtomic(llvm::AtomicOrdering::Monotonic);
+      store->setAlignment(llvm::Align(8));
+    } else {
+      store->setVolatile(true);
+    }
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    uint64_t erased = 0;
+    {
+      auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+      auto preserved = makePreservedCalleeSavedMap(
+          fixture.TargetFunction->getName(), {"RBX"});
+      erased =
+          notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+              fixture.Module, units, preserved);
+    }
+    ok &= expect(erased == 0,
+                 "escaped volatile/atomic reassembly save was erased");
+    llvm::StoreInst *after =
+        findFrameStoreAtOffset(*fixture.TargetFunction, fixture.Frame, 64);
+    ok &= expect(after != nullptr &&
+                     (atomic ? after->isAtomic() : after->isVolatile()),
+                 "escaped volatile/atomic reassembly save disappeared");
+    ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                             fixture.Rbx),
+                 "escaped volatile/atomic save lost its RBX read");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after escaped volatile/atomic save test");
+  }
+  // 闭环 volatile store 必须保守保留整条保存/恢复环。
+  {
+    EscapedDeadSaveFixture fixture("stack-dead-save-cycle-volatile",
+                                   "dead_save_cycle_volatile_callee", 32);
+    llvm::BasicBlock *loop = llvm::BasicBlock::Create(
+        fixture.Context, "loop", fixture.TargetFunction);
+    llvm::BasicBlock *exit = llvm::BasicBlock::Create(
+        fixture.Context, "exit", fixture.TargetFunction);
+    llvm::Value *entryAssembled = nullptr;
+    {
+      llvm::IRBuilder<> builder(fixture.Entry);
+      entryAssembled = buildSplitPartialReadRegisterValue(
+          fixture.Module, builder, fixture.Rbx,
+          fixture.TargetFunction->getArg(0), "cycle.volatile.entry");
+      llvm::Value *slot = builder.CreateInBoundsGEP(
+          fixture.I8, fixture.Frame, {builder.getInt64(64)},
+          "cycle.volatile.slot");
+      builder.CreateStore(entryAssembled, slot);
+      builder.CreateBr(loop);
+    }
+    auto *condition = new llvm::GlobalVariable(
+        fixture.Module, llvm::Type::getInt1Ty(fixture.Context), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr,
+        "dead_save_cycle_volatile_condition");
+    {
+      llvm::IRBuilder<> builder(loop);
+      llvm::PHINode *phi =
+          builder.CreatePHI(fixture.I64, 2, "cycle.volatile.phi");
+      llvm::Value *slot = builder.CreateInBoundsGEP(
+          fixture.I8, fixture.Frame, {builder.getInt64(64)},
+          "cycle.volatile.slot");
+      llvm::StoreInst *loopStore = builder.CreateStore(phi, slot);
+      loopStore->setVolatile(true);
+      llvm::Value *reload =
+          builder.CreateLoad(fixture.I64, slot, "cycle.volatile.reload");
+      llvm::Value *take = builder.CreateLoad(
+          llvm::Type::getInt1Ty(fixture.Context), condition, "take");
+      builder.CreateCondBr(take, exit, loop);
+      phi->addIncoming(entryAssembled, fixture.Entry);
+      phi->addIncoming(reload, loop);
+    }
+    {
+      llvm::IRBuilder<> builder(exit);
+      fixture.addEscape(builder, 16);
+      builder.CreateRetVoid();
+    }
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(erased == 0,
+                 "closed-cycle volatile save was mistakenly erased");
+    ok &= expect(countFrameStoresAtOffset(*fixture.TargetFunction,
+                                          fixture.Frame, 64) == 2,
+                 "closed-cycle volatile save lost a frame store");
+    ok &= expect(countFrameLoadsAtOffset(*fixture.TargetFunction,
+                                         fixture.Frame, 64) == 1,
+                 "closed-cycle volatile save lost its frame load");
+    ok &= expect(functionReadsRegisterGlobal(*fixture.TargetFunction,
+                                             fixture.Rbx),
+                 "closed-cycle volatile save lost its RBX read");
+    ok &= verifyOk(fixture.Module,
+                   "module failed verifier after cycle volatile test");
+  }
+  // 帧 load 的到达写遇到 volatile / atomic store 时必须返回不可证明。
+  for (bool atomic : {false, true}) {
+    const char *moduleName = atomic
+                                 ? "stack-dead-save-reach-atomic-store"
+                                 : "stack-dead-save-reach-volatile-store";
+    const char *functionName = atomic
+                                   ? "dead_save_reach_atomic_store_callee"
+                                   : "dead_save_reach_volatile_store_callee";
+    EscapedDeadSaveFixture fixture(moduleName, functionName, 32);
+    llvm::IRBuilder<> builder(fixture.Entry);
+    llvm::Value *assembled = buildSplitPartialReadRegisterValue(
+        fixture.Module, builder, fixture.Rbx,
+        fixture.TargetFunction->getArg(0), "reach.atomicity");
+    llvm::Value *slot64 = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(64)}, "reach.slot");
+    llvm::StoreInst *firstStore = builder.CreateStore(assembled, slot64);
+    if (atomic) {
+      firstStore->setAtomic(llvm::AtomicOrdering::Monotonic);
+      firstStore->setAlignment(llvm::Align(8));
+    } else {
+      firstStore->setVolatile(true);
+    }
+    llvm::Value *reload =
+        builder.CreateLoad(fixture.I64, slot64, "reach.reload");
+    llvm::Value *slot72 = builder.CreateInBoundsGEP(
+        fixture.I8, fixture.Frame, {builder.getInt64(72)}, "reach.resave.slot");
+    builder.CreateStore(reload, slot72);
+    fixture.addEscape(builder, 16);
+    builder.CreateRetVoid();
+    fixture.attachSingleRegisterParam(
+        0, /*IntegerRegister=*/0, "RBX", 0, 32);
+    auto units = notdec::bin2llvm::collectRegisterUnits(fixture.Module);
+    auto preserved = makePreservedCalleeSavedMap(
+        fixture.TargetFunction->getName(), {"RBX"});
+    uint64_t erased =
+        notdec::bin2llvm::interface_rewrite_detail::eraseDeadNativeFrameSaves(
+            fixture.Module, units, preserved);
+    ok &= expect(erased == 0,
+                 "reaching volatile/atomic store let a resave be erased");
+    ok &= expect(findFrameStoreAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 64) != nullptr,
+                 "reaching volatile/atomic store was deleted");
+    ok &= expect(findFrameStoreAtOffset(*fixture.TargetFunction,
+                                        fixture.Frame, 72) != nullptr,
+                 "resave over volatile/atomic reaching store was erased");
+    ok &= verifyOk(
+        fixture.Module,
+        "module failed verifier after reaching volatile/atomic store test");
+  }
+  return ok;
+}
+
+bool testDeadFrameSaveSplitEntryRealInterfaceChain() {
+  // 端到端链路：Phase 3 从入口边界 + `!notdec.register.summary` 生成
+  // `%RBX.entry.gap_read` 与 `%RBX.arg` 的位精确重组保存 store；
+  // RSI 未知外部尾参显式拉出 RBX 低 32 位形参，不可达块里的 RDI 入口读在
+  // SimplifyCFG 后变死，由 DIE 删除 RDI 形参并把 `!notdec.register.params`
+  // 中旧的 RBX 槽从 index=1 重排为 index=0；finalize 在 DIE 之后再次执行
+  // `eraseDeadNativeFrameSaves`。最终必须无 gap_read/RBX 读，且元数据槽与
+  // 唯一存活形参 RBX.arg 精确同步。
+  llvm::LLVMContext context;
+  llvm::Module module("stack-dead-frame-save-split-real-chain", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "split_real_chain_sink32");
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "split_real_chain_sink64");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "split_real_chain_escape_sink",
+      module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *unprotectedCall = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "split_real_chain_unprotected", module);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "split_real_chain_callee",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *deadBlock =
+      llvm::BasicBlock::Create(context, "dead.high", callee);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::CallInst *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        i8Type, frame, {builder.getInt64(64)}, "rbx.save.slot");
+    builder.CreateStore(entryRbx, slot);
+    llvm::Value *rbxLowMasked = builder.CreateAnd(
+        entryRbx, builder.getInt64(0xFFFFFF00ULL), "rbx.live.mid");
+    builder.CreateStore(rbxLowMasked, sink64);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64Type, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    llvm::Value *rbxLow32 = builder.CreateTrunc(
+        entryRbx, i32Type, "rbx.tail.low32");
+    llvm::Value *rbxTail = builder.CreateZExt(
+        rbxLow32, i64Type, "rbx.tail.wide");
+    llvm::CallInst *tailCall = builder.CreateCall(unprotectedCall);
+    builder.CreateRetVoid();
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*tailCall, 5);
+    builder.SetInsertPoint(tailCall);
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        llvm::cast<llvm::GlobalVariable>(module.getGlobalVariable("RSI")),
+        i64Type, 64, 0, rbxTail, "RSI.tail.call_in", 5);
+  }
+  {
+    llvm::IRBuilder<> deadBuilder(deadBlock);
+    llvm::Value *deadRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        deadBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.dead.entry");
+    llvm::Value *deadHigh = deadBuilder.CreateLShr(
+        deadRbx, deadBuilder.getInt64(8), "rbx.dead.shift");
+    deadBuilder.CreateStore(deadHigh, sink64);
+    llvm::Value *deadRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        deadBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+        llvm::cast<llvm::GlobalVariable>(module.getGlobalVariable("RDI")),
+        i64Type, 64, 0, nullptr, "RDI.dead.entry");
+    llvm::Value *rdiLow = deadBuilder.CreateTrunc(
+        deadRdi, i32Type, "rdi.dead.low");
+    deadBuilder.CreateStore(rdiLow, sink32);
+    deadBuilder.CreateRetVoid();
+  }
+  auto makeSummaryFact = [&](llvm::StringRef name,
+                             llvm::StringRef mayUseMask,
+                             llvm::StringRef mayBeDefinedMask) {
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "name=" + name.str()),
+        llvm::MDString::get(context, "may_use_entry=true"),
+        llvm::MDString::get(context,
+                            "may_use_entry_mask=" + mayUseMask.str()),
+        llvm::MDString::get(context, "may_be_entry=true"),
+        llvm::MDString::get(context,
+                            "may_be_entry_mask=0xFFFFFFFFFFFFFFFF"),
+        llvm::MDString::get(context, "may_be_defined=false"),
+        llvm::MDString::get(context,
+                            "may_be_defined_mask=" + mayBeDefinedMask.str()),
+        llvm::MDString::get(context, "live_out=false"),
+    };
+    return llvm::MDNode::get(context, fields);
+  };
+  llvm::Metadata *summaryUnits[] = {
+      makeSummaryFact("RBX", "0xFFFFFF00", "0x0"),
+      makeSummaryFact("RDI", "0xFFFFFFFF", "0x0"),
+  };
+  callee->setMetadata("notdec.register.summary",
+                      llvm::MDNode::get(context, summaryUnits));
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "split_real_chain_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    builder.CreateRetVoid();
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 9);
+    builder.SetInsertPoint(call);
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        llvm::cast<llvm::GlobalVariable>(module.getGlobalVariable("RDI")),
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 1), "RDI.call_in", 9);
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rbx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 2), "RBX.call_in", 9);
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "split-entry real chain left boundary nodes");
+  callee = module.getFunction("split_real_chain_callee");
+  caller = module.getFunction("split_real_chain_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "split-entry real chain functions are missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 1 &&
+                   callee->getArg(0)->getType()->isIntegerTy(32) &&
+                   callee->getArg(0)->getName() == "RBX.arg",
+               "DIE did not remove the dead RDI param and keep RBX.arg");
+  ok &= expect(!hasPartialReadCall(*callee),
+               "split-entry real chain kept a partial_read gap_read");
+  ok &= expect(!functionReadsRegisterGlobal(*callee, rbx),
+               "split-entry real chain kept an RBX register read");
+  llvm::AllocaInst *frame = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*callee)) {
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+      if (alloca->hasName() &&
+          alloca->getName().starts_with("notdec_stack.native")) {
+        frame = alloca;
+        break;
+      }
+    }
+  }
+  ok &= expect(frame != nullptr &&
+                   countFrameStoresAtOffset(*callee, frame, 64) == 0,
+               "split-entry dead frame save store survived the real chain");
+  llvm::MDNode *params = callee->getMetadata("notdec.register.params");
+  bool metadataSynced = params != nullptr && params->getNumOperands() == 1;
+  if (metadataSynced) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(
+        params->getOperand(0).get());
+    metadataSynced = entry != nullptr && entry->getNumOperands() == 5;
+    if (metadataSynced) {
+      auto readIndex = [](const llvm::MDOperand &operand) -> unsigned {
+        auto *constant =
+            llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(operand.get());
+        auto *integer = constant != nullptr
+                            ? llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                                  constant->getValue())
+                            : nullptr;
+        return integer != nullptr
+                   ? static_cast<unsigned>(integer->getZExtValue())
+                   : ~0u;
+      };
+      auto *unitNameText =
+          llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(2).get());
+      metadataSynced =
+          readIndex(entry->getOperand(0)) == 0 &&
+          readIndex(entry->getOperand(1)) == 0 && unitNameText != nullptr &&
+          unitNameText->getString() == "RBX" &&
+          readIndex(entry->getOperand(3)) == 0 &&
+          readIndex(entry->getOperand(4)) == 32;
+    }
+  }
+  ok &= expect(metadataSynced,
+               "DIE metadata remap did not reindex RBX to arg 0");
+  llvm::CallInst *call = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (candidate->getCalledFunction() == callee) {
+        call = candidate;
+        break;
+      }
+    }
+  }
+  ok &= expect(call != nullptr && call->arg_size() == 1,
+               "caller call site was not synchronized with DIE param prune");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after split-entry real chain test");
+}
+
 } // namespace
 
 int main() {
@@ -13855,5 +15357,18 @@ int main() {
   ok &= testDualNativeAndAlignedFrameCallsiteIsolation();
   ok &= testAlignedFrameTailCallHasNoCallsiteSpMetadata();
   ok &= testReadNativeCallsiteSpOffsetAlignedIsolation();
+  ok &= testDeadFrameSaveRbxArgumentLeafErased();
+  ok &= testDeadFrameSaveRbxArgumentLeafClosedCycleErased();
+  ok &= testDeadFrameSaveNarrowArgumentWriteKept();
+  ok &= testDeadFrameSaveFullWidthPureArgumentWriteKept();
+  ok &= testDeadFrameSaveNonPreservedOrMixedArgumentKept();
+  ok &= testDeadFrameSaveEscapedSlotArgumentLeafKept();
+  ok &= testDeadFrameSaveSplitEntryBypassesKept();
+  ok &= testDeadFrameSaveZeroConstantOrIdentityErased();
+  ok &= testDeadFrameSaveOverflowAndSharedDagKept();
+  ok &= testDeadFrameSaveSplitEntryTwoArgSlicesWithoutReadKept();
+  ok &= testDeadFrameSaveRegisterParamMetaMalformedKept();
+  ok &= testDeadFrameSaveVolatileAtomicGuardsKeep();
+  ok &= testDeadFrameSaveSplitEntryRealInterfaceChain();
   return ok ? 0 : 1;
 }
