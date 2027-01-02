@@ -1993,9 +1993,10 @@ llvm::APInt resolveCallsitePreservedMask(
   }
   if (callee != nullptr && pinnedSignatures != nullptr) {
     auto pinIt = pinnedSignatures->find(callee->getName().str());
-    if (pinIt != pinnedSignatures->end()) {
+    if (pinIt != pinnedSignatures->end() &&
+        pinIt->second.Returns.has_value()) {
       explicitReturnMask |=
-          masksForRegisterSlots(pinIt->second.Returns, global, regWidth,
+          masksForRegisterSlots(*pinIt->second.Returns, global, regWidth,
                                 units, module, /*skipForbidden=*/false);
     }
   }

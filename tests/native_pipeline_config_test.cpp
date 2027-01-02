@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unistd.h>
 
@@ -1671,6 +1672,314 @@ bool testStageExternalPrototypesPreservesConflict(const std::string &Dir) {
   return Ok;
 }
 
+bool testPartialSignaturePins(const std::string &Dir) {
+  bool Ok = true;
+  const std::string Path = Dir + "/partial-signature.json";
+  std::string Error;
+
+  auto ReturnsOnly = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo",
+           "signature": {"returns": []}}]})",
+      Path, Error);
+  if (!expect(ReturnsOnly.has_value(),
+              "returns-only signature parses: " + Error)) {
+    return false;
+  }
+  const NativeSignaturePin &ReturnsPin =
+      ReturnsOnly->Functions[0].Signature.value();
+  Ok &= expect(!ReturnsPin.Params.has_value(),
+               "returns-only signature leaves Params unset");
+  Ok &= expect(ReturnsPin.Returns.has_value() &&
+                   ReturnsPin.Returns->empty(),
+               "returns-only signature preserves explicit empty Returns");
+  const std::string ReturnsPrinted = printConfig(*ReturnsOnly);
+  Ok &= expect(contains(ReturnsPrinted, "\"returns\": []") &&
+                   !contains(ReturnsPrinted, "\"params\""),
+               "returns-only signature prints returns only");
+  auto ReturnsReparsed = parseText(ReturnsPrinted, Path, Error);
+  if (!expect(ReturnsReparsed.has_value(),
+              "printed returns-only signature re-parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(printConfig(*ReturnsReparsed) == ReturnsPrinted &&
+                   !ReturnsReparsed->Functions[0].Signature->Params.has_value() &&
+                   ReturnsReparsed->Functions[0].Signature->Returns.has_value() &&
+                   ReturnsReparsed->Functions[0].Signature->Returns->empty(),
+               "returns-only signature roundtrips without inventing params");
+
+  auto ParamsOnly = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo",
+           "signature": {"params": ["RDI"]}}]})",
+      Path, Error);
+  if (!expect(ParamsOnly.has_value(),
+              "params-only signature parses: " + Error)) {
+    return false;
+  }
+  const NativeSignaturePin &ParamsPin =
+      ParamsOnly->Functions[0].Signature.value();
+  Ok &= expect(ParamsPin.Params.has_value() &&
+                   ParamsPin.Params->size() == 1 &&
+                   (*ParamsPin.Params)[0].Register == "RDI",
+               "params-only signature parses params array");
+  Ok &= expect(!ParamsPin.Returns.has_value(),
+               "params-only signature leaves Returns unset");
+  const std::string ParamsPrinted = printConfig(*ParamsOnly);
+  Ok &= expect(contains(ParamsPrinted, "\"params\"") &&
+                   !contains(ParamsPrinted, "\"returns\""),
+               "params-only signature prints params only");
+  auto ParamsReparsed = parseText(ParamsPrinted, Path, Error);
+  if (!expect(ParamsReparsed.has_value(),
+              "printed params-only signature re-parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(printConfig(*ParamsReparsed) == ParamsPrinted &&
+                   ParamsReparsed->Functions[0].Signature->Params.has_value() &&
+                   !ParamsReparsed->Functions[0].Signature->Returns.has_value(),
+               "params-only signature roundtrips without inventing returns");
+
+  Error.clear();
+  auto EmptySignature = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo", "signature": {}}]})",
+      Path, Error);
+  Ok &= expect(!EmptySignature.has_value() &&
+                   contains(Error,
+                            "signature needs at least one of params/returns"),
+               "empty signature object is rejected (got: " + Error + ")");
+
+  Error.clear();
+  auto ReturnsPreservesConflict = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo",
+           "signature": {"returns": ["RAX"]},
+           "preserves": ["RAX"]}]})",
+      Path, Error);
+  Ok &= expect(
+      !ReturnsPreservesConflict.has_value() &&
+          contains(Error,
+                   "functions[0].preserves: conflicts with returns on "
+                   "register 'RAX'"),
+      "returns-only signature still conflicts with preserves (got: " + Error +
+          ")");
+
+  Error.clear();
+  auto ParamsPreservesCompatible = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo",
+           "signature": {"params": ["RDI"]},
+           "preserves": ["RAX"]}]})",
+      Path, Error);
+  Ok &= expect(
+      ParamsPreservesCompatible.has_value() &&
+          ParamsPreservesCompatible->Functions[0].Preserves.has_value(),
+      "params-only signature is compatible with preserves: " + Error);
+
+  // NativePipeline 的跨条目冲突检查同样只在 Returns 钉死时生效：仅 Params
+  // 的签名与 preserves 并存不应误报返回冲突。
+  llvm::LLVMContext Context;
+  llvm::Module Module("partial-signature-pipeline", Context);
+  for (const char *Name : {"RAX", "RDI", "RSP"}) {
+    (void)addTestRegisterGlobal(Module, Name);
+  }
+  attachTestAbiRaxOutput(Module);
+  (void)llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "ext_target", Module);
+  std::string PipelineError;
+  auto PipelineConfig = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"},
+           "signature": {"params": ["RDI"]}},
+          {"select": {"name": "ext_target"}, "preserves": ["RAX"]}],
+          "callsites": [
+            {"caller": "caller_fn", "callee": "ext_target", "block": "entry",
+             "occurrence": 0, "preserves": ["RAX"]}]})",
+      Path, PipelineError);
+  if (!expect(PipelineConfig.has_value(),
+              "params-only pipeline config parses: " + PipelineError)) {
+    return false;
+  }
+  NativePipelineContext Pipeline{Module, *PipelineConfig};
+  Ok &= expect(runNativePipeline(Pipeline, PipelineError),
+               "params-only signature does not conflict with preserves "
+               "(got: " + PipelineError + ")");
+  return Ok;
+}
+
+bool testPartialSignaturePinMergeAndProgrammaticValidation(
+    const std::string &Dir) {
+  bool Ok = true;
+  const std::string Path = Dir + "/partial-signature-merge.json";
+  std::string Error;
+
+  auto makeModule = [](llvm::LLVMContext &Context) {
+    auto Module = std::make_unique<llvm::Module>("partial-signature-merge",
+                                                  Context);
+    for (const char *Name : {"RAX", "RDX", "RDI", "RSP"}) {
+      (void)addTestRegisterGlobal(*Module, Name);
+    }
+    attachTestAbiRaxOutput(*Module);
+    (void)llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {}, false),
+        llvm::GlobalValue::ExternalLinkage, "ext_target", *Module);
+    return Module;
+  };
+
+  // 同一函数两条互补 functions[]：先 returns: []，再 params: ["RDI"]；
+  // 合并后的 PinnedSignatures 必须同时保留两侧，不能后一条覆盖前一条。
+  auto MergeConfig = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"}, "signature": {"returns": []}},
+          {"select": {"name": "ext_target"},
+           "signature": {"params": ["RDI"]}}]})",
+      Path, Error);
+  if (expect(MergeConfig.has_value(),
+             "complementary signature config parses: " + Error)) {
+    llvm::LLVMContext Context;
+    std::unique_ptr<llvm::Module> Module = makeModule(Context);
+    NativePipelineContext Pipeline{*Module, *MergeConfig};
+    Ok &= expect(runNativePipeline(Pipeline, Error),
+                 "complementary signatures merge (got: " + Error + ")");
+    auto MergedIt = Pipeline.PinnedSignatures.find("ext_target");
+    Ok &= expect(MergedIt != Pipeline.PinnedSignatures.end() &&
+                     MergedIt->second.Params.has_value() &&
+                     MergedIt->second.Params->size() == 1 &&
+                     (*MergedIt->second.Params)[0].Register == "RDI" &&
+                     MergedIt->second.Returns.has_value() &&
+                     MergedIt->second.Returns->empty(),
+                 "complementary signatures did not keep both params and "
+                 "returns");
+  } else {
+    Ok = false;
+  }
+
+  // 同一函数先 returns: ["RAX"]、再 params: ["RDI"]、再 preserves: ["RAX"]：
+  // 合并后的 Returns 必须继续参与 preserves 冲突检查。
+  Error.clear();
+  auto ConflictConfig = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"},
+           "signature": {"returns": ["RAX"]}},
+          {"select": {"name": "ext_target"},
+           "signature": {"params": ["RDI"]}},
+          {"select": {"name": "ext_target"}, "preserves": ["RAX"]}]})",
+      Path, Error);
+  if (expect(ConflictConfig.has_value(),
+             "merge-then-preserves config parses: " + Error)) {
+    llvm::LLVMContext Context;
+    std::unique_ptr<llvm::Module> Module = makeModule(Context);
+    NativePipelineContext Pipeline{*Module, *ConflictConfig};
+    std::string ConflictError;
+    bool Ran = runNativePipeline(Pipeline, ConflictError);
+    Ok &= expect(
+        !Ran &&
+            contains(ConflictError,
+                     "functions[2].preserves: conflicts with returns on "
+                     "register 'RAX'"),
+        "merged returns did not conflict with preserves (got: " +
+            ConflictError + ")");
+  } else {
+    Ok = false;
+  }
+
+  // 同侧重复声明必须 fail-closed：各侧只在值完全一致时幂等接受。
+  auto RunPipelineCase = [&](const std::string &Text,
+                             const std::string &Label, std::string &OutError) {
+    Error.clear();
+    auto Config = parseText(Text, Path, Error);
+    if (!expect(Config.has_value(), Label + " config parses: " + Error)) {
+      return false;
+    }
+    llvm::LLVMContext Context;
+    std::unique_ptr<llvm::Module> Module = makeModule(Context);
+    NativePipelineContext Pipeline{*Module, *Config};
+    OutError.clear();
+    return runNativePipeline(Pipeline, OutError);
+  };
+
+  std::string DuplicateError;
+  Ok &= expect(
+      !RunPipelineCase(
+          R"({"schema_version": 1, "pipeline": [], "functions": [
+              {"select": {"name": "ext_target"},
+               "signature": {"returns": ["RAX"]}},
+              {"select": {"name": "ext_target"},
+               "signature": {"returns": ["RDX"]}}]})",
+          "duplicate returns conflict", DuplicateError) &&
+          contains(DuplicateError,
+                   "functions[1].signature.returns: conflicting duplicate "
+                   "signature.returns for 'ext_target'"),
+      "same-side returns conflict rejected (got: " + DuplicateError + ")");
+  Ok &= expect(
+      !RunPipelineCase(
+          R"({"schema_version": 1, "pipeline": [], "functions": [
+              {"select": {"name": "ext_target"},
+               "signature": {"params": ["RDI"]}},
+              {"select": {"name": "ext_target"},
+               "signature": {"params": ["RAX"]}}]})",
+          "duplicate params conflict", DuplicateError) &&
+          contains(DuplicateError,
+                   "functions[1].signature.params: conflicting duplicate "
+                   "signature.params for 'ext_target'"),
+      "same-side params conflict rejected (got: " + DuplicateError + ")");
+
+  std::string IdempotentError;
+  Ok &= expect(
+      RunPipelineCase(
+          R"({"schema_version": 1, "pipeline": [], "functions": [
+              {"select": {"name": "ext_target"},
+               "signature": {"params": ["RDI"], "returns": ["RAX"]}},
+              {"select": {"name": "ext_target"},
+               "signature": {"params": ["RDI"], "returns": ["RAX"]}}]})",
+          "identical duplicate signature", IdempotentError),
+      "identical same-side duplicate signature accepted (got: " +
+          IdempotentError + ")");
+
+  std::string CallsitePreservesError;
+  Ok &= expect(
+      !RunPipelineCase(
+          R"({"schema_version": 1, "pipeline": [], "functions": [
+              {"select": {"name": "ext_target"},
+               "signature": {"returns": ["RAX"]}},
+              {"select": {"name": "ext_target"},
+               "signature": {"params": ["RDI"]}}],
+              "callsites": [
+                {"caller": "caller_fn", "callee": "ext_target",
+                 "block": "entry", "occurrence": 0,
+                 "preserves": ["RAX"]}]})",
+          "merged returns callsite preserves conflict", CallsitePreservesError) &&
+          contains(CallsitePreservesError,
+                   "callsites[0].preserves: conflicts with returns on "
+                   "register 'RAX'"),
+      "merged returns conflicts with callsite preserves (got: " +
+          CallsitePreservesError + ")");
+
+  // 程序化构造双空 NativeSignaturePin{}：绕过 JSON 解析器后仍必须由
+  // applyFunctionClaims 的 validateSignaturePin 拒绝。
+  Error.clear();
+  llvm::LLVMContext ProgrammaticContext;
+  std::unique_ptr<llvm::Module> ProgrammaticModule =
+      makeModule(ProgrammaticContext);
+  NativeConfig ProgrammaticConfig;
+  NativeFunctionConfig Claim;
+  Claim.Select.Name = "ext_target";
+  Claim.Signature = NativeSignaturePin{};
+  ProgrammaticConfig.Functions.push_back(Claim);
+  NativePipelineContext ProgrammaticPipeline{*ProgrammaticModule,
+                                             ProgrammaticConfig};
+  std::string ProgrammaticError;
+  Ok &= expect(
+      !runNativePipeline(ProgrammaticPipeline, ProgrammaticError) &&
+          contains(ProgrammaticError,
+                   "functions[0].signature: signature needs at least one of "
+                   "params/returns"),
+      "programmatic empty signature rejected (got: " + ProgrammaticError +
+          ")");
+  return Ok;
+}
+
 } // namespace
 
 int main() {
@@ -1695,6 +2004,8 @@ int main() {
   Ok &= testPreservesHints(Dir);
   Ok &= testPreservesPipelineConflictValidation(Dir);
   Ok &= testStageExternalPrototypesPreservesConflict(Dir);
+  Ok &= testPartialSignaturePins(Dir);
+  Ok &= testPartialSignaturePinMergeAndProgrammaticValidation(Dir);
   std::filesystem::remove_all(Dir);
   if (!Ok) {
     return EXIT_FAILURE;

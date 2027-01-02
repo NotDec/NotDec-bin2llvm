@@ -181,17 +181,21 @@ void InterfaceRewriter::applyForcedAbiAndPinnedShapes() {
       continue;
     }
     SignatureShape pinned = shape;
-    if (!buildSlotsFromSpecs(pinIt->second.Params, pinned.Params)) {
-      llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
-                      "params for "
-                   << name << "\n";
-      continue;
+    if (pinIt->second.Params.has_value()) {
+      if (!buildSlotsFromSpecs(*pinIt->second.Params, pinned.Params)) {
+        llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
+                        "params for "
+                     << name << "\n";
+        continue;
+      }
     }
-    if (!buildSlotsFromSpecs(pinIt->second.Returns, pinned.Returns)) {
-      llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
-                      "returns for "
-                   << name << "\n";
-      continue;
+    if (pinIt->second.Returns.has_value()) {
+      if (!buildSlotsFromSpecs(*pinIt->second.Returns, pinned.Returns)) {
+        llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
+                        "returns for "
+                     << name << "\n";
+        continue;
+      }
     }
     shape = std::move(pinned);
   }

@@ -5263,11 +5263,15 @@ bool testPinnedSignaturesEndToEnd() {
   makeRoot("pinned_void_root", 7);
 
   notdec::bin2llvm::NativeSignaturePin i8Pin;
-  i8Pin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
-  i8Pin.Returns.push_back(
+  i8Pin.Params.emplace();
+  i8Pin.Params->push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  i8Pin.Returns.emplace();
+  i8Pin.Returns->push_back(
       notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 8});
   notdec::bin2llvm::NativeSignaturePin voidPin;
-  voidPin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  voidPin.Params.emplace();
+  voidPin.Params->push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  voidPin.Returns.emplace();
 
   notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
   notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
@@ -5309,6 +5313,829 @@ bool testPinnedSignaturesEndToEnd() {
   }
   return ok && verifyOk(module,
                         "module failed verifier after pinned signature test");
+}
+
+// 部分覆盖（仅 returns: []）：根函数仍自动推断 6 个寄存器形参与
+// stack+8/stack+16 栈形参前缀，返回类型钉成 void，且不残留 @RSP/@RAX 读。
+bool testPartialPinnedReturnsPreservesMultiStackParamsRoot() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-returns-root", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  const char *integerNames[] = {"RDI", "RSI", "RDX", "RCX", "R8", "R9"};
+  for (const char *name : integerNames) {
+    (void)createRegisterGlobal(module, name);
+  }
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_multi_stack_root_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_multi_stack_root", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::Value *combined = nullptr;
+    for (const char *name : integerNames) {
+      llvm::GlobalVariable *reg = module.getGlobalVariable(name);
+      llvm::Value *loaded =
+          loadRegister(builder, reg, name, std::string(name) + ".value");
+      combined = combined == nullptr
+                     ? loaded
+                     : builder.CreateOr(combined, loaded,
+                                        std::string(name) + ".combined");
+    }
+    llvm::Value *spValue =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    for (uint64_t offset : {8ULL, 16ULL}) {
+      llvm::Value *address = builder.CreateAdd(
+          spValue, llvm::ConstantInt::get(i64Type, offset),
+          "stack." + llvm::Twine(offset) + ".address");
+      llvm::Value *loaded = builder.CreateLoad(
+          i64Type, builder.CreateIntToPtr(address, ptrType),
+          "stack." + llvm::Twine(offset) + ".load");
+      combined = builder.CreateOr(combined, loaded,
+                                  "stack." + llvm::Twine(offset) + ".combined");
+    }
+    builder.CreateStore(combined, sink);
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 7), "RAX");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Returns.emplace();
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_returns_multi_stack_root"] = pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial returns root left boundary nodes");
+  root = module.getFunction("partial_returns_multi_stack_root");
+  ok &= expect(root != nullptr, "partial returns root is missing");
+  if (root != nullptr) {
+    ok &= expect(root->getReturnType()->isVoidTy(),
+                 "partial returns root was not rewritten to void");
+    ok &= expect(root->arg_size() == 8,
+                 "partial returns root did not keep 6 register + 2 stack "
+                 "params");
+    if (root->arg_size() == 8) {
+      for (size_t index = 0; index < 6; ++index) {
+        llvm::Argument &arg = *root->getArg(index);
+        std::string expected =
+            std::string(integerNames[index]) + ".arg";
+        ok &= expect(arg.getType()->isIntegerTy(64) &&
+                         arg.getName() == expected,
+                     "partial returns root lost or reordered register param");
+      }
+      ok &= expect(root->getArg(6)->getType()->isIntegerTy(64) &&
+                       root->getArg(6)->getName() == "stack+8.arg" &&
+                       root->getArg(7)->getType()->isIntegerTy(64) &&
+                       root->getArg(7)->getName() == "stack+16.arg",
+                   "partial returns root lost or reordered stack params");
+    }
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "partial returns root kept a residual @RSP read");
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "partial returns root kept a residual @RAX read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial returns root test");
+}
+
+// 部分覆盖（仅 returns: []）的内部 callee：appendInternalStackParams 收集的
+// 寄存器形参与 stack+8/stack+16 前缀必须保留，并通过 refineInternalStackParams
+// 精化后与 caller 调用点对齐。
+bool testPartialPinnedReturnsPreservesMultiStackParamsCallee() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-returns-callee", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  const char *integerNames[] = {"RDI", "RSI", "RDX", "RCX", "R8", "R9"};
+  for (const char *name : integerNames) {
+    (void)createRegisterGlobal(module, name);
+  }
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_multi_stack_callee_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_multi_stack_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *combined = nullptr;
+    for (const char *name : integerNames) {
+      llvm::GlobalVariable *reg = module.getGlobalVariable(name);
+      llvm::Value *loaded =
+          loadRegister(builder, reg, name, std::string(name) + ".value");
+      combined = combined == nullptr
+                     ? loaded
+                     : builder.CreateOr(combined, loaded,
+                                        std::string(name) + ".combined");
+    }
+    llvm::Value *spValue =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    for (uint64_t offset : {8ULL, 16ULL}) {
+      llvm::Value *address = builder.CreateAdd(
+          spValue, llvm::ConstantInt::get(i64Type, offset),
+          "stack." + llvm::Twine(offset) + ".address");
+      llvm::Value *loaded = builder.CreateLoad(
+          i64Type, builder.CreateIntToPtr(address, ptrType),
+          "stack." + llvm::Twine(offset) + ".load");
+      combined = builder.CreateOr(combined, loaded,
+                                  "stack." + llvm::Twine(offset) + ".combined");
+    }
+    builder.CreateStore(combined, sink);
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 9), "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_multi_stack_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *spValue =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *adjusted = builder.CreateSub(
+        spValue, llvm::ConstantInt::get(i64Type, 32), "RSP.adjust");
+    storeRegister(builder, rsp, adjusted, "RSP");
+    for (size_t index = 0; index < 6; ++index) {
+      llvm::GlobalVariable *reg =
+          module.getGlobalVariable(integerNames[index]);
+      storeRegister(builder, reg,
+                    llvm::ConstantInt::get(i64Type, 0x10 + index),
+                    integerNames[index]);
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+      llvm::Value *slot = builder.CreateInBoundsGEP(
+          i8Type, frame,
+          llvm::ConstantInt::get(i64Type, index * 8),
+          "outgoing.slot." + llvm::Twine(index));
+      builder.CreateStore(
+          llvm::ConstantInt::get(i64Type, 0x100 + index), slot);
+    }
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Returns.emplace();
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_returns_multi_stack_callee"] = pin;
+  demandOptions.PinnedSignatures["partial_returns_multi_stack_caller"] = pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial returns callee left boundary nodes");
+  callee = module.getFunction("partial_returns_multi_stack_callee");
+  caller = module.getFunction("partial_returns_multi_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial returns callee/caller missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isVoidTy(),
+                 "partial returns callee was not rewritten to void");
+    ok &= expect(callee->arg_size() == 8,
+                 "partial returns callee did not keep 6 register + 2 stack "
+                 "params");
+    if (callee->arg_size() == 8) {
+      for (size_t index = 0; index < 6; ++index) {
+        llvm::Argument &arg = *callee->getArg(index);
+        std::string expected =
+            std::string(integerNames[index]) + ".arg";
+        ok &= expect(arg.getType()->isIntegerTy(64) &&
+                         arg.getName() == expected,
+                     "partial returns callee lost or reordered register param");
+      }
+      ok &= expect(callee->getArg(6)->getName() == "stack+8.arg" &&
+                       callee->getArg(7)->getName() == "stack+16.arg",
+                   "partial returns callee lost or reordered stack params");
+    }
+    ok &= expect(!functionHasRegisterRead(*callee, rax),
+                 "partial returns callee kept a residual @RAX read");
+  }
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "partial_returns_multi_stack_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 8,
+                 "partial returns caller did not pass all 8 arguments");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "partial returns callee test kept a residual @RSP read");
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "partial returns callee test kept a residual @RAX read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial returns callee test");
+}
+
+// 部分覆盖（仅 params: ["RDI"]）：无调用者根函数仍自动保留 ABI 返回值。
+bool testPartialPinnedParamsOnlyKeepsAutoReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-params-auto-return", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_params_auto_return_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_params_auto_return_root", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::Value *arg =
+        loadRegister(builder, rdi, "RDI", "partial.params.arg");
+    builder.CreateStore(arg, sink);
+    storeRegister(builder, rax,
+                  llvm::ConstantInt::get(
+                      llvm::Type::getInt64Ty(context), 11),
+                  "RAX");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *i32Root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_params_auto_return_i32_root", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", i32Root));
+    llvm::Value *arg =
+        loadRegister(builder, rdi, "RDI", "partial.params.i32.arg");
+    builder.CreateStore(arg, sink);
+    llvm::Value *low = builder.CreateTrunc(
+        arg, llvm::Type::getInt32Ty(context), "partial.params.i32.low");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        llvm::Type::getInt32Ty(context), 32, 0, low,
+        "partial.params.i32.return");
+    builder.CreateRetVoid();
+  }
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Params.emplace();
+  pin.Params->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_params_auto_return_root"] = pin;
+  demandOptions.PinnedSignatures["partial_params_auto_return_i32_root"] =
+      pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial params root left boundary nodes");
+  root = module.getFunction("partial_params_auto_return_root");
+  i32Root = module.getFunction("partial_params_auto_return_i32_root");
+  ok &= expect(root != nullptr && i32Root != nullptr,
+               "partial params roots are missing");
+  if (root != nullptr) {
+    ok &= expect(root->getReturnType()->isIntegerTy(64),
+                 "params-only pin suppressed the auto-inferred i64 return");
+    ok &= expect(root->arg_size() == 1 &&
+                     root->getArg(0)->getType()->isIntegerTy(64) &&
+                     root->getArg(0)->getName() == "RDI.arg",
+                 "params-only pin did not keep the pinned RDI parameter");
+  }
+  if (i32Root != nullptr) {
+    ok &= expect(i32Root->getReturnType()->isIntegerTy(32),
+                 "params-only pin suppressed the auto-inferred i32 return");
+    ok &= expect(i32Root->arg_size() == 1 &&
+                     i32Root->getArg(0)->getType()->isIntegerTy(64) &&
+                     i32Root->getArg(0)->getName() == "RDI.arg",
+                 "params-only i32 root did not keep the pinned RDI parameter");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "params-only auto return kept a residual @RAX read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial params auto return");
+}
+
+// 部分覆盖（仅 returns: []）的 void callee 被 caller 调用并读取 RAX：不得
+// 反灌 LiveOut[RAX] 或长出 RAX 形参，caller 保留边界寄存器读。
+bool testPartialPinnedVoidCalleeBlocksReturnLeakEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-void-callee-leak", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_void_callee_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_void_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "callee.arg"),
+                        sink);
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 7), "RAX");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_void_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 5), "RDI");
+    builder.CreateCall(callee);
+    llvm::Value *returned = loadRegister(builder, rax, "RAX", "returned");
+    builder.CreateStore(returned, sink);
+    builder.CreateRetVoid();
+  }
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Returns.emplace();
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_void_callee"] = pin;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "partial void demand analysis modified the module");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "partial void callee test left boundary nodes");
+  callee = module.getFunction("partial_void_callee");
+  caller = module.getFunction("partial_void_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial void callee/caller missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isVoidTy(),
+                 "partial void callee was not kept void");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName() == "RDI.arg",
+                 "partial void callee gained a RAX param or lost auto RDI "
+                 "param");
+    ok &= expect(!functionHasRegisterRead(*callee, rax),
+                 "partial void callee kept a residual @RAX read");
+  }
+  if (caller != nullptr) {
+    const llvm::CallBase *call =
+        findCallTo(*caller, "partial_void_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getType()->isVoidTy(),
+                 "partial void caller call did not stay (RDI) -> void");
+    ok &= expect(functionHasRegisterRead(*caller, rax),
+                 "blocked void callee return did not fall back to caller "
+                 "@RAX read");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial void callee test");
+}
+
+// 部分覆盖（仅 params: ["RDI"]）钉死在有直接 caller 的内部 callee 上：
+// 调用点按钉死形参重写（传 1 个 RDI 实参），同时 callee 自动推断的
+// i64 返回值（RAX）必须保留，call 调用结果类型与返回值继续被 caller 消费。
+bool testPartialPinnedParamsOnlyInternalCalleeCallSite() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-params-internal-callee", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_params_internal_callee_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_params_internal_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *arg =
+        loadRegister(builder, rdi, "RDI", "callee.arg");
+    builder.CreateStore(arg, sink);
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 42), "RAX");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_params_internal_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 5), "RDI");
+    builder.CreateCall(callee);
+    llvm::Value *returned = loadRegister(builder, rax, "RAX", "returned");
+    builder.CreateStore(returned, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Params.emplace();
+  pin.Params->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_params_internal_callee"] = pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial params internal callee left boundary nodes");
+  callee = module.getFunction("partial_params_internal_callee");
+  caller = module.getFunction("partial_params_internal_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial params internal callee/caller missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                 "params-only pin suppressed the callee auto return");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64) &&
+                     callee->getArg(0)->getName() == "RDI.arg",
+                 "params-only pin did not pin the callee RDI parameter");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call =
+        findCallTo(*caller, "partial_params_internal_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getType()->isIntegerTy(64),
+                 "caller call site was not rewritten to (i64) -> i64");
+    if (call != nullptr && call->arg_size() == 1) {
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(constant != nullptr && constant->getZExtValue() == 5,
+                   "caller call site did not forward pinned RDI argument");
+    }
+    ok &= expect(!functionHasRegisterRead(*caller, rax),
+                 "caller kept a residual @RAX read after auto return keep");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rdi) == 0,
+               "partial params internal callee test kept a residual @RDI "
+               "read");
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "partial params internal callee test kept a residual @RAX "
+               "read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial params internal "
+                   "callee test");
+}
+
+// 部分覆盖（仅 returns: []）的内部 callee + 直接 caller 缺少 stack+16
+// 栈实参：refineInternalStackParams 必须截断缺失的栈形参，callee 与调用点
+// 两侧都只保留可读前缀（RDI + stack+8），不得强留两边不对齐的 stack+16。
+bool testPartialPinnedReturnsTruncatesMissingStackArgs() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-returns-stack-truncate", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_truncate_stack_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_trunc_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *arg = loadRegister(builder, rdi, "RDI", "rdi.arg");
+    builder.CreateStore(arg, sink);
+    llvm::Value *spValue =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    for (uint64_t offset : {8ULL, 16ULL}) {
+      llvm::Value *address = builder.CreateAdd(
+          spValue, llvm::ConstantInt::get(i64Type, offset),
+          "stack." + llvm::Twine(offset) + ".address");
+      llvm::Value *loaded = builder.CreateLoad(
+          i64Type, builder.CreateIntToPtr(address, ptrType),
+          "stack." + llvm::Twine(offset) + ".load");
+      builder.CreateStore(loaded, sink);
+    }
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 9), "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_trunc_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *spValue =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *adjusted = builder.CreateSub(
+        spValue, llvm::ConstantInt::get(i64Type, 32), "RSP.adjust");
+    storeRegister(builder, rsp, adjusted, "RSP");
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x11), "RDI");
+    llvm::Value *slot0 = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 0),
+        "outgoing.slot.0");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x100), slot0);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Returns.emplace();
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_returns_trunc_callee"] = pin;
+  demandOptions.PinnedSignatures["partial_returns_trunc_caller"] = pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial returns stack truncation left boundary nodes");
+  callee = module.getFunction("partial_returns_trunc_callee");
+  caller = module.getFunction("partial_returns_trunc_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial returns stack truncation functions missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isVoidTy(),
+                 "partial returns truncation callee was not kept void");
+    ok &= expect(callee->arg_size() == 2,
+                 "missing stack+16 argument was not truncated from callee");
+    if (callee->arg_size() == 2) {
+      ok &= expect(callee->getArg(0)->getName() == "RDI.arg" &&
+                       callee->getArg(1)->getName() == "stack+8.arg",
+                   "truncated callee kept the wrong stack parameter prefix");
+    }
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call =
+        findCallTo(*caller, "partial_returns_trunc_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "caller call site did not match the truncated stack param "
+                 "prefix");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial returns stack "
+                   "truncation test");
+}
+
+// returns: [] 钉死并配合 params: ["RDI"] 的内部 callee 在接口重建后保留
+// 一个未使用的 RDI 形参；Phase 3 后置 DIE 必须通过 PinnedSignatures ->
+// PinnedFunctionNames 保护钉死函数，不得删掉该形参或改写调用点。
+bool testPartialPinnedReturnsProtectedFromDIE() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-partial-returns-die-guard", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_die_guard_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_die_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    // 函数体不读取 RDI：钉死的 RDI 形参在重建后的 IR 里完全未被使用，
+    // 若后置 DIE 漏掉 PinnedFunctionNames 保护就会裁掉该形参。
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sink);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "partial_returns_die_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 5), "RDI");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Params.emplace();
+  pin.Params->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  pin.Returns.emplace();
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["partial_returns_die_callee"] = pin;
+  demandOptions.PinnedSignatures["partial_returns_die_caller"] = pin;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial returns DIE guard test left boundary nodes");
+  callee = module.getFunction("partial_returns_die_callee");
+  caller = module.getFunction("partial_returns_die_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial returns DIE guard functions missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isVoidTy(),
+                 "partial returns DIE guard callee lost void return");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName() == "RDI.arg" &&
+                     callee->getArg(0)->use_empty(),
+                 "pinned returns: [] callee was not protected from DIE "
+                 "parameter pruning");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call =
+        findCallTo(*caller, "partial_returns_die_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "DIE rewrote the call site of a pinned returns: [] callee");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after partial returns DIE "
+                        "guard test");
+}
+
+// 既有显式 params: [] 仍精确固定为 0 形参；不写 returns 时返回值仍自动推断。
+bool testExplicitEmptyParamsPinFixesZeroParams() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-explicit-empty-params", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "explicit_empty_params_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto makeRoot = [&](llvm::StringRef name,
+                      uint64_t returnConstant) -> llvm::Function * {
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "arg.value"),
+                        sink);
+    storeRegister(builder, rax,
+                  llvm::ConstantInt::get(i64Type, returnConstant), "RAX");
+    builder.CreateRetVoid();
+    return root;
+  };
+  makeRoot("pinned_empty_params_auto_return_root", 3);
+  makeRoot("pinned_empty_params_void_root", 4);
+
+  notdec::bin2llvm::NativeSignaturePin paramsOnly;
+  paramsOnly.Params.emplace();
+  notdec::bin2llvm::NativeSignaturePin paramsAndVoid;
+  paramsAndVoid.Params.emplace();
+  paramsAndVoid.Returns.emplace();
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["pinned_empty_params_auto_return_root"] =
+      paramsOnly;
+  demandOptions.PinnedSignatures["pinned_empty_params_void_root"] =
+      paramsAndVoid;
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                          demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "explicit empty params test left boundary nodes");
+  llvm::Function *autoReturnRoot =
+      module.getFunction("pinned_empty_params_auto_return_root");
+  llvm::Function *voidRoot =
+      module.getFunction("pinned_empty_params_void_root");
+  ok &= expect(autoReturnRoot != nullptr && voidRoot != nullptr,
+               "explicit empty params roots are missing");
+  if (autoReturnRoot != nullptr) {
+    ok &= expect(autoReturnRoot->arg_size() == 0,
+                 "explicit params: [] did not pin zero parameters");
+    ok &= expect(autoReturnRoot->getReturnType()->isIntegerTy(64),
+                 "explicit params: [] suppressed the auto-inferred i64 "
+                 "return");
+  }
+  if (voidRoot != nullptr) {
+    ok &= expect(voidRoot->arg_size() == 0 &&
+                     voidRoot->getReturnType()->isVoidTy(),
+                 "explicit params: [] + returns: [] did not pin void()");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after explicit empty params test");
 }
 
 // CallsiteHints vararg_int_args=0：多余整数尾巴既不进入 Phase 2 初始观察值，
@@ -20303,6 +21130,14 @@ int main() {
   ok &= testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca();
   ok &= testUserExternalPrototypeNoreturnAndVoid();
   ok &= testPinnedSignaturesEndToEnd();
+  ok &= testPartialPinnedReturnsPreservesMultiStackParamsRoot();
+  ok &= testPartialPinnedReturnsPreservesMultiStackParamsCallee();
+  ok &= testPartialPinnedParamsOnlyKeepsAutoReturn();
+  ok &= testPartialPinnedParamsOnlyInternalCalleeCallSite();
+  ok &= testPartialPinnedReturnsTruncatesMissingStackArgs();
+  ok &= testPartialPinnedReturnsProtectedFromDIE();
+  ok &= testPartialPinnedVoidCalleeBlocksReturnLeakEndToEnd();
+  ok &= testExplicitEmptyParamsPinFixesZeroParams();
   ok &= testCallsiteVarArgHintIntZeroEndToEnd();
   ok &= testCallsiteIndirectParamsAndReturnsEndToEnd();
   ok &= testIndirectTailTrampolineHintsForwardParamsAndVoidReturn();

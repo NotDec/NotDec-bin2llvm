@@ -11,6 +11,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
@@ -55,6 +56,10 @@ unsigned unitWidth(const RegisterUnit &unit);
 llvm::APInt rangeMask(unsigned width, uint64_t offset, unsigned partWidth);
 llvm::APInt normalize(const llvm::APInt &mask, unsigned width);
 unsigned naturalAbiEnvelopeWidth(unsigned activeBits, unsigned registerBits);
+bool hasPinnedParams(const NativeRegisterDemandOptions &Options,
+                     llvm::StringRef Name);
+bool hasPinnedReturns(const NativeRegisterDemandOptions &Options,
+                      llvm::StringRef Name);
 bool nativeFrameEscapes(llvm::AllocaInst &frame);
 // 逃逸帧安全低区：沿与 nativeFrameEscapes 一致的派生链追踪每个值相对
 // frame 的唯一常量字节偏移。逃逸点全部有精确常量偏移、且最小逃逸偏移

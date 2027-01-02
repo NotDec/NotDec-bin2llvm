@@ -20,8 +20,8 @@ struct NativeRegisterSlotSpec {
 
 // 用户按函数钉死的输入/输出寄存器（配置 `functions[].signature`）。
 struct NativeSignaturePin {
-  std::vector<NativeRegisterSlotSpec> Params;
-  std::vector<NativeRegisterSlotSpec> Returns;
+  std::optional<std::vector<NativeRegisterSlotSpec>> Params;
+  std::optional<std::vector<NativeRegisterSlotSpec>> Returns;
 };
 
 // 单个调用点的语义覆盖（配置/语义提示文件的 `callsites[]`）。这些信息静态

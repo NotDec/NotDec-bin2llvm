@@ -992,14 +992,30 @@ bool parseFunctionConfig(const Object &Item, StringRef Path,
                    joinPath(Path, "signature"), Error)) {
       return false;
     }
+    const bool HasParams = SignatureObject->get("params") != nullptr;
+    const bool HasReturns = SignatureObject->get("returns") != nullptr;
+    if (!HasParams && !HasReturns) {
+      return fail(Error, joinPath(Path, "signature"),
+                  "signature needs at least one of params/returns");
+    }
     NativeSignaturePin Pin;
-    if (!parseRegisterSlotArray(*SignatureObject, "params", Pin.Params,
-                                joinPath(joinPath(Path, "signature"), "params"),
-                                Error) ||
-        !parseRegisterSlotArray(
-            *SignatureObject, "returns", Pin.Returns,
-            joinPath(joinPath(Path, "signature"), "returns"), Error)) {
-      return false;
+    if (HasParams) {
+      std::vector<NativeRegisterSlotSpec> Params;
+      if (!parseRegisterSlotArray(
+              *SignatureObject, "params", Params,
+              joinPath(joinPath(Path, "signature"), "params"), Error)) {
+        return false;
+      }
+      Pin.Params = std::move(Params);
+    }
+    if (HasReturns) {
+      std::vector<NativeRegisterSlotSpec> Returns;
+      if (!parseRegisterSlotArray(
+              *SignatureObject, "returns", Returns,
+              joinPath(joinPath(Path, "signature"), "returns"), Error)) {
+        return false;
+      }
+      Pin.Returns = std::move(Returns);
     }
     Function.Signature = std::move(Pin);
   }
@@ -1007,8 +1023,9 @@ bool parseFunctionConfig(const Object &Item, StringRef Path,
     std::vector<NativeRegisterSlotSpec> Slots;
     std::string PreservesPath = joinPath(Path, "preserves");
     std::optional<std::vector<NativeRegisterSlotSpec>> SignatureReturns;
-    if (Function.Signature) {
-      SignatureReturns = Function.Signature->Returns;
+    if (Function.Signature.has_value() &&
+        Function.Signature->Returns.has_value()) {
+      SignatureReturns = *Function.Signature->Returns;
     }
     if (!parseRegisterSlotArray(Item, "preserves", Slots, PreservesPath,
                                 Error) ||
@@ -1980,20 +1997,20 @@ void printNativeConfig(const NativeConfig &Config, llvm::raw_ostream &OS) {
                 return Slot;
               };
               Object Signature;
-              Array Params;
-              for (const NativeRegisterSlotSpec &Spec :
-                   Function.Signature->Params) {
-                Params.push_back(slotJson(Spec));
-              }
-              Array Returns;
-              for (const NativeRegisterSlotSpec &Spec :
-                   Function.Signature->Returns) {
-                Returns.push_back(slotJson(Spec));
-              }
-              if (!Params.empty()) {
+              if (Function.Signature->Params.has_value()) {
+                Array Params;
+                for (const NativeRegisterSlotSpec &Spec :
+                     *Function.Signature->Params) {
+                  Params.push_back(slotJson(Spec));
+                }
                 Signature["params"] = std::move(Params);
               }
-              if (!Returns.empty()) {
+              if (Function.Signature->Returns.has_value()) {
+                Array Returns;
+                for (const NativeRegisterSlotSpec &Spec :
+                     *Function.Signature->Returns) {
+                  Returns.push_back(slotJson(Spec));
+                }
                 Signature["returns"] = std::move(Returns);
               }
               J.attribute("signature", Value(std::move(Signature)));

@@ -46,7 +46,9 @@ struct NativeRegisterDemandOptions {
   // 外部函数原型：默认内置表 + JSON + 内联覆盖（内联优先级最高）。
   std::string ExternalPrototypesJsonPath;
   NativeExternalPrototypeMap ExternalPrototypes;
-  // 按函数钉死的输入/输出寄存器；空 Returns 精确表示 void。
+  // 按函数钉死的输入/输出寄存器；Params/Returns 各自可选（缺省保留自动
+  // 推断，显式空数组精确表示 0 参/void）。Phase 2 判是否钉死返回槽用
+  // !hasPinnedReturns（仅看 Returns.has_value()）。
   std::map<std::string, NativeSignaturePin> PinnedSignatures;
   // 逐调用点语义覆盖：间接调用点的显式返回槽（含空列表 = void）在
   // Phase 2 也必须可见，否则 call_out 会被当成 ABI 返回值并给跳板注入

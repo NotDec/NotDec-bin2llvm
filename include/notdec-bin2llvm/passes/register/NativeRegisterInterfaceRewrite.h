@@ -34,7 +34,9 @@ struct NativeRegisterInterfaceRewriteOptions {
   std::string ExternalPrototypesJsonPath;
   // 内联外部原型：在默认内置表与 JSON 之上合并（同名覆盖 JSON）。
   NativeExternalPrototypeMap ExternalPrototypes;
-  // 按函数钉死的输入/输出寄存器；空 Returns 精确表示 void。
+  // 按函数钉死的输入/输出寄存器；Params/Returns 各自可选（缺省保留自动
+  // 推断，显式空数组精确表示 0 参/void）。Phase 3 判是否钉死返回槽用
+  // !hasPinnedReturns（仅看 Returns.has_value()）。
   std::map<std::string, NativeSignaturePin> PinnedSignatures;
   // 强制内部函数按外部/内部调用约定解释接口。
   std::set<std::string> ForcedExternalAbiFunctions;

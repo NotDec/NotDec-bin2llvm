@@ -333,9 +333,11 @@ bool checkPreservesPrototypeConflicts(
 bool validateSignaturePin(const llvm::Module &Module,
                           const NativeSignaturePin &Pin,
                           llvm::StringRef Path, std::string &Error) {
-  for (llvm::StringRef Key : {"params", "returns"}) {
-    const std::vector<NativeRegisterSlotSpec> &Specs =
-        Key == "params" ? Pin.Params : Pin.Returns;
+  if (!Pin.Params.has_value() && !Pin.Returns.has_value()) {
+    Error = (Path + ": signature needs at least one of params/returns").str();
+    return false;
+  }
+  auto validateSlots = [&](const std::vector<NativeRegisterSlotSpec> &Specs) {
     for (const NativeRegisterSlotSpec &Spec : Specs) {
       if (!moduleHasRegister(Module, Spec.Register)) {
         Error = (Path + ": register '" + Spec.Register +
@@ -347,6 +349,26 @@ bool validateSignaturePin(const llvm::Module &Module,
                  "' width must be a multiple of 8 bits").str();
         return false;
       }
+    }
+    return true;
+  };
+  if (Pin.Params.has_value() && !validateSlots(*Pin.Params)) {
+    return false;
+  }
+  if (Pin.Returns.has_value() && !validateSlots(*Pin.Returns)) {
+    return false;
+  }
+  return true;
+}
+
+bool slotSpecsEqual(const std::vector<NativeRegisterSlotSpec> &A,
+                    const std::vector<NativeRegisterSlotSpec> &B) {
+  if (A.size() != B.size()) {
+    return false;
+  }
+  for (size_t I = 0; I < A.size(); ++I) {
+    if (A[I].Register != B[I].Register || A[I].Width != B[I].Width) {
+      return false;
     }
   }
   return true;
@@ -433,17 +455,43 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
                 "functions[" + std::to_string(I) + "].signature", Error)) {
           return false;
         }
+        NativeSignaturePin Merged;
+        auto ExistingPin = Context.PinnedSignatures.find(Name);
+        if (ExistingPin != Context.PinnedSignatures.end()) {
+          Merged = ExistingPin->second;
+        }
+        if (Claim.Signature->Params.has_value()) {
+          if (Merged.Params.has_value() &&
+              !slotSpecsEqual(*Merged.Params, *Claim.Signature->Params)) {
+            Error = "functions[" + std::to_string(I) +
+                    "].signature.params: conflicting duplicate "
+                    "signature.params for '" + Name + "'";
+            return false;
+          }
+          Merged.Params = Claim.Signature->Params;
+        }
+        if (Claim.Signature->Returns.has_value()) {
+          if (Merged.Returns.has_value() &&
+              !slotSpecsEqual(*Merged.Returns, *Claim.Signature->Returns)) {
+            Error = "functions[" + std::to_string(I) +
+                    "].signature.returns: conflicting duplicate "
+                    "signature.returns for '" + Name + "'";
+            return false;
+          }
+          Merged.Returns = Claim.Signature->Returns;
+        }
         auto ExistingPreserves = Context.FunctionPreserves.find(Name);
-        if (ExistingPreserves != Context.FunctionPreserves.end()) {
+        if (ExistingPreserves != Context.FunctionPreserves.end() &&
+            Merged.Returns.has_value()) {
           ensureRegisterModel();
           if (!checkPreservesReturnConflicts(
                   Context.Module, RegisterUnits, ExistingPreserves->second,
-                  Claim.Signature->Returns,
+                  *Merged.Returns,
                   "functions[" + std::to_string(I) + "].signature", Error)) {
             return false;
           }
         }
-        Context.PinnedSignatures[Name] = *Claim.Signature;
+        Context.PinnedSignatures[Name] = std::move(Merged);
       }
       if (Claim.Preserves.has_value()) {
         std::string PreservesPath =
@@ -458,20 +506,22 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
                                     PreservesPath, Error)) {
           return false;
         }
-        if (Claim.Signature.has_value()) {
+        if (Claim.Signature.has_value() &&
+            Claim.Signature->Returns.has_value()) {
           ensureRegisterModel();
           if (!checkPreservesReturnConflicts(
                   Context.Module, RegisterUnits, *Claim.Preserves,
-                  Claim.Signature->Returns, PreservesPath, Error)) {
+                  *Claim.Signature->Returns, PreservesPath, Error)) {
             return false;
           }
         }
         auto PinnedIt = Context.PinnedSignatures.find(Name);
-        if (PinnedIt != Context.PinnedSignatures.end()) {
+        if (PinnedIt != Context.PinnedSignatures.end() &&
+            PinnedIt->second.Returns.has_value()) {
           ensureRegisterModel();
           if (!checkPreservesReturnConflicts(
                   Context.Module, RegisterUnits, *Claim.Preserves,
-                  PinnedIt->second.Returns, PreservesPath, Error)) {
+                  *PinnedIt->second.Returns, PreservesPath, Error)) {
             return false;
           }
         }
@@ -509,11 +559,12 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
     std::string PreservesPath =
         "callsites[" + std::to_string(I) + "].preserves";
     auto PinnedIt = Context.PinnedSignatures.find(Hint.Callee);
-    if (PinnedIt != Context.PinnedSignatures.end()) {
+    if (PinnedIt != Context.PinnedSignatures.end() &&
+        PinnedIt->second.Returns.has_value()) {
       ensureRegisterModel();
       if (!checkPreservesReturnConflicts(
               Context.Module, RegisterUnits, *Hint.Preserves,
-              PinnedIt->second.Returns, PreservesPath, Error)) {
+              *PinnedIt->second.Returns, PreservesPath, Error)) {
         return false;
       }
     }

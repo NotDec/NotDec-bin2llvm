@@ -6,6 +6,24 @@ namespace notdec::bin2llvm {
 
 using namespace demand_detail;
 
+namespace demand_detail {
+
+bool hasPinnedParams(const NativeRegisterDemandOptions &Options,
+                     llvm::StringRef Name) {
+  auto PinIt = Options.PinnedSignatures.find(Name.str());
+  return PinIt != Options.PinnedSignatures.end() &&
+         PinIt->second.Params.has_value();
+}
+
+bool hasPinnedReturns(const NativeRegisterDemandOptions &Options,
+                      llvm::StringRef Name) {
+  auto PinIt = Options.PinnedSignatures.find(Name.str());
+  return PinIt != Options.PinnedSignatures.end() &&
+         PinIt->second.Returns.has_value();
+}
+
+} // namespace demand_detail
+
 namespace {
 
 // 把 zext / 无截断 shl(常量移位) / or / 零常量拼装出的整数表达式拆成
@@ -1210,39 +1228,43 @@ llvm::APInt DemandAnalyzer::demandOf(llvm::Value *value) const {
 // Params 精确决定入口被观察位并驱动直接调用点的 call_in。
 void DemandAnalyzer::initializePinnedSignature(llvm::Function &function,
                                const NativeSignaturePin &pin) {
-  for (const NativeRegisterSlotSpec &spec : pin.Returns) {
-    std::optional<NativeSignatureSlot> slot =
-        explicitRegisterSlot(spec, Units, Module);
-    if (!slot || slot->Unit == nullptr) {
-      continue;
+  if (pin.Returns.has_value()) {
+    for (const NativeRegisterSlotSpec &spec : *pin.Returns) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot || slot->Unit == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global = slot->Unit->Global;
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        continue;
+      }
+      addLiveOut(&function, global,
+                 rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits),
+                 /*incomingHard=*/true);
     }
-    llvm::GlobalVariable *global = slot->Unit->Global;
-    auto widthIt = Widths.find(global);
-    if (widthIt == Widths.end()) {
-      continue;
-    }
-    addLiveOut(&function, global,
-               rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits),
-               /*incomingHard=*/true);
   }
-  for (const NativeRegisterSlotSpec &spec : pin.Params) {
-    std::optional<NativeSignatureSlot> slot =
-        explicitRegisterSlot(spec, Units, Module);
-    if (!slot || slot->Unit == nullptr) {
-      continue;
+  if (pin.Params.has_value()) {
+    for (const NativeRegisterSlotSpec &spec : *pin.Params) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot || slot->Unit == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global = slot->Unit->Global;
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        continue;
+      }
+      // 用户钉死的形参必须原样进入 EntryDemanded，不受 MayUseEntry 裁剪。
+      addEntryDemanded(&function, global,
+                       rangeMask(widthIt->second, slot->OffsetBits,
+                                 slot->SizeBits),
+                       /*closedReturnEntry=*/true,
+                       /*explicitInterfaceUse=*/false,
+                       /*incomingHard=*/true);
     }
-    llvm::GlobalVariable *global = slot->Unit->Global;
-    auto widthIt = Widths.find(global);
-    if (widthIt == Widths.end()) {
-      continue;
-    }
-    // 用户钉死的形参必须原样进入 EntryDemanded，不受 MayUseEntry 裁剪。
-    addEntryDemanded(&function, global,
-                     rangeMask(widthIt->second, slot->OffsetBits,
-                               slot->SizeBits),
-                     /*closedReturnEntry=*/true,
-                     /*explicitInterfaceUse=*/false,
-                     /*incomingHard=*/true);
   }
 }
 
@@ -1571,8 +1593,9 @@ llvm::APInt DemandAnalyzer::explicitCallReturnMask(
   llvm::Function *callee = call->getCalledFunction();
   if (callee != nullptr) {
     auto pinIt = Options.PinnedSignatures.find(callee->getName().str());
-    if (pinIt != Options.PinnedSignatures.end()) {
-      addSpecs(pinIt->second.Returns);
+    if (pinIt != Options.PinnedSignatures.end() &&
+        pinIt->second.Returns.has_value()) {
+      addSpecs(*pinIt->second.Returns);
     }
     if (Prototypes != nullptr) {
       if (const NativeExternalPrototype *prototype =
@@ -1594,10 +1617,14 @@ void DemandAnalyzer::initializeObservations() {
     auto pinIt = Options.PinnedSignatures.find(function.getName().str());
     if (pinIt != Options.PinnedSignatures.end()) {
       initializePinnedSignature(function, pinIt->second);
-    } else if (Callers.count(&function) == 0) {
+    }
+    const bool hasPinnedReturn =
+        pinIt != Options.PinnedSignatures.end() &&
+        pinIt->second.Returns.has_value();
+    if (!hasPinnedReturn && Callers.count(&function) == 0) {
       initializeAbiReturnLive(function);
     }
-    if (Options.Sound) {
+    if (!hasPinnedReturn && Options.Sound) {
       initializeCarrierFirst(function);
     }
     for (llvm::Instruction &inst : llvm::instructions(function)) {
@@ -2198,7 +2225,7 @@ void DemandAnalyzer::addLiveOut(llvm::Function *function, llvm::GlobalVariable *
   const bool allowHardExit =
       incomingHard &&
       (Options.Sound ||
-       Options.PinnedSignatures.count(function->getName().str()) != 0 ||
+       hasPinnedReturns(Options, function->getName()) ||
        Abi.InternalReturnRegisters.count(unitNameForGlobal(global)) != 0 ||
        !abiOutputMask(global).isZero());
   llvm::APInt hardDelta(width, 0);
@@ -2553,7 +2580,7 @@ void DemandAnalyzer::addEntryDemanded(llvm::Function *function, llvm::GlobalVari
   const bool allowHardCallIn =
       incomingHard &&
       (Options.Sound ||
-       Options.PinnedSignatures.count(function->getName().str()) != 0 ||
+       hasPinnedParams(Options, function->getName()) ||
        (!closedReturnEntry &&
         Abi.Inputs.count(unitNameForGlobal(global)) != 0));
   llvm::APInt hardDelta(width, 0);
@@ -2923,18 +2950,61 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
                            &Options.ForcedExternalAbiFunctions,
                            &Options.ForcedInternalAbiFunctions) ==
           AbiConvention::External;
+      auto calleePinIt =
+          Options.PinnedSignatures.find(callee->getName().str());
+      const bool calleeHasPinnedReturns =
+          calleePinIt != Options.PinnedSignatures.end() &&
+          calleePinIt->second.Returns.has_value();
       const bool nonAbiExternalReturn =
           !Options.Sound &&
           calleeIsAbiExternal &&
-          Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
+          !calleeHasPinnedReturns &&
           Abi.InternalReturnRegisters.count(calleeUnitName) == 0;
       const bool isTier2NonAbiReturn =
           !Options.Sound &&
           !calleeIsAbiExternal &&
-          Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
+          !calleeHasPinnedReturns &&
           Abi.InternalReturnRegisters.count(calleeUnitName) == 0 &&
           abiOutputMask(info.Global).isZero();
-      if (isTier2NonAbiReturn) {
+      if (calleeHasPinnedReturns) {
+        llvm::APInt pinnedMask(width, 0);
+        for (const NativeRegisterSlotSpec &spec :
+             *calleePinIt->second.Returns) {
+          std::optional<NativeSignatureSlot> slot =
+              explicitRegisterSlot(spec, Units, Module);
+          if (!slot || slot->Unit == nullptr ||
+              slot->Unit->Global != info.Global) {
+            continue;
+          }
+          pinnedMask |=
+              rangeMask(width, slot->OffsetBits, slot->SizeBits);
+        }
+        llvm::APInt allowedHard = hardWriteBits & pinnedMask;
+        llvm::APInt allowedSoft = softOnlyWriteBits & pinnedMask;
+        if (!allowedHard.isZero()) {
+          addLiveOut(callee, info.Global, allowedHard,
+                     /*incomingHard=*/true);
+        }
+        if (!allowedSoft.isZero()) {
+          addLiveOut(callee, info.Global, allowedSoft,
+                     /*incomingHard=*/false);
+        }
+        llvm::APInt acceptedPinned = allowedHard | allowedSoft;
+        if (!acceptedPinned.isZero()) {
+          auto boundaryIt = BoundaryRead.find(caller);
+          if (boundaryIt != BoundaryRead.end()) {
+            auto regIt = boundaryIt->second.find(info.Global);
+            if (regIt != boundaryIt->second.end() &&
+                regIt->second.getBitWidth() == width) {
+              regIt->second &= ~acceptedPinned;
+            }
+          }
+        }
+        llvm::APInt blockedPinned = writeBits & ~acceptedPinned;
+        if (!blockedPinned.isZero()) {
+          BoundaryRead[caller][info.Global] |= blockedPinned;
+        }
+      } else if (isTier2NonAbiReturn) {
         // Tier 2 非 ABI 返回槽准入：只有调用点存在 Hard 语义观察、callee
         // 对这些位是本地 Must-Def、且出口不是纯非 ABI clobber/入口来源时，
         // 才允许注入 callee LiveOut；其余位落 caller 边界读，绝不跨函数
@@ -2963,8 +3033,7 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
       } else if (nonAbiExternalReturn) {
         BoundaryRead[caller][info.Global] |= writeBits;
       } else if (!Options.Sound &&
-                 Options.PinnedSignatures.count(callee->getName().str()) ==
-                     0 &&
+                 !calleeHasPinnedReturns &&
                  isFloatAbiOutputUnit(Abi, calleeUnitName)) {
         if (calleeFact != nullptr &&
             calleeFact->ExitOnlyNonFloatClobberOrEntry) {
@@ -3001,8 +3070,7 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
           }
         }
       } else if (!Options.Sound &&
-                 Options.PinnedSignatures.count(callee->getName().str()) ==
-                     0 &&
+                 !calleeHasPinnedReturns &&
                  isSecondaryIntegerAbiOutputUnit(Abi, calleeUnitName)) {
         if (calleeFact != nullptr &&
             calleeFact->ExitOnlySecondaryIntClobberOrEntry) {

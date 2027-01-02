@@ -1917,7 +1917,7 @@ bool DemandAnalyzer::shouldContainConditionalNonAbiEntry(
   if (Options.Sound) {
     return cacheAndReturn(false);
   }
-  if (Options.PinnedSignatures.count(function.getName().str()) != 0) {
+  if (hasPinnedParams(Options, function.getName())) {
     return cacheAndReturn(false);
   }
   if (function.isDeclaration() ||

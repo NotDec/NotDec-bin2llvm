@@ -1599,7 +1599,8 @@ bool runEscapedR15PrologueCase(const char *moduleName, const char *functionName,
   options.Sound = sound;
   if (pinnedReturnR15) {
     notdec::bin2llvm::NativeSignaturePin pin;
-    pin.Returns.push_back(
+    pin.Returns.emplace();
+    pin.Returns->push_back(
         notdec::bin2llvm::NativeRegisterSlotSpec{"R15", 64});
     options.PinnedSignatures[functionName] = pin;
   }
@@ -2980,11 +2981,15 @@ bool testPinnedSignatureInjectsExactLiveOutAndEntryDemand() {
   notdec::bin2llvm::runNativeLocalRegisterSSA(module);
 
   notdec::bin2llvm::NativeSignaturePin i8Pin;
-  i8Pin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
-  i8Pin.Returns.push_back(
+  i8Pin.Params.emplace();
+  i8Pin.Params->push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  i8Pin.Returns.emplace();
+  i8Pin.Returns->push_back(
       notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 8});
   notdec::bin2llvm::NativeSignaturePin voidPin;
-  voidPin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  voidPin.Params.emplace();
+  voidPin.Params->push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  voidPin.Returns.emplace();
 
   notdec::bin2llvm::NativeRegisterDemandOptions options;
   options.PinnedSignatures["pinned_i8_root"] = i8Pin;
@@ -3021,6 +3026,437 @@ bool testPinnedSignatureInjectsExactLiveOutAndEntryDemand() {
   }
   return ok && verifyOk(module,
                         "module failed verifier after pinned signature demand");
+}
+
+// 部分覆盖：仅钉死 Returns 时保留自动推断形参；仅钉死 Params 时保留自动
+// ABI 返回值（initializeObservations 仍须调用 initializeAbiReturnLive）。
+bool testPartialPinnedSignaturesPreserveInferredSide() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-partial-pinned-signatures", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "partial_pin_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  auto makeRoot = [&](llvm::StringRef name,
+                      uint64_t returnConstant) -> llvm::Function * {
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", root);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "partial.arg"),
+                        sink);
+    storeRegister(
+        builder, rax,
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                               returnConstant),
+        "RAX");
+    builder.CreateRetVoid();
+    return root;
+  };
+  makeRoot("partial_returns_root", 1);
+  makeRoot("partial_params_root", 2);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  notdec::bin2llvm::NativeSignaturePin returnsOnly;
+  returnsOnly.Returns.emplace();
+  notdec::bin2llvm::NativeSignaturePin paramsOnly;
+  paramsOnly.Params.emplace();
+  paramsOnly.Params->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.PinnedSignatures["partial_returns_root"] = returnsOnly;
+  options.PinnedSignatures["partial_params_root"] = paramsOnly;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.IrUnchanged,
+                   "partial pinned demand analysis modified the module");
+  const auto *returnsFacts = functionFacts(summary, "partial_returns_root");
+  ok &= expect(returnsFacts != nullptr,
+               "partial returns-only root facts missing");
+  if (returnsFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*returnsFacts, "RAX");
+    ok &= expect(raxFacts == nullptr || maskEquals(raxFacts->LiveOut, 64, 0),
+                 "returns-only empty pin did not suppress ABI return LiveOut");
+    const auto *rdiFacts = registerFacts(*returnsFacts, "RDI");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "returns-only pin did not keep auto-inferred RDI parameter");
+  }
+  const auto *paramsFacts = functionFacts(summary, "partial_params_root");
+  ok &= expect(paramsFacts != nullptr,
+               "partial params-only root facts missing");
+  if (paramsFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*paramsFacts, "RAX");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+                 "params-only pin suppressed the auto-inferred ABI return");
+    const auto *rdiFacts = registerFacts(*paramsFacts, "RDI");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "params-only pin did not inject pinned RDI parameter");
+  }
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *returnsShape =
+      functionShape(summary, "partial_returns_root");
+  ok &= expect(returnsShape != nullptr &&
+                   returnsShape->ParamWidths.count("RDI") != 0 &&
+                   returnsShape->ReturnWidths.count("RAX") == 0,
+               "returns-only root demand shape lost inferred RDI param or "
+               "kept void return");
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *paramsShape =
+      functionShape(summary, "partial_params_root");
+  ok &= expect(paramsShape != nullptr &&
+                   paramsShape->ParamWidths.count("RDI") != 0 &&
+                   paramsShape->ReturnWidths.count("RAX") != 0,
+               "params-only root demand shape lost auto ABI return");
+  return ok && verifyOk(module,
+                        "module failed verifier after partial pinned demand");
+}
+
+// 调用者读取仅钉死 returns: [] 的 void callee 的 RAX：不得向 callee 反灌
+// LiveOut[RAX]，也不能让 callee 长出 RAX 返回槽/形参；观察位落 caller
+// BoundaryRead。
+bool testPinnedVoidCalleeBlocksCallerLiveOutLeak() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-pinned-void-callee-leak", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "pinned_void_callee_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pinned_void_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "callee.arg"),
+                        sink);
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64, 7), "RAX");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pinned_void_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 5), "RDI");
+    builder.CreateCall(callee);
+    llvm::Value *returned =
+        loadRegister(builder, rax, "RAX", "returned");
+    builder.CreateStore(returned, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeSignaturePin pin;
+  pin.Returns.emplace();
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.PinnedSignatures["pinned_void_callee"] = pin;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *calleeFacts = functionFacts(summary, "pinned_void_callee");
+  const auto *callerFacts = functionFacts(summary, "pinned_void_caller");
+  ok &= expect(calleeFacts != nullptr && callerFacts != nullptr,
+               "pinned void callee/caller facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*calleeFacts, "RAX");
+    ok &= expect(raxFacts == nullptr || maskEquals(raxFacts->LiveOut, 64, 0),
+                 "pinned void callee received caller LiveOut[RAX]");
+    const auto *rdiFacts = registerFacts(*calleeFacts, "RDI");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "pinned void callee lost its auto-inferred RDI parameter");
+  }
+  if (callerFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*callerFacts, "RAX");
+    ok &= expect(raxFacts != nullptr &&
+                     !raxFacts->BoundaryRead.isZero(),
+                 "blocked void callee return did not land caller BoundaryRead");
+  }
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *calleeShape =
+      functionShape(summary, "pinned_void_callee");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ParamWidths.count("RAX") == 0 &&
+                   calleeShape->ReturnWidths.count("RAX") == 0 &&
+                   calleeShape->ParamWidths.count("RDI") != 0,
+               "pinned void callee shape gained RAX or lost RDI");
+  return ok && verifyOk(module,
+                        "module failed verifier after pinned void callee leak");
+}
+
+// Sound 模式下已钉死 Returns 的函数不得再走 initializeCarrierFirst：
+// 未声明的写寄存器（RDX）不得被注入 LiveOut，也不得经 ReturnEntry 反灌
+// 自动形参；钉死 Returns 非空时 LiveOut 严格等于钉死返回位。
+bool testSoundPinnedReturnsSkipCarrierFirst() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-sound-pinned-no-carrier", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto makeRoot = [&](llvm::StringRef name) -> llvm::Function * {
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx, i64,
+        64, 0, nullptr, "RDX.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx, i64,
+        64, 0, entryRdx, "RDX.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "RAX.exit");
+    builder.CreateRetVoid();
+    return root;
+  };
+  llvm::Function *voidRoot = makeRoot("sound_pinned_void_root");
+  llvm::Function *raxRoot = makeRoot("sound_pinned_rax_root");
+  for (llvm::Function *root : {voidRoot, raxRoot}) {
+    // RAX 只作为本地定义的返回槽；RDX 同时具备入口透传与本地定义，若
+    // carrier-first 注入 LiveOut(RDX)，addLiveOut 会经 ReturnEntry 反向
+    // 生成 RDX 入口形参。
+    overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                                 llvm::APInt(64, 0),
+                                 llvm::APInt::getAllOnes(64));
+    overrideRegisterSummaryMasks(
+        *root, "RDX", llvm::APInt::getAllOnes(64),
+        llvm::APInt::getAllOnes(64), llvm::APInt::getAllOnes(64));
+  }
+
+  notdec::bin2llvm::NativeSignaturePin voidPin;
+  voidPin.Returns.emplace();
+  notdec::bin2llvm::NativeSignaturePin raxPin;
+  raxPin.Returns.emplace();
+  raxPin.Returns->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 8});
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.Sound = true;
+  options.PinnedSignatures["sound_pinned_void_root"] = voidPin;
+  options.PinnedSignatures["sound_pinned_rax_root"] = raxPin;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.IrUnchanged,
+                   "sound pinned demand analysis modified the module");
+  const auto *voidFacts = functionFacts(summary, "sound_pinned_void_root");
+  const auto *raxFacts = functionFacts(summary, "sound_pinned_rax_root");
+  ok &= expect(voidFacts != nullptr && raxFacts != nullptr,
+               "sound pinned root facts missing");
+  if (voidFacts != nullptr) {
+    const auto *raxLive = registerFacts(*voidFacts, "RAX");
+    const auto *rdxLive = registerFacts(*voidFacts, "RDX");
+    ok &= expect(raxLive == nullptr || raxLive->LiveOut.isZero(),
+                 "returns: [] root received carrier-first LiveOut(RAX)");
+    ok &= expect(rdxLive != nullptr && rdxLive->LiveOut.isZero(),
+                 "returns: [] root received carrier-first LiveOut(RDX)");
+    ok &= expect(rdxLive != nullptr && rdxLive->EntryDemanded.isZero(),
+                 "carrier-first LiveOut(RDX) leaked back into EntryDemanded "
+                 "through ReturnEntry");
+  }
+  if (raxFacts != nullptr) {
+    const auto *raxLive = registerFacts(*raxFacts, "RAX");
+    const auto *rdxLive = registerFacts(*raxFacts, "RDX");
+    ok &= expect(raxLive != nullptr &&
+                     maskEquals(raxLive->LiveOut, 64, 0xff),
+                 "returns: [RAX:8] root LiveOut did not stay at pinned 0xff");
+    ok &= expect(rdxLive != nullptr && rdxLive->LiveOut.isZero(),
+                 "returns: [RAX] root received carrier-first LiveOut(RDX)");
+    ok &= expect(rdxLive != nullptr && rdxLive->EntryDemanded.isZero(),
+                 "returns: [RAX] root got RDX EntryDemanded via ReturnEntry");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after sound pinned demand");
+}
+
+// 钉死 returns: ["RAX"] 的 internal callee：caller 仅 Soft 观察 RAX 时
+// processCallOut 必须按 incomingHard=false 传递，不得把 Soft 观察洗白成
+// Hard 并经 callee exit(@RAX) 触发嵌套 Tier2 callee 的 R9 返回槽准入；
+// Hard 观察路径保持原语义。未钉死的 RDX 观察必须落 caller BoundaryRead。
+bool runPinnedReturnsSoftObservationCase(llvm::StringRef moduleName,
+                                         bool hardObservation) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName.str(), context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "pinned_soft_callout_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *inner = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pinned_soft_inner",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", inner));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "R9.exit.inner");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*inner, "R9", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pinned_soft_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::CallInst *innerCall = builder.CreateCall(inner);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*innerCall, 1);
+    llvm::Value *innerR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9, i64,
+        64, 0, llvm::ConstantInt::get(i64, 0), "R9.call_out.inner", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, innerR9, "RAX.exit.callee");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx, i64,
+        64, 0, llvm::ConstantInt::get(i64, 3), "RDX.exit.callee");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  overrideRegisterSummaryMasks(*callee, "RDX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pinned_soft_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 2);
+    llvm::Value *calleeRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.callee", 2);
+    llvm::Value *calleeRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RDX.call_out.callee", 2);
+    if (hardObservation) {
+      builder.CreateStore(calleeRax, sink);
+    } else {
+      llvm::CallInst *indirect = builder.CreateCall(
+          voidType, llvm::ConstantPointerNull::get(builder.getPtrTy()));
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*indirect, 3);
+      llvm::IRBuilder<> callInBuilder(indirect);
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+          rax, i64, 64, 0, calleeRax, "RAX.call_in.indirect", 3);
+    }
+    builder.CreateStore(calleeRdx, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeSignaturePin calleePin;
+  calleePin.Returns.emplace();
+  calleePin.Returns->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 64});
+  notdec::bin2llvm::NativeSignaturePin callerPin;
+  callerPin.Returns.emplace();
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.PinnedSignatures["pinned_soft_callee"] = calleePin;
+  options.PinnedSignatures["pinned_soft_caller"] = callerPin;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *innerFacts = functionFacts(summary, "pinned_soft_inner");
+  const auto *calleeFacts = functionFacts(summary, "pinned_soft_callee");
+  const auto *callerFacts = functionFacts(summary, "pinned_soft_caller");
+  bool ok = expect(innerFacts != nullptr && calleeFacts != nullptr &&
+                       callerFacts != nullptr,
+                   "pinned soft call-out facts missing");
+  const auto *innerR9 =
+      innerFacts != nullptr ? registerFacts(*innerFacts, "R9") : nullptr;
+  const auto *calleeRax =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "RAX") : nullptr;
+  const auto *calleeR9 =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "R9") : nullptr;
+  const auto *calleeRdx =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "RDX") : nullptr;
+  const auto *callerRdx =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "RDX") : nullptr;
+  ok &= expect(calleeRax != nullptr &&
+                   maskEquals(calleeRax->LiveOut, 64, ~0ULL),
+               "pinned RAX call_out was not accepted into callee LiveOut");
+  // 钉死 Returns 在 Phase 2 初始化时已把 callee 的返回槽按 Hard 注入
+  // LiveOut，因此无论 caller 这次观察是 Hard 还是 Soft，经 callee
+  // exit(@RAX) 到达嵌套 Tier2 callee 的 R9 准入语义都保持不变；该断言既
+  // 保护 M1 拆分后的 Hard 路径，也确认 Soft 观察不会额外改变嵌套准入或
+  // HardLiveOut 语义。未钉死的 RDX 在两种观察下都必须被拦成 BoundaryRead。
+  ok &= expect(innerR9 != nullptr &&
+                   maskEquals(innerR9->LiveOut, 64, ~0ULL),
+               hardObservation
+                   ? "hard pinned RAX observation lost nested Tier2 R9 "
+                     "LiveOut"
+                   : "soft pinned RAX observation changed nested Tier2 R9 "
+                     "admission semantics");
+  ok &= expect(calleeR9 == nullptr || calleeR9->BoundaryRead.isZero(),
+               "pinned RAX return path left a nested R9 boundary read");
+  ok &= expect(calleeRdx != nullptr && calleeRdx->LiveOut.isZero(),
+               "unpinned RDX observation entered callee LiveOut");
+  ok &= expect(callerRdx != nullptr &&
+                   maskEquals(callerRdx->BoundaryRead, 64, ~0ULL),
+               "unpinned RDX observation did not become caller BoundaryRead");
+  return ok && verifyOk(module,
+                        "module failed verifier after pinned soft call-out");
+}
+
+bool testPinnedReturnsSoftObservationDoesNotLaunderHard() {
+  bool ok = runPinnedReturnsSoftObservationCase(
+      "demand-pinned-soft-callout", /*hardObservation=*/false);
+  ok &= runPinnedReturnsSoftObservationCase(
+      "demand-pinned-hard-callout", /*hardObservation=*/true);
+  return ok;
 }
 
 // 循环 PHI 互引后经 or 馈入 exit(@RAX)：valueLowByteDefinitelyZero 在
@@ -5607,7 +6043,8 @@ bool runExportedWrapperNonAbiReturnCase(llvm::StringRef moduleName,
   notdec::bin2llvm::NativeRegisterDemandOptions options;
   if (pinNonAbiReturn) {
     notdec::bin2llvm::NativeSignaturePin pin;
-    pin.Returns.push_back(
+    pin.Returns.emplace();
+    pin.Returns->push_back(
         notdec::bin2llvm::NativeRegisterSlotSpec{"R10", 64});
     options.PinnedSignatures["nonabi_return_wrapper"] = pin;
   }
@@ -13808,6 +14245,10 @@ int main() {
   ok &= testRootNormalReturnIgnoresNonReturnRegisterExit();
   ok &= testRootKnownVoidClobberPathRespectsPreservingHelper();
   ok &= testPinnedSignatureInjectsExactLiveOutAndEntryDemand();
+  ok &= testPartialPinnedSignaturesPreserveInferredSide();
+  ok &= testPinnedVoidCalleeBlocksCallerLiveOutLeak();
+  ok &= testSoundPinnedReturnsSkipCarrierFirst();
+  ok &= testPinnedReturnsSoftObservationDoesNotLaunderHard();
   ok &= testLoopPhiThroughOrExitDoesNotRecurseForever();
   ok &= testMidGapEntryDemandDoesNotPropagateToCaller();
   ok &= testSparseHighBitAbiInputDemandPropagatesToCaller();

@@ -448,8 +448,12 @@ bool testPinnedSignatureOverridesInference() {
 
   notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
   notdec::bin2llvm::NativeSignaturePin pin;
-  pin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 32});
-  pin.Returns.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 32});
+  pin.Params.emplace();
+  pin.Params->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 32});
+  pin.Returns.emplace();
+  pin.Returns->push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 32});
   rewriteOpts.PinnedSignatures.emplace("pinned_target", pin);
   runThreePhaseRegisterElimination(module, {}, rewriteOpts);
 

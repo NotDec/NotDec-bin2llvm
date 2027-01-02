@@ -787,8 +787,10 @@ bool DemandAnalyzer::computeIsProvenCalleeSavedFrameStore(llvm::StoreInst &store
   // 反向传回保存 store；若 Exit 在 Phase 2 定点里收到任何观察位，跳过
   // 序言保存就会静默丢位。仅当以下条件同时成立时，Exit-only load 才可
   // 豁免：
-  //   1) 函数不在 PinnedSignatures 中（否则 initializePinnedSignature
-  //      会直接 addLiveOut 钉死的返回寄存器）；
+  //   1) !hasPinnedReturns(Options, function->getName())：函数未钉死
+  //      Returns（Params/Returns 各自可选，缺省保留自动推断，显式空数组
+  //      精确表示 0 参/void；仅钉 Params 不影响）；否则
+  //      initializePinnedSignature 会直接 addLiveOut 钉死的返回寄存器；
   //   2) global 不是 ABI 输出寄存器（不在 Abi.Outputs 且 abiOutputMask
   //      为零），也不是非 Unaffected 的 Abi.InternalReturnRegisters
   //      （Unaffected 本身会被 RegisterEliminationModel 收入
@@ -809,7 +811,7 @@ bool DemandAnalyzer::computeIsProvenCalleeSavedFrameStore(llvm::StoreInst &store
       Abi.InternalReturnRegisters.count(unitName) != 0 &&
       Abi.Unaffected.count(unitName) == 0;
   const bool liveOutProvablyZero =
-      Options.PinnedSignatures.count(function->getName().str()) == 0 &&
+      !hasPinnedReturns(Options, function->getName()) &&
       !nonPreservedInternalReturn && Abi.Outputs.count(unitName) == 0 &&
       abiOutputMask(preservedGlobal).isZero() && fact != nullptr &&
       widthIt != Widths.end() &&
