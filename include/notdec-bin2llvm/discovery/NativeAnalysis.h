@@ -145,6 +145,46 @@ struct NativeEhFrameStats {
   std::vector<std::string> UnsupportedSamples;
 };
 
+struct NativeCxxVTableSlot {
+  uint32_t Index = 0;
+  uint64_t SlotAddress = 0;
+  uint64_t TargetAddress = 0;
+  std::string TargetSymbol;
+  bool IsPureVirtual = false;
+  bool IsExternal = false;
+};
+
+struct NativeCxxVTableInfo {
+  uint64_t HeaderAddress = 0;
+  uint64_t AddressPoint = 0;
+  // Start of this table's contiguous data, including any vbase/vcall offset
+  // words immediately before HeaderAddress.  For a primary table this is the
+  // start of the whole Itanium ABI vtable group.
+  uint64_t GroupStartAddress = 0;
+  int64_t OffsetToTop = 0;
+  uint64_t TypeInfoAddress = 0;
+  std::string TypeInfoSymbol;
+  bool HasRtti = false;
+  std::string SectionName;
+  uint32_t GroupId = 0;
+  // Non-relocated signed pointer-width offset words immediately preceding
+  // HeaderAddress, in ascending address order (vbase offsets for primary
+  // tables, vcall offsets for virtual-inheritance secondary tables).
+  std::vector<int64_t> LeadingOffsetWords;
+  std::vector<NativeCxxVTableSlot> Slots;
+};
+
+struct NativeCxxVTableStats {
+  uint64_t VTableCount = 0;
+  uint64_t PrimaryVTableCount = 0;
+  uint64_t SecondaryVTableCount = 0;
+  uint64_t GroupCount = 0;
+  uint64_t SlotCount = 0;
+  uint64_t WithRttiCount = 0;
+  uint64_t WithoutRttiCount = 0;
+  uint64_t AddedSeedCount = 0;
+};
+
 // NativeRelocationInfo records the subset of ELF relocation state that native
 // discovery needs.  It does not try to model every relocation side effect; it
 // keeps enough data to explain pointer reads and later classify PLT calls.
@@ -335,6 +375,12 @@ public:
   const std::vector<NativePltEntry> &pltEntries() const { return PltEntries; }
   const NativeEhFrameStats &ehFrameStats() const { return EhFrameStats; }
   NativeEhFrameStats &ehFrameStats() { return EhFrameStats; }
+  const std::vector<NativeCxxVTableInfo> &cxxVTables() const {
+    return CxxVTables;
+  }
+  const NativeCxxVTableStats &cxxVTableStats() const {
+    return CxxVTableStats;
+  }
   const std::map<uint64_t, NativeFunction> &functions() const {
     return Functions;
   }
@@ -389,6 +435,8 @@ public:
   void addRelocation(NativeRelocationInfo relocation);
   void addRelocatedPointer(uint64_t address, uint64_t value);
   void addPltEntry(NativePltEntry entry);
+  bool addCxxVTable(NativeCxxVTableInfo vtable);
+  void setCxxVTableAddedSeedCount(uint64_t count);
   void addNote(std::string note);
 
 private:
@@ -402,6 +450,7 @@ private:
   void initializeFromLinkedImage();
   void invalidateBlockIndex() const;
   void ensureBlockIndex() const;
+  void rebuildCxxVTableStats();
 
   const LIEF::ELF::Binary *ElfBinary = nullptr;
   const LIEF::PE::Binary *PeBinary = nullptr;
@@ -416,6 +465,8 @@ private:
   std::map<uint64_t, uint64_t> RelocatedPointers;
   std::vector<NativePltEntry> PltEntries;
   NativeEhFrameStats EhFrameStats;
+  std::vector<NativeCxxVTableInfo> CxxVTables;
+  NativeCxxVTableStats CxxVTableStats;
   std::map<uint64_t, NativeFunction> Functions;
   std::vector<NativeXref> Xrefs;
   std::vector<NativeUnresolvedFlow> UnresolvedFlows;
@@ -471,6 +522,7 @@ createElfEntryAnalyzer(NativeRuntimeFilterOptions options = {});
 std::unique_ptr<NativeAnalyzer>
 createElfSymbolAnalyzer(NativeRuntimeFilterOptions options = {});
 std::unique_ptr<NativeAnalyzer> createEhFrameAnalyzer();
+std::unique_ptr<NativeAnalyzer> createCxxVTableAnalyzer();
 std::unique_ptr<NativeAnalyzer> createGtirbFunctionFactsAnalyzer(
     NativeGtirbDecodeOptions options = {});
 std::unique_ptr<NativeAnalyzer> createSleighSeedInstructionAnalyzer(

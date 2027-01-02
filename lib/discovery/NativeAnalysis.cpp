@@ -841,6 +841,215 @@ buildNativeAddressResolver(const NativeProgramState &state,
     }
   }
 
+  // C++ Itanium ABI vtable groups discovered by CxxVTableAnalyzer.  Keep the
+  // group shape (word indices + total words) so later materialization can emit
+  // `@notdec.vtable.<hex>` globals without re-parsing the image.
+  {
+    const uint64_t ptrSize =
+        resolver.pointerByteSize() != 0 ? resolver.pointerByteSize() : 8;
+    auto checkedAdd = [](uint64_t lhs, uint64_t rhs, uint64_t &out) {
+      if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
+        return false;
+      }
+      out = lhs + rhs;
+      return true;
+    };
+    auto checkedMul = [](uint64_t lhs, uint64_t rhs, uint64_t &out) {
+      if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
+        return false;
+      }
+      out = lhs * rhs;
+      return true;
+    };
+    std::map<uint32_t, std::vector<const NativeCxxVTableInfo *>> groupsById;
+    for (const NativeCxxVTableInfo &info : state.cxxVTables()) {
+      groupsById[info.GroupId].push_back(&info);
+    }
+    for (auto &[groupId, tables] : groupsById) {
+      (void)groupId;
+      std::sort(tables.begin(), tables.end(),
+                [](const NativeCxxVTableInfo *lhs,
+                   const NativeCxxVTableInfo *rhs) {
+                  return lhs->HeaderAddress < rhs->HeaderAddress;
+                });
+      // Split tables sharing a GroupId into contiguous runs.  Callers that
+      // insert tables manually with the default GroupId=0 must not have
+      // unrelated, non-adjacent tables merged into one group that spans the
+      // gap between them.
+      std::vector<std::vector<const NativeCxxVTableInfo *>> runs;
+      uint64_t previousEnd = 0;
+      bool havePrevious = false;
+      for (const NativeCxxVTableInfo *info : tables) {
+        uint64_t leadingBytes = 0;
+        uint64_t slotBytes = 0;
+        uint64_t subTableEnd = 0;
+        const bool shapeValid =
+            checkedMul(
+                static_cast<uint64_t>(info->LeadingOffsetWords.size()),
+                ptrSize, leadingBytes) &&
+            info->HeaderAddress >= leadingBytes &&
+            checkedMul(static_cast<uint64_t>(info->Slots.size()), ptrSize,
+                       slotBytes) &&
+            checkedAdd(info->AddressPoint, slotBytes, subTableEnd);
+        const bool contiguous =
+            havePrevious && shapeValid &&
+            info->HeaderAddress - leadingBytes == previousEnd;
+        if (!contiguous) {
+          runs.emplace_back();
+        }
+        runs.back().push_back(info);
+        if (shapeValid) {
+          previousEnd = subTableEnd;
+          havePrevious = true;
+        } else {
+          havePrevious = false;
+        }
+      }
+      for (const std::vector<const NativeCxxVTableInfo *> &run : runs) {
+        if (run.empty()) {
+          continue;
+        }
+        const NativeCxxVTableInfo *firstTable = run.front();
+        uint64_t firstLeadingBytes = 0;
+        if (!checkedMul(
+                static_cast<uint64_t>(firstTable->LeadingOffsetWords.size()),
+                ptrSize, firstLeadingBytes) ||
+            firstTable->HeaderAddress < firstLeadingBytes) {
+          continue;
+        }
+        CxxVTableGroupEntry group;
+        group.HeaderAddress = firstTable->HeaderAddress - firstLeadingBytes;
+        if (group.HeaderAddress == 0) {
+          continue;
+        }
+        const uint64_t groupStart = group.HeaderAddress;
+        uint64_t maxEnd = groupStart;
+        struct SubTableShape {
+          const NativeCxxVTableInfo *Info = nullptr;
+          uint64_t HeaderWordIndex = 0;
+          uint64_t AddressPointWordIndex = 0;
+          uint64_t StartAddress = 0;
+        };
+        std::vector<SubTableShape> shapes;
+        bool validGroup = true;
+        uint64_t previousSubTableEnd = 0;
+        bool firstSubTable = true;
+        for (const NativeCxxVTableInfo *info : run) {
+          uint64_t leadingBytes = 0;
+          if (!checkedMul(
+                  static_cast<uint64_t>(info->LeadingOffsetWords.size()),
+                  ptrSize, leadingBytes) ||
+              info->HeaderAddress < leadingBytes) {
+            validGroup = false;
+            break;
+          }
+          const uint64_t startAddress = info->HeaderAddress - leadingBytes;
+          if (startAddress < groupStart || info->HeaderAddress < groupStart ||
+              info->AddressPoint < groupStart) {
+            validGroup = false;
+            break;
+          }
+          if (firstSubTable) {
+            if (startAddress != groupStart) {
+              validGroup = false;
+              break;
+            }
+          } else if (startAddress != previousSubTableEnd) {
+            validGroup = false;
+            break;
+          }
+          uint64_t expectedAddressPoint = 0;
+          uint64_t headerWordsBytes = 0;
+          if (!checkedMul(2, ptrSize, headerWordsBytes) ||
+              !checkedAdd(info->HeaderAddress, headerWordsBytes,
+                          expectedAddressPoint) ||
+              info->AddressPoint != expectedAddressPoint) {
+            validGroup = false;
+            break;
+          }
+          const uint64_t headerDiff = info->HeaderAddress - groupStart;
+          const uint64_t addressPointDiff = info->AddressPoint - groupStart;
+          if (headerDiff % ptrSize != 0 || addressPointDiff % ptrSize != 0) {
+            validGroup = false;
+            break;
+          }
+          uint64_t slotBytes = 0;
+          uint64_t subTableEnd = 0;
+          if (!checkedMul(static_cast<uint64_t>(info->Slots.size()), ptrSize,
+                          slotBytes) ||
+              !checkedAdd(info->AddressPoint, slotBytes, subTableEnd)) {
+            validGroup = false;
+            break;
+          }
+          if (subTableEnd > maxEnd) {
+            maxEnd = subTableEnd;
+          }
+          SubTableShape shape;
+          shape.Info = info;
+          shape.HeaderWordIndex = headerDiff / ptrSize;
+          shape.AddressPointWordIndex = addressPointDiff / ptrSize;
+          shape.StartAddress = startAddress;
+          shapes.push_back(shape);
+          previousSubTableEnd = subTableEnd;
+          firstSubTable = false;
+        }
+        if (!validGroup || maxEnd <= groupStart ||
+            (maxEnd - groupStart) % ptrSize != 0) {
+          continue;
+        }
+        group.TotalWordCount = (maxEnd - groupStart) / ptrSize;
+        for (const SubTableShape &shape : shapes) {
+          const NativeCxxVTableInfo &info = *shape.Info;
+          CxxVTableSubTableEntry subTable;
+          subTable.HeaderAddress = info.HeaderAddress;
+          subTable.AddressPoint = info.AddressPoint;
+          subTable.GroupStartAddress = shape.StartAddress;
+          subTable.HeaderWordIndex = shape.HeaderWordIndex;
+          subTable.AddressPointWordIndex = shape.AddressPointWordIndex;
+          subTable.OffsetToTop = info.OffsetToTop;
+          subTable.TypeInfoAddress = info.TypeInfoAddress;
+          subTable.TypeInfoSymbol = info.TypeInfoSymbol;
+          subTable.HasRtti = info.HasRtti;
+          subTable.LeadingOffsetWords = info.LeadingOffsetWords;
+          for (const NativeCxxVTableSlot &slot : info.Slots) {
+            CxxVTableSlotEntry entry;
+            entry.Index = slot.Index;
+            entry.TargetAddress = slot.TargetAddress;
+            entry.IsPureVirtual = slot.IsPureVirtual;
+            entry.IsExternal = slot.IsExternal;
+            if (slot.IsPureVirtual) {
+              entry.TargetKind = CxxVTableSlotTargetKind::PureVirtual;
+              entry.TargetName = externalNameFor("__cxa_pure_virtual");
+            } else if (slot.IsExternal) {
+              auto plt = resolver.externalPltStubs().find(slot.TargetAddress);
+              if (plt != resolver.externalPltStubs().end()) {
+                entry.TargetKind = CxxVTableSlotTargetKind::PltStub;
+                entry.TargetName = plt->second;
+              } else if (!slot.TargetSymbol.empty()) {
+                entry.TargetKind = CxxVTableSlotTargetKind::ExternalFunction;
+                entry.TargetName = externalNameFor(slot.TargetSymbol);
+              } else {
+                entry.TargetKind = CxxVTableSlotTargetKind::Unresolved;
+              }
+            } else {
+              auto internal =
+                  resolver.internalFunctions().find(slot.TargetAddress);
+              if (internal != resolver.internalFunctions().end()) {
+                entry.TargetKind = CxxVTableSlotTargetKind::InternalFunction;
+                entry.TargetName = internal->second.Name;
+              } else {
+                entry.TargetKind = CxxVTableSlotTargetKind::Unresolved;
+              }
+            }
+            subTable.Slots.push_back(std::move(entry));
+          }
+          group.SubTables.push_back(std::move(subTable));
+        }
+        resolver.addCxxVTableGroup(std::move(group));
+      }
+    }
+  }
+
   return resolver;
 }
 
@@ -1180,6 +1389,61 @@ void NativeProgramState::addRelocatedPointer(uint64_t address, uint64_t value) {
 
 void NativeProgramState::addPltEntry(NativePltEntry entry) {
   PltEntries.push_back(std::move(entry));
+}
+
+bool NativeProgramState::addCxxVTable(NativeCxxVTableInfo vtable) {
+  if (vtable.HeaderAddress == 0 || vtable.Slots.empty()) {
+    return false;
+  }
+  const uint64_t headerWordsBytes =
+      static_cast<uint64_t>(PointerSize) * 2;
+  if (PointerSize != 4 && PointerSize != 8) {
+    return false;
+  }
+  if (vtable.HeaderAddress >
+          std::numeric_limits<uint64_t>::max() - headerWordsBytes ||
+      vtable.AddressPoint != vtable.HeaderAddress + headerWordsBytes) {
+    return false;
+  }
+  auto position = std::lower_bound(
+      CxxVTables.begin(), CxxVTables.end(), vtable.HeaderAddress,
+      [](const NativeCxxVTableInfo &existing, uint64_t header) {
+        return existing.HeaderAddress < header;
+      });
+  if (position != CxxVTables.end() &&
+      position->HeaderAddress == vtable.HeaderAddress) {
+    return false;
+  }
+  CxxVTables.insert(position, std::move(vtable));
+  rebuildCxxVTableStats();
+  return true;
+}
+
+void NativeProgramState::setCxxVTableAddedSeedCount(uint64_t count) {
+  CxxVTableStats.AddedSeedCount = count;
+}
+
+void NativeProgramState::rebuildCxxVTableStats() {
+  NativeCxxVTableStats stats;
+  stats.AddedSeedCount = CxxVTableStats.AddedSeedCount;
+  std::set<uint32_t> groupIds;
+  for (const NativeCxxVTableInfo &info : CxxVTables) {
+    ++stats.VTableCount;
+    if (info.OffsetToTop == 0) {
+      ++stats.PrimaryVTableCount;
+    } else {
+      ++stats.SecondaryVTableCount;
+    }
+    stats.SlotCount += info.Slots.size();
+    if (info.HasRtti) {
+      ++stats.WithRttiCount;
+    } else {
+      ++stats.WithoutRttiCount;
+    }
+    groupIds.insert(info.GroupId);
+  }
+  stats.GroupCount = groupIds.size();
+  CxxVTableStats = stats;
 }
 
 void NativeProgramState::addNote(std::string note) {

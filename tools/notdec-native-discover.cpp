@@ -465,6 +465,20 @@ void printSummaryJson(std::ostream &output,
          << toString(NativeUnresolvedFlowKind::IndirectTailBranch) << "\": "
          << unresolvedFlowCounts[NativeUnresolvedFlowKind::IndirectTailBranch]
          << "\n";
+  output << "  },\n";
+  const NativeCxxVTableStats &cxxVTables = state.cxxVTableStats();
+  output << "  \"cxx_vtables\": {\n";
+  output << "    \"vtable_count\": " << cxxVTables.VTableCount << ",\n";
+  output << "    \"primary_vtable_count\": " << cxxVTables.PrimaryVTableCount
+         << ",\n";
+  output << "    \"secondary_vtable_count\": "
+         << cxxVTables.SecondaryVTableCount << ",\n";
+  output << "    \"group_count\": " << cxxVTables.GroupCount << ",\n";
+  output << "    \"slot_count\": " << cxxVTables.SlotCount << ",\n";
+  output << "    \"with_rtti_count\": " << cxxVTables.WithRttiCount << ",\n";
+  output << "    \"without_rtti_count\": " << cxxVTables.WithoutRttiCount
+         << ",\n";
+  output << "    \"added_seed_count\": " << cxxVTables.AddedSeedCount << "\n";
   output << "  }\n";
   output << "}\n";
 }
@@ -731,6 +745,7 @@ void printFunctionsJson(std::ostream &output,
 
 void printDiscoveryJson(std::ostream &output,
                         const notdec::bin2llvm::NativeProgramState &state) {
+  using namespace notdec::bin2llvm;
   output << "{\n";
   output << "  \"seeds\": ";
   printSeedsArrayJson(output, state, "    ");
@@ -739,7 +754,21 @@ void printDiscoveryJson(std::ostream &output,
   output << "  \"functions\": ";
   printFunctionsArrayJson(output, state, "    ");
   output << ",\n";
-  output << "  \"function_count\": " << state.functions().size() << "\n";
+  output << "  \"function_count\": " << state.functions().size() << ",\n";
+  const NativeCxxVTableStats &cxxVTables = state.cxxVTableStats();
+  output << "  \"cxx_vtables\": {\n";
+  output << "    \"vtable_count\": " << cxxVTables.VTableCount << ",\n";
+  output << "    \"primary_vtable_count\": " << cxxVTables.PrimaryVTableCount
+         << ",\n";
+  output << "    \"secondary_vtable_count\": "
+         << cxxVTables.SecondaryVTableCount << ",\n";
+  output << "    \"group_count\": " << cxxVTables.GroupCount << ",\n";
+  output << "    \"slot_count\": " << cxxVTables.SlotCount << ",\n";
+  output << "    \"with_rtti_count\": " << cxxVTables.WithRttiCount << ",\n";
+  output << "    \"without_rtti_count\": " << cxxVTables.WithoutRttiCount
+         << ",\n";
+  output << "    \"added_seed_count\": " << cxxVTables.AddedSeedCount << "\n";
+  output << "  }\n";
   output << "}\n";
 }
 
@@ -1418,6 +1447,7 @@ int main(int argc, char **argv) {
     manager.addAnalyzer(notdec::bin2llvm::createElfEntryAnalyzer());
     manager.addAnalyzer(notdec::bin2llvm::createElfSymbolAnalyzer());
     manager.addAnalyzer(notdec::bin2llvm::createEhFrameAnalyzer());
+    manager.addAnalyzer(notdec::bin2llvm::createCxxVTableAnalyzer());
     if (options->DecodeMode == notdec::bin2llvm::NativeDecodeMode::Gtirb) {
       options->DecodeOptions.DecodeExistingBlocksOnly = true;
       manager.addAnalyzer(notdec::bin2llvm::createGtirbFunctionFactsAnalyzer(

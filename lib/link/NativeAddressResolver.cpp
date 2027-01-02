@@ -133,6 +133,239 @@ void NativeAddressResolver::markRuntimeGlueAddress(uint64_t va) {
   RuntimeGlueAddresses_.insert(va);
 }
 
+void NativeAddressResolver::addCxxVTableGroup(CxxVTableGroupEntry group) {
+  if (group.SubTables.empty() || group.HeaderAddress == 0) {
+    return;
+  }
+  const uint64_t wordSize = PointerByteSize_ != 0 ? PointerByteSize_ : 8;
+  auto checkedAdd = [](uint64_t lhs, uint64_t rhs, uint64_t &out) {
+    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
+      return false;
+    }
+    out = lhs + rhs;
+    return true;
+  };
+  auto checkedMul = [](uint64_t lhs, uint64_t rhs, uint64_t &out) {
+    if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
+      return false;
+    }
+    out = lhs * rhs;
+    return true;
+  };
+  bool hasGroupRange = false;
+  uint64_t groupEnd = 0;
+  if (group.TotalWordCount != 0) {
+    uint64_t byteCount = 0;
+    if (!checkedMul(group.TotalWordCount, wordSize, byteCount) ||
+        !checkedAdd(group.HeaderAddress, byteCount, groupEnd)) {
+      return;
+    }
+    hasGroupRange = true;
+  }
+  struct ValidatedSubTable {
+    uint64_t Header = 0;
+    uint64_t Start = 0;
+    uint64_t AddressPoint = 0;
+    uint64_t End = 0;
+  };
+  std::vector<ValidatedSubTable> shapes;
+  shapes.reserve(group.SubTables.size());
+  for (const CxxVTableSubTableEntry &subTable : group.SubTables) {
+    uint64_t leadingBytes = 0;
+    if (!checkedMul(
+            static_cast<uint64_t>(subTable.LeadingOffsetWords.size()),
+            wordSize, leadingBytes)) {
+      return;
+    }
+    const uint64_t header = subTable.HeaderAddress != 0
+                                ? subTable.HeaderAddress
+                                : group.HeaderAddress;
+    if (header < leadingBytes) {
+      return;
+    }
+    const uint64_t start = header - leadingBytes;
+    if (start < group.HeaderAddress || subTable.AddressPoint == 0) {
+      return;
+    }
+    if (subTable.GroupStartAddress != 0 &&
+        subTable.GroupStartAddress != start) {
+      return;
+    }
+    uint64_t headerBytes = 0;
+    uint64_t expectedAddressPoint = 0;
+    if (!checkedMul(2, wordSize, headerBytes) ||
+        !checkedAdd(header, headerBytes, expectedAddressPoint) ||
+        subTable.AddressPoint != expectedAddressPoint) {
+      return;
+    }
+    if (header < group.HeaderAddress ||
+        subTable.AddressPoint < group.HeaderAddress) {
+      return;
+    }
+    const uint64_t headerDiff = header - group.HeaderAddress;
+    const uint64_t addressPointDiff =
+        subTable.AddressPoint - group.HeaderAddress;
+    if (headerDiff % wordSize != 0 || addressPointDiff % wordSize != 0 ||
+        subTable.HeaderWordIndex != headerDiff / wordSize ||
+        subTable.AddressPointWordIndex != addressPointDiff / wordSize) {
+      return;
+    }
+    uint64_t slotBytes = 0;
+    uint64_t subTableEnd = 0;
+    if (!checkedMul(static_cast<uint64_t>(subTable.Slots.size()), wordSize,
+                    slotBytes) ||
+        !checkedAdd(subTable.AddressPoint, slotBytes, subTableEnd)) {
+      return;
+    }
+    if (hasGroupRange && subTableEnd > groupEnd) {
+      return;
+    }
+    shapes.push_back(
+        ValidatedSubTable{header, start, subTable.AddressPoint, subTableEnd});
+  }
+  auto storeGroup = [&](CxxVTableGroupEntry storedGroup) {
+    bool storedHasRange = false;
+    uint64_t storedEnd = 0;
+    if (storedGroup.TotalWordCount != 0) {
+      uint64_t byteCount = 0;
+      if (!checkedMul(storedGroup.TotalWordCount, wordSize, byteCount) ||
+          !checkedAdd(storedGroup.HeaderAddress, byteCount, storedEnd)) {
+        return;
+      }
+      storedHasRange = true;
+    }
+    const size_t groupIndex = CxxVTableGroups_.size();
+    CxxVTableGroups_.push_back(std::move(storedGroup));
+    const CxxVTableGroupEntry &stored = CxxVTableGroups_.back();
+    for (size_t index = 0; index < stored.SubTables.size(); ++index) {
+      const CxxVTableSubTableEntry &subTable = stored.SubTables[index];
+      if (subTable.AddressPoint != 0) {
+        CxxVTableByAddressPoint_[subTable.AddressPoint] = {groupIndex, index};
+      }
+    }
+    if (storedHasRange) {
+      addCxxVTableRange(stored.HeaderAddress, storedEnd);
+      return;
+    }
+    // Compatibility fallback for callers that do not fill TotalWordCount:
+    // derive a byte range from each subtable's header/offset words and slots.
+    for (const CxxVTableSubTableEntry &subTable : stored.SubTables) {
+      uint64_t leadingBytes = 0;
+      if (subTable.LeadingOffsetWords.size() >
+          std::numeric_limits<uint64_t>::max() / wordSize) {
+        continue;
+      }
+      leadingBytes =
+          static_cast<uint64_t>(subTable.LeadingOffsetWords.size()) *
+          wordSize;
+      uint64_t start = stored.HeaderAddress;
+      if (subTable.HeaderAddress != 0) {
+        if (subTable.HeaderAddress < leadingBytes) {
+          continue;
+        }
+        start = subTable.HeaderAddress - leadingBytes;
+      }
+      if (subTable.AddressPoint == 0 ||
+          subTable.Slots.size() >
+              (std::numeric_limits<uint64_t>::max() -
+               subTable.AddressPoint) /
+                  wordSize) {
+        continue;
+      }
+      uint64_t end =
+          subTable.AddressPoint +
+          static_cast<uint64_t>(subTable.Slots.size()) * wordSize;
+      if (end > start) {
+        addCxxVTableRange(start, end);
+      }
+    }
+  };
+
+  // Split subtables that are not contiguous with their predecessor into
+  // independent groups so default GroupId=0 insertions cannot span arbitrary
+  // address gaps.
+  std::vector<std::pair<size_t, size_t>> runs;
+  size_t runBegin = 0;
+  for (size_t index = 1; index < shapes.size(); ++index) {
+    if (shapes[index].Start != shapes[index - 1].End) {
+      runs.emplace_back(runBegin, index);
+      runBegin = index;
+    }
+  }
+  runs.emplace_back(runBegin, shapes.size());
+  if (runs.size() == 1) {
+    storeGroup(std::move(group));
+    return;
+  }
+  for (size_t runIndex = 0; runIndex < runs.size(); ++runIndex) {
+    const size_t begin = runs[runIndex].first;
+    const size_t end = runs[runIndex].second;
+    if (begin >= end) {
+      continue;
+    }
+    CxxVTableGroupEntry splitGroup;
+    splitGroup.HeaderAddress =
+        runIndex == 0 ? group.HeaderAddress : shapes[begin].Start;
+    if (group.TotalWordCount != 0) {
+      uint64_t runEnd = shapes[end - 1].End;
+      if (runIndex + 1 == runs.size() && groupEnd > runEnd) {
+        runEnd = groupEnd;
+      }
+      if (runEnd < splitGroup.HeaderAddress ||
+          (runEnd - splitGroup.HeaderAddress) % wordSize != 0) {
+        return;
+      }
+      splitGroup.TotalWordCount =
+          (runEnd - splitGroup.HeaderAddress) / wordSize;
+    }
+    for (size_t index = begin; index < end; ++index) {
+      CxxVTableSubTableEntry subTable =
+          std::move(group.SubTables[index]);
+      const ValidatedSubTable &shape = shapes[index];
+      if (shape.Header < splitGroup.HeaderAddress ||
+          shape.AddressPoint < splitGroup.HeaderAddress) {
+        return;
+      }
+      const uint64_t headerDiff =
+          shape.Header - splitGroup.HeaderAddress;
+      const uint64_t addressPointDiff =
+          shape.AddressPoint - splitGroup.HeaderAddress;
+      if (headerDiff % wordSize != 0 || addressPointDiff % wordSize != 0) {
+        return;
+      }
+      subTable.HeaderAddress = shape.Header;
+      subTable.HeaderWordIndex = headerDiff / wordSize;
+      subTable.AddressPointWordIndex = addressPointDiff / wordSize;
+      splitGroup.SubTables.push_back(std::move(subTable));
+    }
+    storeGroup(std::move(splitGroup));
+  }
+}
+
+void NativeAddressResolver::addCxxVTableRange(uint64_t start, uint64_t end) {
+  if (start >= end) {
+    return;
+  }
+  auto it = CxxVTableRanges_.lower_bound(start);
+  if (it != CxxVTableRanges_.begin()) {
+    auto previous = std::prev(it);
+    if (previous->second >= start) {
+      start = previous->first;
+      if (previous->second > end) {
+        end = previous->second;
+      }
+      it = CxxVTableRanges_.erase(previous);
+    }
+  }
+  while (it != CxxVTableRanges_.end() && it->first <= end) {
+    if (it->second > end) {
+      end = it->second;
+    }
+    it = CxxVTableRanges_.erase(it);
+  }
+  CxxVTableRanges_.emplace(start, end);
+}
+
 bool NativeAddressResolver::empty() const {
   return InternalFunctions_.empty() && ExternalPltStubs_.empty() &&
          PcThunks_.empty() && IndirectExternalFunctionSlots_.empty() &&
@@ -140,7 +373,7 @@ bool NativeAddressResolver::empty() const {
          CopyExternalDataSlots_.empty() && GotExternalDataSlots_.empty() &&
          TextRelocationAddresses_.empty() && RuntimeGlueAddresses_.empty() &&
          ReadOnlyMemorySegments_.empty() && ImmutableDataRanges_.empty() &&
-         RelocatedSlotRanges_.empty();
+         RelocatedSlotRanges_.empty() && CxxVTableGroups_.empty();
 }
 
 bool NativeAddressResolver::isRuntimeGlueAddress(uint64_t va) const {
@@ -159,6 +392,24 @@ bool NativeAddressResolver::isRelroImmutableSlot(uint64_t slotVA) const {
   auto it = RelocatedInternalFunctionSlots_.find(slotVA);
   return it != RelocatedInternalFunctionSlots_.end() &&
          it->second.IsRelroImmutable;
+}
+
+std::optional<ResolvedCxxVTableAddressPoint>
+NativeAddressResolver::findCxxVTableByAddressPoint(uint64_t va) const {
+  auto it = CxxVTableByAddressPoint_.find(va);
+  if (it == CxxVTableByAddressPoint_.end()) {
+    return std::nullopt;
+  }
+  return ResolvedCxxVTableAddressPoint{it->second.first, it->second.second};
+}
+
+bool NativeAddressResolver::isCxxVTableAddress(uint64_t va) const {
+  auto it = CxxVTableRanges_.upper_bound(va);
+  if (it == CxxVTableRanges_.begin()) {
+    return false;
+  }
+  --it;
+  return it->first <= va && va < it->second;
 }
 
 ResolvedCallTarget

@@ -97,6 +97,7 @@ if (NOTDEC_BIN2LLVM_ENABLE_LIEF AND NOTDEC_BIN2LLVM_ENABLE_SLEIGH)
     discovery/NativeX86Patterns.cpp
     discovery/NativeElfFacts.cpp
     discovery/NativeEhFrame.cpp
+    discovery/NativeVTable.cpp
     discovery/NativeGtirbFacts.cpp
     discovery/NativeSleighSeeds.cpp
     discovery/NativeX86Facts.cpp

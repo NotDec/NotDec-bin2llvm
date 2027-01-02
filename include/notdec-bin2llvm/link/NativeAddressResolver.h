@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -63,6 +64,50 @@ struct ResolvedMemorySlot {
   bool IsRelroImmutable = false;
 };
 
+enum class CxxVTableSlotTargetKind {
+  Unresolved,
+  InternalFunction,
+  ExternalFunction,
+  PltStub,
+  PureVirtual,
+};
+
+struct CxxVTableSlotEntry {
+  uint32_t Index = 0;
+  uint64_t TargetAddress = 0;
+  std::string TargetName;
+  bool IsPureVirtual = false;
+  bool IsExternal = false;
+  CxxVTableSlotTargetKind TargetKind = CxxVTableSlotTargetKind::Unresolved;
+};
+
+struct CxxVTableSubTableEntry {
+  uint64_t HeaderAddress = 0;
+  uint64_t AddressPoint = 0;
+  // Start of this subtable's contiguous data, including LeadingOffsetWords.
+  // Equal to HeaderAddress - LeadingOffsetWords.size() * pointerByteSize.
+  uint64_t GroupStartAddress = 0;
+  uint64_t HeaderWordIndex = 0;
+  uint64_t AddressPointWordIndex = 0;
+  int64_t OffsetToTop = 0;
+  uint64_t TypeInfoAddress = 0;
+  std::string TypeInfoSymbol;
+  bool HasRtti = false;
+  std::vector<int64_t> LeadingOffsetWords;
+  std::vector<CxxVTableSlotEntry> Slots;
+};
+
+struct CxxVTableGroupEntry {
+  uint64_t HeaderAddress = 0;
+  uint64_t TotalWordCount = 0;
+  std::vector<CxxVTableSubTableEntry> SubTables;
+};
+
+struct ResolvedCxxVTableAddressPoint {
+  size_t GroupIndex = 0;
+  size_t SubTableIndex = 0;
+};
+
 // Zero-LIEF address resolution tables shared by discovery and lowering.
 // The loader/link layer (NativeLinkedImage) fills these tables from ELF
 // facts; discovery/lowering consumers only query them.
@@ -124,6 +169,7 @@ public:
   void addRelocatedSlotRange(uint64_t startVA, uint64_t size);
   void addTextRelocationAddress(uint64_t va);
   void markRuntimeGlueAddress(uint64_t va);
+  void addCxxVTableGroup(CxxVTableGroupEntry group);
 
   bool empty() const;
 
@@ -157,6 +203,16 @@ public:
   bool isRuntimeGlueAddress(uint64_t va) const;
   bool isPcThunk(uint64_t va) const;
   bool isRelroImmutableSlot(uint64_t slotVA) const;
+  const std::vector<CxxVTableGroupEntry> &cxxVTableGroups() const {
+    return CxxVTableGroups_;
+  }
+  const CxxVTableGroupEntry *cxxVTableGroup(size_t index) const {
+    return index < CxxVTableGroups_.size() ? &CxxVTableGroups_[index]
+                                           : nullptr;
+  }
+  std::optional<ResolvedCxxVTableAddressPoint>
+  findCxxVTableByAddressPoint(uint64_t va) const;
+  bool isCxxVTableAddress(uint64_t va) const;
 
   const std::map<uint64_t, InternalFunctionEntry> &internalFunctions() const {
     return InternalFunctions_;
@@ -187,6 +243,8 @@ public:
   }
 
 private:
+  void addCxxVTableRange(uint64_t start, uint64_t end);
+
   NativeBinaryKind BinaryKind_ = NativeBinaryKind::Executable;
   bool HasTextRelocations_ = false;
   uint32_t PointerByteSize_ = 8;
@@ -209,6 +267,9 @@ private:
   std::map<uint64_t, uint64_t> ImmutableDataRanges_;
   // Sorted, merged half-open excluded address ranges: start -> end.
   std::map<uint64_t, uint64_t> RelocatedSlotRanges_;
+  std::vector<CxxVTableGroupEntry> CxxVTableGroups_;
+  std::map<uint64_t, std::pair<size_t, size_t>> CxxVTableByAddressPoint_;
+  std::map<uint64_t, uint64_t> CxxVTableRanges_;
 };
 
 } // namespace notdec::bin2llvm

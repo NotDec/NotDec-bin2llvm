@@ -324,6 +324,21 @@ if (BUILD_TESTING)
         native_analysis_facts_test
     )
 
+    add_executable(native_cxx_vtable_test
+      tests/native_cxx_vtable_test.cpp
+    )
+
+    target_link_libraries(native_cxx_vtable_test
+      PRIVATE
+        notdec-bin2llvm-native
+    )
+
+    add_test(
+      NAME notdec.native_analysis.cxx_vtable
+      COMMAND
+        native_cxx_vtable_test
+    )
+
     add_executable(native_linker_test
       tests/native_linker_test.cpp
     )

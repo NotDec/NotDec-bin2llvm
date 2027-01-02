@@ -524,6 +524,7 @@ runNativeDiscovery(const BinaryT &binary,
   manager.addAnalyzer(notdec::bin2llvm::createElfEntryAnalyzer(runtimeFilter));
   manager.addAnalyzer(notdec::bin2llvm::createElfSymbolAnalyzer(runtimeFilter));
   manager.addAnalyzer(notdec::bin2llvm::createEhFrameAnalyzer());
+  manager.addAnalyzer(notdec::bin2llvm::createCxxVTableAnalyzer());
   if (options.DecodeMode == notdec::bin2llvm::NativeDecodeMode::Gtirb) {
     decodeOptions.DecodeExistingBlocksOnly = true;
     manager.addAnalyzer(
@@ -620,6 +621,20 @@ bool writeSummaryJson(const notdec::bin2llvm::NativeProgramState &state,
   output << "    \"indirect tail branch\": "
          << unresolvedFlowCounts[NativeUnresolvedFlowKind::IndirectTailBranch]
          << "\n";
+  output << "  },\n";
+  const NativeCxxVTableStats &cxxVTables = state.cxxVTableStats();
+  output << "  \"cxx_vtables\": {\n";
+  output << "    \"vtable_count\": " << cxxVTables.VTableCount << ",\n";
+  output << "    \"primary_vtable_count\": " << cxxVTables.PrimaryVTableCount
+         << ",\n";
+  output << "    \"secondary_vtable_count\": "
+         << cxxVTables.SecondaryVTableCount << ",\n";
+  output << "    \"group_count\": " << cxxVTables.GroupCount << ",\n";
+  output << "    \"slot_count\": " << cxxVTables.SlotCount << ",\n";
+  output << "    \"with_rtti_count\": " << cxxVTables.WithRttiCount << ",\n";
+  output << "    \"without_rtti_count\": " << cxxVTables.WithoutRttiCount
+         << ",\n";
+  output << "    \"added_seed_count\": " << cxxVTables.AddedSeedCount << "\n";
   output << "  },\n";
   output << "  \"notes\": " << state.notes().size() << "\n";
   output << "}\n";

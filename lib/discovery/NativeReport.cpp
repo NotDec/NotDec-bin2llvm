@@ -156,6 +156,23 @@ public:
       }
     }
 
+    const NativeCxxVTableStats &vtables = state.cxxVTableStats();
+    // Text labels map to the shared cxx_vtables JSON schema emitted by
+    // tools/notdec-native-llvm.cpp and tools/notdec-native-discover.cpp:
+    // count=vtable_count, primary=primary_vtable_count,
+    // secondary=secondary_vtable_count, groups=group_count,
+    // slots=slot_count, with_rtti=with_rtti_count,
+    // without_rtti=without_rtti_count, added_seeds=added_seed_count.
+    Output << "  cxx_vtables:\n";
+    Output << "    count: " << vtables.VTableCount << '\n';
+    Output << "    primary: " << vtables.PrimaryVTableCount << '\n';
+    Output << "    secondary: " << vtables.SecondaryVTableCount << '\n';
+    Output << "    groups: " << vtables.GroupCount << '\n';
+    Output << "    slots: " << vtables.SlotCount << '\n';
+    Output << "    with_rtti: " << vtables.WithRttiCount << '\n';
+    Output << "    without_rtti: " << vtables.WithoutRttiCount << '\n';
+    Output << "    added_seeds: " << vtables.AddedSeedCount << '\n';
+
     std::map<std::string, uint64_t> rangeSourceCounts;
     for (const auto &[address, seed] : state.functionSeeds()) {
       (void)address;
