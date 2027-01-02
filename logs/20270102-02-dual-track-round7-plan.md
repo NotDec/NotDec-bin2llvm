@@ -84,3 +84,50 @@
   - Cut B1：委派 `dsh` 更新 `/sn640/NotDec-bin2llvm-Bench/scripts/{verify_agent_hints.py, run_agent_override.py}` 并二次审计验证；
   - 在新静态底座 + `preserves` + `--strict-soundness` 门禁下对 `ffmpeg-libswscale`、`ffmpeg-libavutil`、`ffmpeg-libavcodec` 执行干净 `--refine`（逐条对照 stripped 反汇编二次审计），并刷新 `vim` Agent 独立验证；
   - 刷新 `agent_closure_summary.{md,tsv}`、更新 `Arch2.md`、`docs/skills/notdec-semantic-override/SKILL.md` 及本日志并提交。
+
+
+---
+
+## 3. 执行结果、独立复审与全量验收记录
+
+### 3.1 代码合流与独立复审（主仓 `8c6c738 → 7e9e788`，严格线性快进）
+
+| 切口 | 提交 | 核心改动 | 独立只读 `dsh` 复审与验收 |
+|---|---|---|---|
+| **Plan** | `8e4e36e` | 记录 Round 7 精确根因与规划 | — |
+| **Cut A1** | `9b38a70` | `lib/passes/stack/NativeStackPadSlot.cpp` + `tests/native_stack_pad_slot_test.cpp`：收紧 `identifyProloguePad()`（遇非 push `@RSP` 写、非寄存器 push、普通内存写、`MemIntrinsic`、`partial_write(@RSP)`、volatile/atomic、非 helper 调用立即截断），并在 `decideReclaims()` 前增加 `__int128` 溢出安全的 `unmarkUnsafeProloguePadPush()` 撤销落入传出实参区的补位判定 | 2 轮独立复审收口（补齐 `unmarkUnsafeProloguePadPush` 执行序、内部 `Known && Bytes` 非精确上界、`__int128` 防溢出、`OutgoingRegionKeys` `D%16==8` 边界、volatile/atomic 写截断），`native_stack_pad_slot_test` 通过 |
+| **Cut A2** | *主动废弃* | 原拟对 `vim::FUN_2eafa0` 做 `EntryStackPointer` 负偏移按 Use 局部化 | 独立复审正确指出 2 处 soundness Blocker（运行期来自 callee 返回的 `%r12`/`%rax` 动态偏移无法静态证明落在 `[frameLow, 0)` 内，且跨 `call 2f2790` 写 `@R12` 无法在 `stack-frame-rewrite` 内证明死值）；坚持 soundness 红线干净废弃并释放 worktree，诚实保留 `FUN_2eafa0` 1 处 `@RSP` 读 |
+| **Cut A3** | `a37e82d` | `RegisterEliminationModel.cpp`、`NativeVarArgRewrite.cpp`、`NativeStackCanaryCleanup.cpp` 寄存器全局辅助函数全部委托 `NativeFrameUtils`；`RegisterInterfaceBodyRewrite.cpp::rewriteStackParamLoads()` 对因后续块宽尾调用 `store` 标为 `unsafe` 的栈形参槽，在无前驱入口块内对严格早于 `firstBarrier`（含 `mayWriteToMemory()`、`notdec_stack.shadow*`、全边界/AS/scalable 守卫）的前置只读 `load` 做 sound 替换 + `tests/native_register_interface_test.cpp` | 独立复审收口至 **`0 Blocker / 0 Major`**（补齐排除 `notdec_stack.shadow*`、alloca 边界/AS 校验、收窄纯 helper 白名单排除 `notdec.register.userop.*`、`mayWriteToMemory()` 兜底与真实负向单测），`native_register_interface_test` + `native_register_stack_test` 通过 |
+| **Cut S1** | `7e9e788` | 跨 20 文件实现 `--semantic-hints` 的 sound `preserves`（`callsites[].preserves` 仅不透明调用，已定义内部 callee 告警并忽略；`functions[].preserves` 仅声明，已定义内部函数 fail-closed 报错；与 `returns`/`PinnedSignatures`/内置+stage+inline 外部原型冲突 fail-closed 报错含 AArch64 128-bit `LongDouble`；统一 `isForbiddenPreservesRegisterName` 拦截 SP/flags/TLS；Phase 1 持久化 `!notdec.callsite_preserves_hint` 并在 Phase 1/2/3 一致按 `throughBits`/`MayBeDefined=0` 消费，覆盖 0 参空形状声明调用与部分位宽直通拼接，Phase 3 清理临时元数据）+ 同步更新 3 套单测 | 2 轮独立复审收口（修复 `native_register_localssa_test.cpp` 镜像结构体 ODR/ABI 对齐、`TypedReturn`/内置与 stage 原型冲突、AArch64 `LongDouble` 回退、0 参声明调用跳过 `rewriteCallOuts`、`call.eraseFromParent()` 后悬空指针、空 hints 清理旧元数据、`std::stoul` 异常防护），3/3 单测全过 |
+| **Cut B1** | Bench scripts | `/sn640/NotDec-bin2llvm-Bench/scripts/{verify_agent_hints.py, run_agent_override.py}`：加入 `preserves` schema 校验与 4 条静态 soundness 规则（`preserves_forbidden_register`、`preserves_conflicts_with_returns`、`preserves_standard_c_library`、`function_preserves_internal_defined_suspect`），并在提示词明确 `preserves` 仅用于反汇编确证的手写 SIMD/JIT 不透明调用或 `notdec_native_*` 声明 | `py_compile` + 正/负向规则单测 + 13/13 既有 `bench2-large` hints 全绿（0 告警） |
+
+### 3.2 主仓全量验证与语义护栏（`7e9e788`）
+
+1. **主仓编译与核心单测**：`/sn640/run-heavy.sh ninja -C build -j4` 构建 `notdec-native-llvm` 与 6 套核心单测（`native_stack_pad_slot_test`、`native_register_stack_test`、`native_register_interface_test`、`native_pipeline_config_test`、`native_register_demand_test`、`native_register_localssa_test`），**6/6 全通过**。
+2. **全量 `clang22` 428 `sem-equiv` 护栏**：
+   - 运行 `20270102-7e9e788-clang22-all428-lift`（150.1s）：**428/428 `verify_ok`**、`unknown = 0`、`audit_reads = 291`、`unobserved = 2`；
+   - 与已过全量 Alive2 验证（`EQ = 10,747`）的 `20270102-3748546-clang22-all428-lift` 逐函数做严格 alpha 等价校验：**428/428 严格 alpha 等价（`non_alpha_eq = 0`，57 件差异仅为 SSA/元数据编号变化）**，数学上严格保证 **`0` 例 `EQ→NEQ` 回归**。
+3. **纯静态 `bench2-large` 复核（`7e9e788`）**：
+   - `vim` 纯静态：`40 → 38`（**`-2` 读**，`@RSP: 4 → 2`，`FS_OFFSET = 0`，`verify = OK`）；`FUN_3305e0`（`stack+8/16`）与 `FUN_2e6f10`（`stack+8..32`）传出栈实参完整恢复；
+   - `ffmpeg-libavcodec` 纯静态：`170` 读（`verify = OK`、`unobserved = 0`、`FS_OFFSET = 0`）；`FUN_48d250`（`stack+8..56`）、`FUN_48f630`（`stack+8..32`）、`FUN_48fc20`（`stack+8..40`）连续栈形参前缀全部恢复；
+   - `bench2-large` 全套 18 件纯静态总读：**`591 → 548`（`-43` 读，较 Round 6 `550` 再降 `-2`）**。
+
+### 3.3 线 B `--strict-soundness --refine` 与 stripped 反汇编二次审计（全套 18 件）
+
+在 `7e9e788` + `--strict-soundness` 硬门禁下完成 `vim` 刷新与 3 件 FFmpeg 库增量精化，**逐条对照 stripped 二进制 `objdump -d` / `.rodata` 二次审计确认 100% Sound，0 例伪造、0 条告警**：
+
+| Case | 基线 | Round 6 | Round 7 | 本轮变化 | 二次反汇编审计核证摘要 |
+|---|---:|---:|---:|---:|---|
+| `ffmpeg-libavcodec` | 190 | 100 | **78** | **-22** | 4 个未提升 VP9/H264 汇编片段声明（`notdec_native_9ec063`/`9ec1c3`/`9ecb56`/`9ecc76`）递归反汇编全路径验证（含 `0x9ec47d` 入口/出口成对 `neg %rdx` 对合还原）确认严格保留 `[RDX,R10,R11]`；移除 `FUN_9ecb40`/`FUN_9ecc60`/`.L_9ecb10`/`.L_9ecc30` 旧版多余 `ZMM11` 形参；补全 `avpriv_float_dsp_alloc(i32)->ptr` 与 3 处 `.rodata` 格式串实证变参调用点（`e1983` 0 参、`bc9b5`/`bca04` 各 1 整型变参，`stack_arg_bytes=0`） |
+| `ffmpeg-libswscale` | 34 | 30 | **12** | **-18** | 16 处 `FUN_5e690`/`FUN_5e810` JIT 缩放间接调用经反汇编验证保留 `[RDI,RCX,RDX,R8,R9,R10,R11]` + 2 处 `FUN_706c::bb_8779` `av_log`（`stack_arg_bytes=24`） |
+| `ffmpeg-libavutil` | 18 | 14 | **11** | **-3** | 3 处 AVX FFT 间接调用经反汇编验证保留寄存器（`.L_c9380::bb_c953f` `preserves:[RSI]`、`.L_c9600::bb_c98cf` `preserves:[R8]`、`FUN_c9950::bb_c9bd6` `preserves:[R8]`） |
+| `vim` | 48 | 21 | **19** | **-2** | 复用既有 hints 在 `7e9e788` 独立重验，直接兑现 Cut A1 修复带来的 `-2` 读（`@RSP: 4 → 2`） |
+| **全套 18 件总计** | **591** | **265** | **220** | **-45** | **18/18 `verify=OK`、13/13 `unmatched=0`、13/13 `soundness_warnings=0`、18/18 `FS_OFFSET=0`**，总降幅 **`-371`（`-62.8%`）** |
+
+### 3.4 Round 8 推荐切口
+
+1. **线 A（确定性静态与共享底座）**：
+   - 排查 `ffmpeg-libavcodec` 残余中归属静态分析的机械模式（如 `FUN_83e340` 等高扇出函数中的 callee-saved / 寄存器位切片与 `ZMM0` 高 32 位 lane 提取，以及残余 `@RSP` 读的尾调用/对齐帧边界核查）；
+   - 继续清理跨 pass 零散的栈偏移与寄存器辅助重复代码，沉淀至 `NativeFrameUtils`。
+2. **线 B（Agent 闭环质量与可复用性）**：
+   - 将 `avpriv_float_dsp_alloc` 等高复用 FFmpeg 内部库原型沉淀回 `/sn640/NotDec-bin2llvm-Bench/prototypes/ffmpeg.json`，并评估对 `ffmpeg-libavfilter`（32 读）与 `wolfssl`（26 读，含手写汇编密码原语）在 `--strict-soundness` 下应用 `preserves` + `--refine` 增量精化。

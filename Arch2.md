@@ -23,7 +23,7 @@ ELF / PE 机器码
   -> instcombine (early_cse=false)
   -> stack-frame-rewrite（NativeStackFrameRewrite + NativeStackPadSlot）
       可证明为本地栈帧的 RSP/RBP 访问转为 notdec_stack.native alloca
-      复用与 NativeVarArgRewrite 统一的只读 pre-frame SysV 变参检测与精确栈实参上界证明（ExactUpperBound），识别并清理栈对齐补位槽（含经不可恢复中止类 noreturn 支路的 callee-saved 死 pop 回收与前向优先双向槽可达性判定）
+      复用与 NativeVarArgRewrite 统一的只读 pre-frame SysV 变参检测与精确栈实参上界证明（ExactUpperBound），识别并清理栈对齐补位槽（含序言对齐补位扫描严格截断于非 push `@RSP` 写/非寄存器 push/内存写/原子/调用及传出实参区反向撤销防御、经不可恢复中止类 noreturn 支路的 callee-saved 死 pop 回收与前向优先双向槽可达性判定）
       与 register/ 共享只读基础模块 NativeFrameUtils（本地帧 alloca 分类、`native_frame.keep` 与寄存器全局识别/命名权威判定、常量帧偏移、溢出安全字节区间重叠、Phase 1–3 调用点栈形参偏移映射、函数级单地址空间线性快检与迭代式跨 AS 表达式检验含 GEP 全下标遍历、帧逃逸与安全低区、无损位重组剥离）
   -> Phase 1: local-register-ssa（NativeLocalRegisterSSA）
       1. 外部与内部 noreturn 传递闭包不动点截断（truncateKnownAndDerivedNoReturnCalls）
@@ -92,7 +92,7 @@ ELF / PE 机器码
 4. **稀疏 SCC 结构效应与出口来源摘要（`NativeLocalSsaEffectSummary`）**：
    - 在已化简的局部 SSA 值图上按 CallGraph SCC 单调求解（含确定性步数/轮次收敛预算与保守回退），写入 `!notdec.register.summary`：
      - **`MayUseEntry`**：入口值在被改写前是否可能被读到（向上暴露使用，参数候选；`select` 两臂不同时计入消费）。
-     - **`MayBeDefined`**：出口处可能已被本函数或其 callee 改写过的位（may-def）；补集为**直通位（through bits）**，表示调用后保留调用前值。callee-saved 保存/恢复通过非逃逸帧槽反向 worklist 与非重叠位重组 `Or`（`knownZeroBits`）识别。
+     - **`MayBeDefined`**：出口处可能已被本函数或其 callee 改写过的位（may-def）；补集为**直通位（through bits）**，表示调用后保留调用前值。callee-saved 保存/恢复通过非逃逸帧槽反向 worklist 与非重叠位重组 `Or`（`knownZeroBits`）识别；对经 `--semantic-hints` 声明且通过 fail-closed 冲突与非法寄存器检查的不透明调用点（间接调用或外部/未提升汇编声明，严禁覆盖已定义内部函数）`preserves` 槽，Phase 1 固化临时 `!notdec.callsite_preserves_hint` 并在效应摘要与 `MayUseEntry`/出口来源求解中统一并入直通位（`MayBeDefined = 0`）。
      - **`MayBeEntry`**：某条到达出口的路径上该位仍是入口值（补集为 must-def）。
      - **Rich 出口来源事实**（`populateLocalSsaExitOriginFacts`）：同一 SCC 引擎同步计算三类单调出口性质并持久化到摘要——`ExitOnlyNonAbiClobberOrEntry`（非 ABI 寄存器出口仅来自外部 clobber 或入口透传）、`ExitOnlyNonFloatClobberOrEntry`（浮点 ABI 输出寄存器出口仅来自已知非浮点外部 clobber 或入口透传）与 `ExitOnlySecondaryIntClobberOrEntry`（次级整型 ABI 输出如 x86_64 `RDX` / AArch64 `x1` 出口仅来自已知不写次级整型输出的外部 clobber 或入口透传）。
 
@@ -119,7 +119,7 @@ ELF / PE 机器码
 
 4. **单调双向不动点与边界闭合**：
    - 沿 SSA def-use 链按位反向传播被观察位（所有位掩码只做 `|=`，配确定性步数上限保护）。
-   - 在调用边界：`call_out` 的被观察位按 callee `MayBeDefined` 路由到 callee `LiveOut`，未改写位（直通位 `throughBits`）直接回流到调用前值 `pre`；callee 返回槽中的混合位 `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined`（经边界闭合判据确认所有调用点均有 `call_in` 覆盖后）并入 callee 入口形参并经 `call_in` 传回 caller。
+   - 在调用边界：`call_out` 的被观察位按 callee `MayBeDefined` 路由到 callee `LiveOut`，未改写位（直通位 `throughBits`，含不透明调用点经 `--semantic-hints` / `!notdec.callsite_preserves_hint` 注入的 `preserves` 位）直接回流到调用前值 `pre`；callee 返回槽中的混合位 `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined`（经边界闭合判据确认所有调用点均有 `call_in` 覆盖后）并入 callee 入口形参并经 `call_in` 传回 caller。
    - 内部函数入口形参最终以 `(EntryDemanded ∩ MayUseEntry) | ReturnEntryMask` 为准。
 
 ---
@@ -130,12 +130,12 @@ ELF / PE 机器码
 
 1. **函数与调用点统一类型化**：
    - 内部函数按 shape 重建签名；地址被取走的函数直接经 `Value::replaceAllUsesWith` 替换为类型化函数（无寄存器接口 thunk）。
-   - 已知原型外部函数（含栈参数）、未知外部函数（复用 `inferExternalCallShapes` 固定前缀与互斥返回槽：整型 `RAX` 与浮点 `XMM0`/`ST0` 互斥，绝不覆写已知原型）、以及间接调用（复用 `!notdec.indirect_inputs`、观察返回槽与间接尾调用继承 caller ABI 返回槽）全部统一类型化重写。
-   - 内部栈参数通过 `appendInternalStackParams` 与调用点连续可读前缀精化打通：调用点由 `NativeStackAddressAnalysis` 读取传出栈实参槽（`addressForInteger` 采用活跃递归栈 + DAG 缓存 + 256 步 fail-closed 预算并在摘要栈指针之前优先统一所有非自环入边同地址的 `PHINode`；原生尾调用 `jmp` 不减 `Abi.StackShift`，避免就地覆写入参栈槽时错位丢为 `0`），函数体将 `[ESP_entry + offset]` 替换为栈形参 `Argument*`；在尾调用成功替换后，按完整字节区间覆盖、无同槽读/别名（使用 `nativeByteRangesOverlap`，兼容经最多 4 跳无环无条件分支链抵达 `common.ret` 返回块，并允许其间仅读本地 `notdec_stack.native` 固定偏移帧槽且经 `NativeFrameUtils` 地址空间守卫验证的 callee-saved 恢复 load 穿过）与无入口 SP 逃逸（放行同地址 `EntryStackPointer` `PHINode` 及任意相对入口 SP 常量偏移的 `isEpilogueFlagOpUser` + `traceEpilogueFlagChain` 死标志链，含 `<= 8` 位标量整型 `PHINode` 汇合）的 sound 护栏清理已被消费的入口栈槽传出 `store`。
+   - 已知原型外部函数（含栈参数）、未知外部函数（复用 `inferExternalCallShapes` 固定前缀与互斥返回槽：整型 `RAX` 与浮点 `XMM0`/`ST0` 互斥，绝不覆写已知原型）、以及间接调用（复用 `!notdec.indirect_inputs`、观察返回槽与间接尾调用继承 caller ABI 返回槽）全部统一类型化重写；不透明调用点若携带经验证的 `preserves` 直通掩码（含 0 参空形状声明调用），在 `rewriteCallOuts` 中按 `throughMask` 直接拼接调用前值 `pre`。
+   - 内部栈参数通过 `appendInternalStackParams` 与调用点连续可读前缀精化打通：调用点由 `NativeStackAddressAnalysis` 读取传出栈实参槽（`addressForInteger` 采用活跃递归栈 + DAG 缓存 + 256 步 fail-closed 预算并在摘要栈指针之前优先统一所有非自环入边同地址的 `PHINode`；原生尾调用 `jmp` 不减 `Abi.StackShift`，避免就地覆写入参栈槽时错位丢为 `0`），函数体将 `[ESP_entry + offset]` 替换为栈形参 `Argument*`（若某栈形参槽因后续块更宽尾调用传出 `store` 被标为 `unsafe`，仍对无前驱入口块内严格早于一切可能写内存屏障的前置同槽 `load` 做 sound 替换，防止 DAE 误裁栈形参前缀）；在尾调用成功替换后，按完整字节区间覆盖、无同槽读/别名（使用 `nativeByteRangesOverlap`，兼容经最多 4 跳无环无条件分支链抵达 `common.ret` 返回块，并允许其间仅读本地 `notdec_stack.native` 固定偏移帧槽且经 `NativeFrameUtils` 地址空间守卫验证的 callee-saved 恢复 load 穿过）与无入口 SP 逃逸（放行同地址 `EntryStackPointer` `PHINode` 及任意相对入口 SP 常量偏移的 `isEpilogueFlagOpUser` + `traceEpilogueFlagChain` 死标志链，含 `<= 8` 位标量整型 `PHINode` 汇合）的 sound 护栏清理已被消费的入口栈槽传出 `store`。
 2. **后置 sound 死接口裁剪（`NativeDeadInterfaceElimination`）**：
    - 重写并局部化简后（默认 `!Options.Sound` 模式），运行纯 LLVM IR 级不动点 DRFE/DAE（与 `InstCombine + BDCE + SimplifyCFG` 交替迭代，上限 8 轮）：仅针对接口可改的内部非变参直接调用函数，通过全局最小不动点结构体返回字段活跃性分析（穿透 `phi`/`select`/`insertvalue` 转发链消除自递归与互递归死返回字段环；非单索引 `extractvalue` 用户含直接 `ret %call` 保持保守全活）删除全模块无外部观察者的结构体多返回死字段，并删除函数体内 `use_empty` 的死形参（保留普通单标量返回类型不裁为 `void`，以维持逐函数语义等价），同步按新索引重排 `!notdec.register.returns` 与 `!notdec.register.params` 元数据。
 3. **收尾清理**：
-   - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理，以及基于 `NativeFrameUtils` 的严格零逃逸 `notdec_stack.native`/`notdec_stack.aligned` 逻辑栈对象分区与 `PromoteMemToReg` 提升——支持同地址空间 `ptrtoint + const add/sub + inttoptr` 往返且继承 `max(allocaAlign, accessAlign)`，逃逸帧严格不拆）、晚期 `runNativeStackCanaryCleanup`（统一经 `resolveFrameConstantOffset` 支持 `-fstack-clash-protection` 探测循环出口指针及 `inttoptr(add/sub*(intPhi))` 整数 PHI 形态，严格执行基于 `NativeFrameUtils::functionUsesOnlyAddressSpace` 与迭代式 `valueExpressionStaysInAddressSpace` 的地址空间一致检验、32 位有符号回绕保护与 `PHI`/`Select` 逃逸保守拦截；在移除经完整未掩码校验的 `__stack_chk_fail` 检查时，按严格单前驱/无改写/正向弹栈/caller-saved 活跃性护栏同步清理 GCC `-Os` / 冷块尾声用 1 字节 `pop <scratch>` 弹出已校验 canary 槽的虚弹栈写，保留 `@RSP` 调整并通过带槽身份证明的函数级临时交接元数据 `!notdec.canary.check_removed` 在 Phase 1 确已移除检查的函数中 sound 清理残余序言 canary 保存）与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` / `!notdec.canary.check_removed` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
+   - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理，以及基于 `NativeFrameUtils` 的严格零逃逸 `notdec_stack.native`/`notdec_stack.aligned` 逻辑栈对象分区与 `PromoteMemToReg` 提升——支持同地址空间 `ptrtoint + const add/sub + inttoptr` 往返且继承 `max(allocaAlign, accessAlign)`，逃逸帧严格不拆）、晚期 `runNativeStackCanaryCleanup`（统一经 `resolveFrameConstantOffset` 支持 `-fstack-clash-protection` 探测循环出口指针及 `inttoptr(add/sub*(intPhi))` 整数 PHI 形态，严格执行基于 `NativeFrameUtils::functionUsesOnlyAddressSpace` 与迭代式 `valueExpressionStaysInAddressSpace` 的地址空间一致检验、32 位有符号回绕保护与 `PHI`/`Select` 逃逸保守拦截；在移除经完整未掩码校验的 `__stack_chk_fail` 检查时，按严格单前驱/无改写/正向弹栈/caller-saved 活跃性护栏同步清理 GCC `-Os` / 冷块尾声用 1 字节 `pop <scratch>` 弹出已校验 canary 槽的虚弹栈写，保留 `@RSP` 调整并通过带槽身份证明的函数级临时交接元数据 `!notdec.canary.check_removed` 在 Phase 1 确已移除检查的函数中 sound 清理残余序言 canary 保存）与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.callsite_preserves_hint` / `!notdec.external_inputs` / `!notdec.indirect_inputs` / `!notdec.canary.check_removed` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
 
 ---
 
@@ -177,10 +177,10 @@ ELF / PE 机器码
 | `fortune` x86_64 | `2cb048e` | 1/1 verify OK | **0** | 0 | 0 | 全量端到端 |
 | `fortune` i386 | `5afeb72` | 1/1 verify OK | **26** | 0 | 0 | `EBX=21, EDI=1, ESP=4` |
 | `gcc13` coreutils | `30673cc` | **428/428** verify OK | **718** | **0** | 4 | full clean，`runs/latest`；`0-read=378/428`、`poison=0` |
-| `clang22` coreutils `sem-equiv` | `3748546` | **428/428** verify OK（28,226 函数） | **291** | 2 | **0** | `20270102-3748546-clang22-all428-lift`：428/428 verify OK、`unknown=0`；与已过全量 Alive2 复核的 `a6f73e5` 基线 **428/428 逐 case SHA-256 字节完全一致**（覆盖全部 **`EQ=10,747`**），**`0` 例 `EQ→NEQ` 回归** |
+| `clang22` coreutils `sem-equiv` | `7e9e788` | **428/428** verify OK（28,226 函数） | **291** | 2 | **0** | `20270102-7e9e788-clang22-all428-lift`：428/428 verify OK、`unknown=0`；与已过全量 Alive2 复核的 `3748546`/`a6f73e5` 基线 **428/428 逐函数严格 alpha 等价**（`non_alpha_eq = 0`，57 件仅 SSA/元数据重编号，覆盖全部 **`EQ=10,747`**），**`0` 例 `EQ→NEQ` 回归** |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件（纯静态 + 全套 Sound Agent 闭环） | `df7d58c` / `3748546` | **18/18** verify OK | **591 → 265**（`-55.2%`；`3748546` 纯静态 `591 → 550`，纯静态与 Agent 两侧 `FS_OFFSET = 0`） | **2** | 3 | `runs/latest-bench2large`（`20261230-df7d58c-bench2large-all18`）：`3748546` 纯静态累计再降 `-41` 读（`591 → 550`，`libavcodec 190→170`、`libavformat 89→81`、`libavfilter 138→134`、`vim 48→40`、`wolfssl 28→27`）；叠加库级原型（`prototypes/ffmpeg.json` + `registry.json`）、`abi_return_root` 溯源、`--refine` 增量精化与 `check_hints_soundness --strict-soundness` 全套门禁后，**13/13 非零二进制**达成 **18/18 verify OK、`unmatched_hints=0`、`soundness_warnings=0`**，纯静态与 Agent 两侧全套 **`FS_OFFSET = 0`** 100% 清零，100% Sound 总残留读 **`591 → 265`（`-326` / `-55.2%`）**：`libavcodec 190→100`、`libavfilter 138→32`、`libavformat 89→19`、`libswscale 34→30`、`libavutil 18→14`、`libswresample 2→0`、`vim 48→21`、`wolfssl 28→26`、`python 18→12`、`tmux 17→8`、`libuv 4→1`、`php-ffi 3→0`、`memcached 2→2` |
+| `bench2-large` 全套 18 件（纯静态 + 全套 Sound Agent 闭环） | `df7d58c` / `7e9e788` | **18/18** verify OK | **591 → 220**（`-62.8%`；`7e9e788` 纯静态 `591 → 548`，纯静态与 Agent 两侧 `FS_OFFSET = 0`） | **2** | 3 | `runs/latest-bench2large`（`20261230-df7d58c-bench2large-all18`）：`7e9e788` 纯静态累计再降 `-43` 读（`591 → 548`，其中 `vim 48→38` `@RSP: 4→2` 修复 prologue-pad 误删传出栈实参、`libavcodec 190→170` 恢复 `FUN_48d250/FUN_48f630/FUN_48fc20` 连续栈形参前缀、`libavformat 89→81`、`libavfilter 138→134`、`wolfssl 28→27`）；叠加库级原型（`prototypes/ffmpeg.json` + `registry.json`）、sound `preserves`（不透明调用点与声明直通位）、`abi_return_root` 溯源、`--refine` 增量精化与 `check_hints_soundness --strict-soundness` 全套门禁后，**13/13 非零二进制**达成 **18/18 verify OK、`unmatched_hints=0`、`soundness_warnings=0`**，纯静态与 Agent 两侧全套 **`FS_OFFSET = 0`** 100% 清零，100% Sound 总残留读 **`591 → 220`（`-371` / `-62.8%`）**：`libavcodec 190→78`、`libavfilter 138→32`、`libavformat 89→19`、`libswscale 34→12`、`libavutil 18→11`、`libswresample 2→0`、`vim 48→19`、`wolfssl 28→26`、`python 18→12`、`tmux 17→8`、`libuv 4→1`、`php-ffi 3→0`、`memcached 2→2` |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界

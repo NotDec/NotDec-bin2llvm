@@ -31,7 +31,7 @@
 | 本轮修改内容 | 起点快照 | 命令参数 |
 |---|---|---|
 | `callsites[].stack_arg_bytes`、`vararg_int_args`/`vararg_float_args`（栈字节推导）、`external_prototypes`（供 pad 识别读取固定 GP/XMM 数） | `stages/000-instcombine-after.bc` | `--start-stage stack-frame-rewrite` |
-| `functions[]` 的 `pin`/`attributes`/`abi`/`signature`，`callsites[].params`/`returns`/`noreturn`（寄存器接口类） | `stages/001-stack-frame-rewrite-after.bc` | `--start-stage local-register-ssa` |
+| `functions[]` 的 `pin`/`attributes`/`abi`/`signature`/`preserves`，`callsites[].params`/`returns`/`preserves`/`noreturn`（寄存器接口与保留位类） | `stages/001-stack-frame-rewrite-after.bc` | `--start-stage local-register-ssa` |
 | lift 本身变了、无快照、或不确定 | 原始二进制全量 lift | 不加 `--start-stage` |
 
 注意：**绝不能用 `000-instcombine-after.bc` 配 `--start-stage local-register-ssa`**，
@@ -133,8 +133,15 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 `name` 不能与 `select` 同时写）。其余可选键：`pin`（bool，钉死签名）、
 `attributes`（对象，键取 `noreturn`/`nounwind`/`willreturn`/`noinline`/`alwaysinline`/
 `cold`/`memory`，其中 `memory` 取 `none|read|write|readwrite|argmem|inaccessiblemem`，且不能为空）、
-`abi`（`"external"` 或 `"internal"`）、`signature: {"params": […], "returns": […]}`（槽数组）。
-每项至少要含 `pin`/`attributes`/`abi`/`signature` 之一。
+`abi`（`"external"` 或 `"internal"`）、`signature: {"params": […], "returns": […]}`（槽数组）、
+`preserves`（寄存器槽数组，格式同 `params`/`returns`，如 `["R8", "R10"]` 或 `[{"register": "R8", "width": 64}]`）。
+每项至少要含 `pin`/`attributes`/`abi`/`signature`/`preserves` 之一。
+
+**`preserves` 的 Sound 边界（强制）**：
+- `functions[].preserves` **仅允许匹配外部声明/未提升汇编片段**（`isDeclaration()`，例如 `notdec_native_*`）；若匹配到已定义内部函数（`FUN_*`），工具会直接报错拒绝（fail-closed），绝不用人工声明覆写内部函数 IR 静态求得的 `MayBeDefined`。
+- `callsites[].preserves` **仅作用于间接调用或对声明（`isDeclaration()`）的直接调用**；若指向已定义内部函数，工具显式告警并忽略。
+- `preserves` 与同一调用点/函数的 `returns`、外部原型（内置或预加载）返回槽冲突时 fail-closed 报错；栈指针（`RSP`/`ESP`/`SP`）、标志寄存器（`CF`/`OF`/`SF`/`ZF`/`PF`/`DF`）与 TLS 寄存器（`FS_OFFSET`/`GS_OFFSET`）一律禁止写入 `preserves`。
+- Phase 1/2/3 一致将其作为直通位（`MayBeDefined = 0`，`throughBits` 回流调用前值 `pre`）消费，并在 Phase 1 固化临时 `!notdec.callsite_preserves_hint` 供 `--start-stage register-interface-rewrite` 快照复现，Phase 3 清理。
 
 **`callsites[]`**：每项必须有非空 `caller`，且 `callee` 非空或 `indirect=true`。字段：
 
@@ -147,6 +154,7 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 | `stack_arg_bytes` | 该调用点栈实参区精确字节数 D，**非负且须为 8 的倍数**；写了则优先于下面的变参计数推导 |
 | `vararg_int_args` / `vararg_float_args` | 变参中整型 / 浮点实参个数（无符号）；未写 `stack_arg_bytes` 时工具按 SysV 推导 D（前提：原型是变参、无 `param_slots`、调用约定为 sysv/cdecl，固定 GP/XMM 数由原型 `params` 类型或 `fixed_args` 给出） |
 | `params` / `returns` | 该调用点的寄存器槽数组（格式同上） |
+| `preserves` | 该不透明调用点（间接调用或对声明的调用）在调用前后保持不变的寄存器槽数组（格式同上；作为直通位 `throughBits` 回流调用前值，绝不用于普通 C 库调用或已定义内部函数） |
 | `noreturn` | bool |
 
 SysV x86-64 推导式：`D = 8 × (max(0, 固定GP + vararg_int_args − 6) + max(0, 固定XMM + vararg_float_args − 8))`；
@@ -234,8 +242,8 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   **严禁为了压低 `reads` 伪造语义**：绝不允许给外部 C/库函数（如 `av_log`、`__isoc99_sscanf`、
   `av_reduce` 等）写非 ABI 返回寄存器（`RCX`/`RSI`/`R8`/`R10` 等）或给已知 `void` 外部符号写非 `void` 返回，
   绝不允许在 `semantic-hints.json` 中覆写已预加载的库级原型或声明 `notdec_native_*` 内部地址伪符号，绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）
-  或 `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参/返回值或调用点槽位，也绝不允许把被手写子例程“保留（preserve）”的调用前寄存器（如未改写的 `RAX`/`RDX`/`RDI`/`R8`..`R11`）误写为调用点或函数签名 `returns`（写入 `returns` 表示改写并产出新值，会切断调用前后数据流；仅经反汇编确证实际计算并产出的手写汇编输出寄存器才可写入 `returns`）。
-  `verify_agent_hints.py` 内置 `check_hints_soundness` 静态护栏自动检出以上违规（规则：`external_prototype_override_preloaded`、`external_prototype_internal_pseudo_symbol`、`external_prototype_non_abi_return`、`external_prototype_suspect_return`、`function_callee_saved_param`、`function_tls_return`、`function_suspect_preserved_return`、`indirect_callsite_non_abi_return`、`direct_callsite_non_abi_return`、`callsite_callee_saved_slot`），配合 `--strict-soundness` 作为硬门禁。
+  或 `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参/返回值或调用点槽位，也绝不允许把被手写子例程“保留（preserve）”的调用前寄存器（如未改写的 `RAX`/`RDX`/`RDI`/`R8`..`R11`）误写为调用点或函数签名 `returns`（写入 `returns` 表示改写并产出新值，会切断调用前后数据流；对于经 stripped 反汇编确证保留调用前寄存器的手写 SIMD/JIT 间接调用或未提升 `notdec_native_*` 汇编片段，应写入 `callsites[].preserves` 或声明级 `functions[].preserves`，并严禁对标准 C 库/预加载库函数或已定义内部 `FUN_*` 函数使用 `preserves`）。
+  `verify_agent_hints.py` 内置 `check_hints_soundness` 静态护栏自动检出以上违规（规则：`external_prototype_override_preloaded`、`external_prototype_internal_pseudo_symbol`、`external_prototype_non_abi_return`、`external_prototype_suspect_return`、`function_callee_saved_param`、`function_tls_return`、`function_suspect_preserved_return`、`indirect_callsite_non_abi_return`、`direct_callsite_non_abi_return`、`callsite_callee_saved_slot`、`preserves_forbidden_register`、`preserves_conflicts_with_returns`、`preserves_standard_c_library`、`function_preserves_internal_defined_suspect`），配合 `--strict-soundness` 作为硬门禁。
 - **Step 3 — 写 `semantic-hints.json`**：按 §3 schema 填写，hint 身份字段
   （`caller`/`block`/`callee`/`occurrence`）原样抄 audit，在 Bench 场景下放在该 case 的 `agent/` 目录；
   先用工具校验语法，如 `python3 -m json.tool semantic-hints.json`。
@@ -289,7 +297,7 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   记录结论与证据（哪条 hint、reads 前后对比），留给代码修复或人工，不要用错误 hints 把读数"消灭"。
 
 常见翻车：`stack_arg_bytes` 非 8 的倍数被拒；`functions[]` 只写 `name` 被拒（须含
-`pin`/`attributes`/`abi`/`signature` 之一）；根对象出现 schema 外的键被拒；hint 的
+`pin`/`attributes`/`abi`/`signature`/`preserves` 之一）；对已定义内部 `FUN_*` 写 `functions[].preserves` 或 `preserves` 与 `returns`/原型返回冲突被拒；根对象出现 schema 外的键被拒；hint 的
 `block`/`occurrence` 与起点快照不符导致不匹配——重跑 stderr 会出现
 `warning: unmatched callsite semantic hint`（一键验证器报告为 `unmatched_hints`），
 回 Step 2 用快照的 `block`/`occurrence`/`func_occurrence` 复核身份。
