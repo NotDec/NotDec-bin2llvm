@@ -96,11 +96,6 @@ bool storeRangeContainsEscapedPointer(
   return false;
 }
 
-bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
-                   uint64_t rhsSize) {
-  return nativeByteRangesOverlap(lhsOffset, lhsSize, rhsOffset, rhsSize);
-}
-
 bool isClosedCycleValueTransferInstruction(const llvm::Instruction *inst) {
   if (inst == nullptr) {
     return false;
@@ -164,7 +159,7 @@ bool collectFrameLoadReachingStores(
           layout.getTypeStoreSize(store->getValueOperand()->getType())
               .getFixedValue();
       if (storeSize == 0 ||
-          !rangesOverlap(begin, storeSize, loadOffset, loadSize)) {
+          !nativeByteRangesOverlap(begin, storeSize, loadOffset, loadSize)) {
         continue;
       }
       sawStore = true;
@@ -583,8 +578,8 @@ uint64_t eraseDeadNativeFrameSaves(
         bool read = false;
         for (auto &[load, loadRange] : frameLoads) {
           (void)load;
-          if (rangesOverlap(range.first, range.second, loadRange.first,
-                            loadRange.second)) {
+          if (nativeByteRangesOverlap(range.first, range.second,
+                                      loadRange.first, loadRange.second)) {
             read = true;
             break;
           }
@@ -714,9 +709,9 @@ uint64_t eraseDeadNativeFrameSaves(
             if (candidateStores.count(otherEntry.first) != 0) {
               continue;
             }
-            if (rangesOverlap(range.first, range.second,
-                              otherEntry.second.first,
-                              otherEntry.second.second)) {
+            if (nativeByteRangesOverlap(range.first, range.second,
+                                        otherEntry.second.first,
+                                        otherEntry.second.second)) {
               overlapsNonCandidateStore = true;
               break;
             }
@@ -730,8 +725,8 @@ uint64_t eraseDeadNativeFrameSaves(
             if (load->getParent() == nullptr || load->use_empty()) {
               continue;
             }
-            if (!rangesOverlap(range.first, range.second, loadRange.first,
-                               loadRange.second)) {
+            if (!nativeByteRangesOverlap(range.first, range.second,
+                                         loadRange.first, loadRange.second)) {
               continue;
             }
             if (!loadClosedInStoreSet(load, candidateStores)) {
@@ -759,8 +754,8 @@ uint64_t eraseDeadNativeFrameSaves(
           if (candidateStores.count(entry.first) == 0) {
             continue;
           }
-          if (rangesOverlap(entry.second.first, entry.second.second,
-                            loadRange.first, loadRange.second)) {
+          if (nativeByteRangesOverlap(entry.second.first, entry.second.second,
+                                      loadRange.first, loadRange.second)) {
             overlapsCandidateStore = true;
             break;
           }

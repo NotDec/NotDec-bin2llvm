@@ -1,5 +1,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
+#include "core/NotDecMetadata.h"
+
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -13,6 +15,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
@@ -416,6 +419,11 @@ bool valueExpressionStaysInAddressSpace(const llvm::Value *value,
       if (!enqueue(gep->getPointerOperand())) {
         return false;
       }
+      for (const llvm::Use &index : gep->indices()) {
+        if (!enqueue(index.get())) {
+          return false;
+        }
+      }
       continue;
     }
     if (auto *op = llvm::dyn_cast<llvm::Operator>(current)) {
@@ -460,6 +468,37 @@ bool nativeByteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize,
   const __int128 rhsStart = rhsOffset;
   const __int128 rhsEnd = rhsStart + static_cast<__int128>(rhsSize);
   return lhsStart < rhsEnd && rhsStart < lhsEnd;
+}
+
+bool isNativeRegisterGlobal(const llvm::GlobalVariable &global) {
+  return global.getMetadata("notdec.register") != nullptr;
+}
+
+const llvm::GlobalVariable *
+nativeRegisterGlobalFromPointer(const llvm::Value *value) {
+  if (value == nullptr || !value->getType()->isPointerTy()) {
+    return nullptr;
+  }
+  const auto *global =
+      llvm::dyn_cast<llvm::GlobalVariable>(value->stripPointerCasts());
+  if (global == nullptr || !isNativeRegisterGlobal(*global)) {
+    return nullptr;
+  }
+  return global;
+}
+
+llvm::GlobalVariable *nativeRegisterGlobalFromPointer(llvm::Value *value) {
+  return const_cast<llvm::GlobalVariable *>(
+      nativeRegisterGlobalFromPointer(static_cast<const llvm::Value *>(value)));
+}
+
+std::string nativeRegisterName(const llvm::GlobalVariable &global) {
+  if (auto name = mdField(global.getMetadata("notdec.register"), "name")) {
+    if (!name->empty()) {
+      return *name;
+    }
+  }
+  return global.getName().str();
 }
 
 std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {

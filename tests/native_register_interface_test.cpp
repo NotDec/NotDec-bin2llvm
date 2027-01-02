@@ -10,6 +10,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/Analysis/CGSCCPassManager.h"
@@ -18580,8 +18581,8 @@ struct TailStoreDeepFrameReloadFixture {
 // 32 reload i64 的函数；reload 指针经 ptrtoint -> >70 层 add 链 -> inttoptr
 // 推导，crossAddressSpace=true 时链中夹带 AS0->AS1->AS0 的 addrspacecast。
 TailStoreDeepFrameReloadFixture createTailStoreDeepFrameReloadCaller(
-    llvm::Module &module, bool crossAddressSpace, const char *callerName,
-    const char *calleeName) {
+    llvm::Module &module, bool crossAddressSpace, bool unrelatedAddressSpace,
+    const char *callerName, const char *calleeName) {
   llvm::LLVMContext &context = module.getContext();
   llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
   llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
@@ -18613,6 +18614,18 @@ TailStoreDeepFrameReloadFixture createTailStoreDeepFrameReloadCaller(
         (llvm::Twine(callerName) + ".keep").str(),
         llvm::FunctionType::get(voidType, {ptrType}, false));
     builder.CreateCall(keep, {frame});
+    if (unrelatedAddressSpace) {
+      auto *as1Global = new llvm::GlobalVariable(
+          module, i64Type, false, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(i64Type, 0),
+          (llvm::Twine(callerName) + ".unrelated.as1.global").str(), nullptr,
+          llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+      llvm::AllocaInst *as1Alloca = builder.CreateAlloca(
+          i64Type, /*AddrSpace=*/1, nullptr, "unrelated.as1.alloca");
+      llvm::Value *as1Loaded = builder.CreateLoad(
+          i64Type, as1Global, "unrelated.as1.load");
+      builder.CreateStore(as1Loaded, as1Alloca);
+    }
     llvm::Value *outPtr = builder.CreateIntToPtr(
         builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
                           "outgoing.stack8.address"),
@@ -18662,22 +18675,36 @@ TailStoreDeepFrameReloadFixture createTailStoreDeepFrameReloadCaller(
 // functionUsesOnlyAddressSpace 放行并清理尾调用传出 store；链中夹带
 // addrspacecast 到 AS1 的多地址空间 reload 则必须保守保留 store。
 bool testTailStoreLocalReloadSingleVsMultiAddressSpace() {
-  auto runCase = [](bool crossAddressSpace, const char *moduleName,
-                    const char *callerName, const char *calleeName,
-                    bool expectErased, const char *description) {
+  auto runCase = [](bool crossAddressSpace, bool unrelatedAddressSpace,
+                    const char *moduleName, const char *callerName,
+                    const char *calleeName, bool expectErased,
+                    const char *description) {
     llvm::LLVMContext context;
     llvm::Module module(moduleName, context);
-    module.setDataLayout(crossAddressSpace ? "e-p:64:64-p1:64:64"
-                                           : "e-p:64:64");
+    module.setDataLayout(crossAddressSpace || unrelatedAddressSpace
+                             ? "e-p:64:64-p1:64:64"
+                             : "e-p:64:64");
     attachX64StackTestAbi(module);
     TailStoreDeepFrameReloadFixture fixture =
         createTailStoreDeepFrameReloadCaller(
-            module, crossAddressSpace, callerName, calleeName);
+            module, crossAddressSpace, unrelatedAddressSpace, callerName,
+            calleeName);
     llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+    bool ok = true;
+    if (unrelatedAddressSpace) {
+      ok &= expect(
+          !notdec::bin2llvm::functionUsesOnlyAddressSpace(*fixture.Caller, 0),
+          "unrelated AS1 positive case did not create a multi-AS function");
+    }
     notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
     localSsaOptions.RunStandardSimplification = false;
     (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
-    bool ok = expect(
+    if (unrelatedAddressSpace) {
+      ok &= expect(
+          !notdec::bin2llvm::functionUsesOnlyAddressSpace(*fixture.Caller, 0),
+          "unrelated AS1 instruction was dropped by LocalRegisterSSA");
+    }
+    ok &= expect(
         llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.FrameLoad) != nullptr,
         (std::string(description) +
          " lost its local-frame reload after LocalRegisterSSA")
@@ -18728,17 +18755,194 @@ bool testTailStoreLocalReloadSingleVsMultiAddressSpace() {
                                       .c_str());
   };
   bool ok = runCase(/*crossAddressSpace=*/false,
+                    /*unrelatedAddressSpace=*/false,
                     "interface-tail-store-deep-frame-single-as",
                     "deep_frame_single_as_caller",
                     "deep_frame_single_as_callee",
                     /*expectErased=*/true,
                     "single-AS deep arithmetic local-frame reload");
   ok &= runCase(/*crossAddressSpace=*/true,
+                /*unrelatedAddressSpace=*/false,
                 "interface-tail-store-deep-frame-multi-as",
                 "deep_frame_multi_as_caller",
                 "deep_frame_multi_as_callee",
                 /*expectErased=*/false,
                 "cross-AS addrspacecast local-frame reload");
+  ok &= runCase(/*crossAddressSpace=*/false,
+                /*unrelatedAddressSpace=*/true,
+                "interface-tail-store-deep-frame-unrelated-as1",
+                "deep_frame_unrelated_as1_caller",
+                "deep_frame_unrelated_as1_callee",
+                /*expectErased=*/true,
+                "unrelated AS1 global/alloca with AS0 deep arithmetic "
+                "local-frame reload");
+  return ok;
+}
+
+// valueExpressionStaysInAddressSpace 必须遍历 GEP 的全部下标：非恒定下标中
+// 夹带 ptrtoint(addrspacecast ...) 时返回 false；同 AS 的普通 GEP 下标返回
+// true。
+bool testValueExpressionGepIndexAddressSpace() {
+  llvm::LLVMContext context;
+  llvm::Module module("native-frame-gep-index-address-space", context);
+  module.setDataLayout("e-p:64:64-p1:64:64");
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8ArrayType = llvm::ArrayType::get(i8Type, 16);
+  llvm::PointerType *ptr0 = llvm::PointerType::get(context, 0);
+  auto *baseAs0 = new llvm::GlobalVariable(
+      module, i8ArrayType, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantAggregateZero::get(i8ArrayType), "gep.index.base.as0");
+  auto *baseAs1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i8Type, 0), "gep.index.base.as1", nullptr,
+      llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/1);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "gep_index_address_space", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *as1ToAs0 =
+      builder.CreateAddrSpaceCast(baseAs1, ptr0, "gep.index.as1.cast");
+  llvm::Value *badIndex =
+      builder.CreatePtrToInt(as1ToAs0, i64Type, "gep.index.bad.ptrtoint");
+  llvm::Value *badGep =
+      builder.CreateGEP(i8Type, baseAs0, badIndex, "gep.index.bad");
+  llvm::Value *goodIndex =
+      builder.CreatePtrToInt(baseAs0, i64Type, "gep.index.good.ptrtoint");
+  llvm::Value *goodGep =
+      builder.CreateGEP(i8Type, baseAs0, goodIndex, "gep.index.good");
+  builder.CreateRetVoid();
+
+  llvm::Constant *constBadIndex = llvm::ConstantExpr::getPtrToInt(
+      llvm::ConstantExpr::getAddrSpaceCast(baseAs1, ptr0), i64Type);
+  llvm::Constant *constBadGep = llvm::ConstantExpr::getGetElementPtr(
+      i8Type, baseAs0, constBadIndex);
+  llvm::Constant *constGoodIndex =
+      llvm::ConstantExpr::getPtrToInt(baseAs0, i64Type);
+  llvm::Constant *constGoodGep = llvm::ConstantExpr::getGetElementPtr(
+      i8Type, baseAs0, constGoodIndex);
+
+  bool ok = expect(
+      !notdec::bin2llvm::valueExpressionStaysInAddressSpace(badGep, 0),
+      "GEP with ptrtoint(addrspacecast) instruction index was accepted");
+  ok &= expect(
+      !notdec::bin2llvm::valueExpressionStaysInAddressSpace(constBadGep, 0),
+      "GEP with ptrtoint(addrspacecast) constant index was accepted");
+  ok &= expect(
+      notdec::bin2llvm::valueExpressionStaysInAddressSpace(goodGep, 0),
+      "single-AS GEP with ptrtoint index was rejected");
+  ok &= expect(
+      notdec::bin2llvm::valueExpressionStaysInAddressSpace(constGoodGep, 0),
+      "single-AS constant GEP with ptrtoint index was rejected");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after GEP index address-space test");
+}
+
+// 共享只读寄存器全局判定/命名辅助：元数据 name 优先、缺失/空回退全局名、
+// 穿透 pointer cast，以及非寄存器全局/非指针/nullptr 返回 false/nullptr。
+bool testNativeRegisterGlobalHelpers() {
+  llvm::LLVMContext context;
+  llvm::Module module("native-register-global-helpers", context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+
+  auto *namedMeta = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "raw.register.global");
+  {
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "space=register"),
+        llvm::MDString::get(context, "name=RAX"),
+    };
+    namedMeta->setMetadata("notdec.register",
+                           llvm::MDNode::get(context, fields));
+  }
+  auto *missingName = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fallback.register.global");
+  {
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "space=register"),
+    };
+    missingName->setMetadata("notdec.register",
+                             llvm::MDNode::get(context, fields));
+  }
+  auto *emptyName = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "empty_name.register.global");
+  {
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "name="),
+    };
+    emptyName->setMetadata("notdec.register",
+                           llvm::MDNode::get(context, fields));
+  }
+  auto *plainGlobal = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "plain.global");
+
+  llvm::Constant *castValue = llvm::ConstantExpr::getAddrSpaceCast(
+      namedMeta, llvm::PointerType::get(context, 1));
+  const llvm::Value *constCastValue = castValue;
+  llvm::Value *nonConstNamedMeta = namedMeta;
+  const llvm::Value *constNamedMeta = namedMeta;
+  llvm::Value *intValue = llvm::ConstantInt::get(i64Type, 7);
+  const llvm::Value *constIntValue = intValue;
+
+  bool ok =
+      expect(notdec::bin2llvm::isNativeRegisterGlobal(*namedMeta),
+             "metadata-tagged global was not recognized");
+  ok &= expect(notdec::bin2llvm::isNativeRegisterGlobal(*missingName),
+               "register global without name field was not recognized");
+  ok &= expect(!notdec::bin2llvm::isNativeRegisterGlobal(*plainGlobal),
+               "plain global was mistaken for a register global");
+  ok &= expect(notdec::bin2llvm::nativeRegisterName(*namedMeta) == "RAX",
+               "nativeRegisterName did not prefer metadata name field");
+  ok &= expect(
+      notdec::bin2llvm::nativeRegisterName(*missingName) ==
+          "fallback.register.global",
+      "nativeRegisterName did not fall back to global name when name field is "
+      "missing");
+  ok &= expect(
+      notdec::bin2llvm::nativeRegisterName(*emptyName) ==
+          "empty_name.register.global",
+      "nativeRegisterName did not fall back to global name when name field is "
+      "empty");
+  ok &= expect(notdec::bin2llvm::nativeRegisterName(*plainGlobal) ==
+                   "plain.global",
+               "nativeRegisterName did not return the global name for a plain "
+               "global");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   nonConstNamedMeta) == namedMeta,
+               "nativeRegisterGlobalFromPointer failed on register global");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   constNamedMeta) == namedMeta,
+               "const nativeRegisterGlobalFromPointer failed on register "
+               "global");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(castValue) ==
+                   namedMeta,
+               "nativeRegisterGlobalFromPointer did not strip pointer cast");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   constCastValue) == namedMeta,
+               "const nativeRegisterGlobalFromPointer did not strip pointer "
+               "cast");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(plainGlobal) ==
+                   nullptr,
+               "plain global pointer was accepted as register global");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(intValue) ==
+                   nullptr,
+               "non-pointer value was accepted as register global pointer");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   constIntValue) == nullptr,
+               "const non-pointer value was accepted as register global "
+               "pointer");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   static_cast<llvm::Value *>(nullptr)) == nullptr,
+               "null value was accepted as register global pointer");
+  ok &= expect(notdec::bin2llvm::nativeRegisterGlobalFromPointer(
+                   static_cast<const llvm::Value *>(nullptr)) == nullptr,
+               "const null value was accepted as register global pointer");
   return ok;
 }
 
@@ -18922,5 +19126,7 @@ int main() {
   ok &= testEpilogueFlagPhiInCommonRetAllowsTailStoreCleanup();
   ok &= testEpilogueFlagPhiFeedingBranchOrRetKeepsTailStore();
   ok &= testTailStoreLocalReloadSingleVsMultiAddressSpace();
+  ok &= testValueExpressionGepIndexAddressSpace();
+  ok &= testNativeRegisterGlobalHelpers();
   return ok ? 0 : 1;
 }

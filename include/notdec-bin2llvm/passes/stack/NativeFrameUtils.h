@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace llvm {
@@ -12,6 +13,7 @@ class AllocaInst;
 class CallBase;
 class DataLayout;
 class Function;
+class GlobalVariable;
 class Value;
 } // namespace llvm
 
@@ -42,6 +44,18 @@ bool isNativeStackAlloca(const llvm::AllocaInst &alloca,
 // undefined behavior.
 bool nativeByteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize,
                              int64_t rhsOffset, uint64_t rhsSize);
+
+// Shared read-only classification and naming helpers for lifted register
+// globals (LLVM GlobalVariable objects tagged with `!notdec.register`).
+// nativeRegisterGlobalFromPointer returns nullptr for null/non-pointer values
+// and for pointers that do not strip to a tagged GlobalVariable.
+bool isNativeRegisterGlobal(const llvm::GlobalVariable &global);
+const llvm::GlobalVariable *
+nativeRegisterGlobalFromPointer(const llvm::Value *value);
+llvm::GlobalVariable *nativeRegisterGlobalFromPointer(llvm::Value *value);
+// Prefer the `name=` field in `!notdec.register`; fall back to the global's
+// IR name when the metadata or field is missing/empty.
+std::string nativeRegisterName(const llvm::GlobalVariable &global);
 
 // Phase 1-3 shared callsite stack-argument offset mapping.
 // Read the Phase 1 frozen `!notdec.callsite_sp_offset` metadata (relative to
@@ -135,8 +149,10 @@ bool collectDerivedNativeFrameAllocas(
 bool functionUsesOnlyAddressSpace(const llvm::Function &function,
                                   unsigned addressSpace);
 // Iterative value-expression check that every pointer/address-space cast in
-// the def-use expression stays in `addressSpace`.  Null values and over-budget
-// traversals conservatively return false.
+// the def-use expression stays in `addressSpace`.  GEP operators traverse
+// both the pointer operand and all indices (including non-constant indices),
+// so an index hiding `ptrtoint(addrspacecast ...)` is rejected.  Null values
+// and over-budget traversals conservatively return false.
 bool valueExpressionStaysInAddressSpace(const llvm::Value *value,
                                         unsigned addressSpace);
 

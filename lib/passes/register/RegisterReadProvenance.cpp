@@ -4,6 +4,7 @@
 
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -39,13 +40,7 @@ namespace {
 // ----------------------------- 基础设施 ---------------------------------
 
 bool isRegisterGlobal(const llvm::Value *value) {
-  if (value == nullptr || !value->getType()->isPointerTy()) {
-    return false;
-  }
-  const llvm::Value *underlying = value->stripPointerCasts();
-  auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
-      const_cast<llvm::Value *>(underlying));
-  return global != nullptr && global->getMetadata("notdec.register") != nullptr;
+  return nativeRegisterGlobalFromPointer(value) != nullptr;
 }
 
 bool isInternalPseudoSymbol(llvm::StringRef name) {

@@ -43,15 +43,6 @@ std::optional<llvm::StringRef> metadataField(const llvm::MDNode *node,
   return std::nullopt;
 }
 
-llvm::StringRef nativeRegisterName(const llvm::GlobalVariable &global) {
-  if (std::optional<llvm::StringRef> name =
-          metadataField(global.getMetadata("notdec.register"), "name");
-      name && !name->empty()) {
-    return *name;
-  }
-  return global.getName();
-}
-
 bool isStackAlignmentMask(llvm::Value *value) {
   auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
   if (constant == nullptr || constant->getBitWidth() > 64) {

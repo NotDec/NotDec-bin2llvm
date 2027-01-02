@@ -78,9 +78,6 @@ bool storeRangeContainsEscapedPointer(
     const std::pair<int64_t, uint64_t> &range,
     llvm::ArrayRef<int64_t> escapedPtrOffsets);
 
-bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
-                   uint64_t rhsSize);
-
 bool isClosedCycleValueTransferInstruction(const llvm::Instruction *inst);
 
 bool collectFrameLoadReachingStores(

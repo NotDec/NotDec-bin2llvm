@@ -1,13 +1,12 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 
-#include "core/NotDecMetadata.h"
-
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
@@ -48,21 +47,21 @@ namespace {
 // ---------------------------------------------------------------------------
 
 bool isRegisterGlobal(const llvm::Value *value) {
-  auto *global =
-      llvm::dyn_cast<llvm::GlobalVariable>(value->stripPointerCasts());
-  return global != nullptr && global->getMetadata("notdec.register") != nullptr;
+  return nativeRegisterGlobalFromPointer(value) != nullptr;
 }
 
 std::string registerNameOf(const llvm::Value *value) {
-  auto *global =
+  if (value == nullptr) {
+    return std::string();
+  }
+  if (const llvm::GlobalVariable *global =
+          nativeRegisterGlobalFromPointer(value)) {
+    return nativeRegisterName(*global);
+  }
+  const auto *global =
       llvm::dyn_cast<llvm::GlobalVariable>(value->stripPointerCasts());
   if (global == nullptr) {
     return std::string();
-  }
-  if (auto name = mdField(global->getMetadata("notdec.register"), "name")) {
-    if (!name->empty()) {
-      return *name;
-    }
   }
   return global->getName().str();
 }

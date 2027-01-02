@@ -4,6 +4,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "core/NotDecIntrinsics.h"
 
@@ -61,13 +62,11 @@ constexpr std::array<llvm::StringRef, 8> InstructionMetadataKeys = {
 };
 
 bool isRegisterGlobal(const llvm::GlobalVariable &global) {
-  return global.getMetadata("notdec.register") != nullptr;
+  return isNativeRegisterGlobal(global);
 }
 
 bool isRegisterGlobalPointer(const llvm::Value *value) {
-  auto *global =
-      llvm::dyn_cast<llvm::GlobalVariable>(value->stripPointerCasts());
-  return global != nullptr && isRegisterGlobal(*global);
+  return nativeRegisterGlobalFromPointer(value) != nullptr;
 }
 
 bool isRegisterLoadOrStore(const llvm::Instruction &inst) {

@@ -742,7 +742,7 @@ bool isRegisterGlobalMemoryLoad(const llvm::LoadInst &load) {
   if (load.getMetadata("notdec.register.access") != nullptr) {
     return true;
   }
-  return pointerIsRegisterGlobal(load.getPointerOperand());
+  return nativeRegisterGlobalFromPointer(load.getPointerOperand()) != nullptr;
 }
 
 const llvm::Value *stripChainConstantOffset(const llvm::Value *value) {
