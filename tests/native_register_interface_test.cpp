@@ -18094,6 +18094,654 @@ bool testRspSummaryPhiDivergentOffsetKeepsTailStore() {
                    "test");
 }
 
+enum class EpilogueFlagPhiTailCallMode {
+  ExitBoundary,
+  BranchCondition,
+  CallInBoundary,
+  ZextMemoryStore,
+};
+
+struct EpilogueFlagPhiTailCallFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::WeakTrackingVH Store8;
+  llvm::WeakTrackingVH Store16;
+  llvm::WeakTrackingVH IncomingLoad32;
+  llvm::WeakTrackingVH IncomingLoad64;
+  llvm::WeakTrackingVH PhiSf;
+  std::string CallerName;
+  std::string CalleeName;
+};
+
+// 复刻 FUN_47a2a0 的更完整尾调用形态：入口读取 i64 [RSP.entry+8] 与
+// i32 [RSP.entry+16]；一条分支用 i32/i64 传出 store 覆写两处入口栈槽后
+// 尾调用 callee（callee 读取 i32 stack+8 与 i64 stack+16）并汇入
+// common.ret；另一条非尾调用分支从 EntryStackPointer - 48 计算
+// SF/ZF/PF 8 位标志。ExitBoundary 模式把两分支标志值写入 @SF/@ZF/@PF，
+// 让局部 SSA 在 common.ret 形成 i8 PHI 并汇入 notdec.reg.exit.i8；其余
+// 负例模式改用显式 i8 PHI，把汇合后的标志值喂给分支条件、call_in 边界或
+// zext i64 + 普通内存 store。
+EpilogueFlagPhiTailCallFixture createEpilogueFlagPhiTailCallCaller(
+    llvm::Module &module, EpilogueFlagPhiTailCallMode mode,
+    const char *callerName, const char *calleeName) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".sink64").str());
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".sink32").str());
+
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, calleeName, module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *calleeRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *ptr8 = builder.CreateIntToPtr(
+        builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "callee.stack8.address"),
+        ptrType, "callee.stack8.ptr");
+    llvm::Value *value8 =
+        builder.CreateLoad(i32Type, ptr8, "callee.stack8.load");
+    llvm::Value *ptr16 = builder.CreateIntToPtr(
+        builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 16),
+                          "callee.stack16.address"),
+        ptrType, "callee.stack16.ptr");
+    llvm::Value *value16 =
+        builder.CreateLoad(i64Type, ptr16, "callee.stack16.load");
+    llvm::Value *sum = builder.CreateAdd(
+        builder.CreateZExt(value8, i64Type, "callee.stack8.ext"), value16,
+        "callee.stack.sum");
+    builder.CreateStore(sum, sink64);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *tailBlock =
+      llvm::BasicBlock::Create(context, "tail.call", caller);
+  llvm::BasicBlock *nonTailBlock =
+      llvm::BasicBlock::Create(context, "non_tail", caller);
+  llvm::BasicBlock *commonRet =
+      llvm::BasicBlock::Create(context, "common.ret", caller);
+  llvm::BasicBlock *phiOther = nullptr;
+  llvm::BasicBlock *phiMerge = nullptr;
+  llvm::BasicBlock *retA = nullptr;
+  llvm::BasicBlock *retB = nullptr;
+  if (mode != EpilogueFlagPhiTailCallMode::ExitBoundary) {
+    phiOther =
+        llvm::BasicBlock::Create(context, "non_tail.other", caller);
+    phiMerge =
+        llvm::BasicBlock::Create(context, "flag.phi.merge", caller);
+    if (mode == EpilogueFlagPhiTailCallMode::BranchCondition) {
+      retA = llvm::BasicBlock::Create(context, "phi.ret.a", caller);
+      retB = llvm::BasicBlock::Create(context, "phi.ret.b", caller);
+    }
+  }
+
+  llvm::StoreInst *store8 = nullptr;
+  llvm::StoreInst *store16 = nullptr;
+  llvm::LoadInst *incoming64 = nullptr;
+  llvm::LoadInst *incoming32 = nullptr;
+  llvm::Value *entryRegister = nullptr;
+  llvm::PHINode *phiSf = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, rspEntry, "RSP");
+    llvm::Value *entryCond = nullptr;
+    if (mode == EpilogueFlagPhiTailCallMode::ExitBoundary) {
+      llvm::Value *incoming64Ptr = builder.CreateIntToPtr(
+          builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64Type, 8),
+                            "incoming.stack8.address"),
+          ptrType, "incoming.stack8.ptr");
+      incoming64 = builder.CreateLoad(i64Type, incoming64Ptr,
+                                      "incoming.stack8.load");
+      llvm::Value *incoming32Ptr = builder.CreateIntToPtr(
+          builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64Type, 16),
+                            "incoming.stack16.address"),
+          ptrType, "incoming.stack16.ptr");
+      incoming32 = builder.CreateLoad(i32Type, incoming32Ptr,
+                                      "incoming.stack16.load");
+      builder.CreateStore(incoming32, sink32);
+      entryCond = builder.CreateICmpEQ(
+          incoming64, llvm::ConstantInt::get(i64Type, 0), "entry.cond");
+    } else {
+      llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+      entryRegister = loadRegister(builder, rdi, "RDI", "entry.rdi");
+      entryCond = builder.CreateICmpEQ(
+          entryRegister, llvm::ConstantInt::get(i64Type, 0), "entry.cond");
+    }
+    builder.CreateCondBr(entryCond, tailBlock, nonTailBlock);
+
+    builder.SetInsertPoint(tailBlock);
+    if (mode == EpilogueFlagPhiTailCallMode::ExitBoundary) {
+      storeRegister(builder, sf, llvm::ConstantInt::get(i8Type, 0), "SF", 1);
+      storeRegister(builder, zf, llvm::ConstantInt::get(i8Type, 0), "ZF", 1);
+      storeRegister(builder, pf, llvm::ConstantInt::get(i8Type, 0), "PF", 1);
+    }
+    llvm::Value *out16Ptr = builder.CreateIntToPtr(
+        builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64Type, 16),
+                          "outgoing.stack16.address"),
+        ptrType, "outgoing.stack16.ptr");
+    store16 = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), out16Ptr);
+    llvm::Value *out8Ptr = builder.CreateIntToPtr(
+        builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64Type, 8),
+                          "outgoing.stack8.address"),
+        ptrType, "outgoing.stack8.ptr");
+    store8 = builder.CreateStore(
+        llvm::ConstantInt::get(i32Type, 0x12345678), out8Ptr);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateBr(commonRet);
+
+    auto buildFlags = [&](llvm::IRBuilder<> &flagBuilder,
+                          llvm::Value *&sfVal, llvm::Value *&zfVal,
+                          llvm::Value *&pfVal) {
+      llvm::Value *offset48 = flagBuilder.CreateAdd(
+          rspEntry, llvm::ConstantInt::getSigned(i64Type, -48),
+          "epilogue.offset48");
+      llvm::Value *sfLshr = flagBuilder.CreateLShr(
+          offset48, llvm::ConstantInt::get(i64Type, 63),
+          "epilogue.sf.lshr");
+      sfVal = flagBuilder.CreateTrunc(sfLshr, i8Type, "epilogue.sf");
+      llvm::Value *zfCmp = flagBuilder.CreateICmpEQ(
+          offset48, llvm::ConstantInt::get(i64Type, 0), "epilogue.zf.cmp");
+      zfVal = flagBuilder.CreateZExt(zfCmp, i8Type, "epilogue.zf");
+      llvm::Value *pfTrunc =
+          flagBuilder.CreateTrunc(offset48, i8Type, "epilogue.pf.trunc");
+      llvm::Function *ctpop = llvm::Intrinsic::getOrInsertDeclaration(
+          &module, llvm::Intrinsic::ctpop, {i8Type});
+      llvm::Value *pfPop =
+          flagBuilder.CreateCall(ctpop, {pfTrunc}, "epilogue.pf.pop");
+      llvm::Value *pfAnd = flagBuilder.CreateAnd(
+          pfPop, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf.and");
+      pfVal = flagBuilder.CreateXor(
+          pfAnd, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf");
+    };
+
+    builder.SetInsertPoint(nonTailBlock);
+    llvm::Value *sfVal = nullptr;
+    llvm::Value *zfVal = nullptr;
+    llvm::Value *pfVal = nullptr;
+    buildFlags(builder, sfVal, zfVal, pfVal);
+    if (mode == EpilogueFlagPhiTailCallMode::ExitBoundary) {
+      storeRegister(builder, sf, sfVal, "SF", 1);
+      storeRegister(builder, zf, zfVal, "ZF", 1);
+      storeRegister(builder, pf, pfVal, "PF", 1);
+      builder.CreateBr(commonRet);
+    } else {
+      llvm::Value *armCond = builder.CreateICmpEQ(
+          entryRegister, llvm::ConstantInt::get(i64Type, 7),
+          "non_tail.arm.cond");
+      builder.CreateCondBr(armCond, phiOther, phiMerge);
+      builder.SetInsertPoint(phiOther);
+      builder.CreateBr(phiMerge);
+      builder.SetInsertPoint(phiMerge);
+      phiSf = builder.CreatePHI(i8Type, 2, "epilogue.phi.sf");
+      phiSf->addIncoming(sfVal, nonTailBlock);
+      phiSf->addIncoming(llvm::ConstantInt::get(i8Type, 0), phiOther);
+      llvm::PHINode *phiZf =
+          builder.CreatePHI(i8Type, 2, "epilogue.phi.zf");
+      phiZf->addIncoming(zfVal, nonTailBlock);
+      phiZf->addIncoming(llvm::ConstantInt::get(i8Type, 0), phiOther);
+      llvm::PHINode *phiPf =
+          builder.CreatePHI(i8Type, 2, "epilogue.phi.pf");
+      phiPf->addIncoming(pfVal, nonTailBlock);
+      phiPf->addIncoming(llvm::ConstantInt::get(i8Type, 0), phiOther);
+      if (mode == EpilogueFlagPhiTailCallMode::BranchCondition) {
+        llvm::Value *sfCond = builder.CreateICmpNE(
+            phiSf, llvm::ConstantInt::get(i8Type, 0), "phi.sf.cond");
+        llvm::Value *zfCond = builder.CreateICmpNE(
+            phiZf, llvm::ConstantInt::get(i8Type, 0), "phi.zf.cond");
+        llvm::Value *pfCond = builder.CreateICmpNE(
+            phiPf, llvm::ConstantInt::get(i8Type, 0), "phi.pf.cond");
+        llvm::Value *cond = builder.CreateOr(
+            builder.CreateOr(sfCond, zfCond, "phi.cond.sfzf"), pfCond,
+            "phi.cond.any");
+        builder.CreateCondBr(cond, retA, retB);
+        builder.SetInsertPoint(retA);
+        builder.CreateRetVoid();
+        builder.SetInsertPoint(retB);
+        builder.CreateRetVoid();
+      } else if (mode == EpilogueFlagPhiTailCallMode::ZextMemoryStore) {
+        llvm::Value *sfExt =
+            builder.CreateZExt(phiSf, i64Type, "phi.sf.ext");
+        llvm::Value *zfExt =
+            builder.CreateZExt(phiZf, i64Type, "phi.zf.ext");
+        llvm::Value *pfExt =
+            builder.CreateZExt(phiPf, i64Type, "phi.pf.ext");
+        llvm::Value *combined = builder.CreateOr(
+            builder.CreateOr(sfExt, zfExt, "phi.ext.sfzf"), pfExt,
+            "phi.ext.any");
+        builder.CreateStore(combined, sink64);
+        builder.CreateBr(commonRet);
+      } else {
+        storeRegister(builder, sf, phiSf, "SF", 1);
+        storeRegister(builder, zf, phiZf, "ZF", 1);
+        storeRegister(builder, pf, phiPf, "PF", 1);
+        builder.CreateBr(commonRet);
+      }
+    }
+
+    builder.SetInsertPoint(commonRet);
+    builder.CreateRetVoid();
+  }
+
+  EpilogueFlagPhiTailCallFixture fixture;
+  fixture.Caller = caller;
+  fixture.Store8 = llvm::WeakTrackingVH(store8);
+  fixture.Store16 = llvm::WeakTrackingVH(store16);
+  fixture.IncomingLoad32 = llvm::WeakTrackingVH(incoming32);
+  fixture.IncomingLoad64 = llvm::WeakTrackingVH(incoming64);
+  if (phiSf != nullptr) {
+    fixture.PhiSf = llvm::WeakTrackingVH(phiSf);
+  }
+  fixture.CallerName = callerName;
+  fixture.CalleeName = calleeName;
+  return fixture;
+}
+
+// 正例：EntryStackPointer - 48 的 SF/ZF/PF 标志链在 common.ret 汇总到
+// i8 PHINode 后流入 notdec.reg.exit.i8(@SF/@ZF/@PF)。traceEpilogueFlagChain
+// 必须放行 <=8 位整型 PHINode，才能让两条尾调用传出 store 被清理、入口
+// load i32 [RSP.entry+16] 被替换为栈形参，且函数体内不再残留 @RSP 读。
+bool testEpilogueFlagPhiInCommonRetAllowsTailStoreCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-flag-phi-exit", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  EpilogueFlagPhiTailCallFixture fixture =
+      createEpilogueFlagPhiTailCallCaller(
+          module, EpilogueFlagPhiTailCallMode::ExitBoundary,
+          "flag_phi_exit_caller", "flag_phi_exit_callee");
+  llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  bool sawPhiExit = false;
+  if (llvm::Function *localCaller =
+          module.getFunction("flag_phi_exit_caller")) {
+    for (llvm::BasicBlock &block : *localCaller) {
+      if (block.getName() != "common.ret") {
+        continue;
+      }
+      for (llvm::Instruction &inst : block) {
+        auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+        if (phi == nullptr || !phi->getType()->isIntegerTy(8)) {
+          continue;
+        }
+        for (llvm::User *user : phi->users()) {
+          auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+          if (call == nullptr) {
+            continue;
+          }
+          std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+              notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+          if (info &&
+              info->Kind ==
+                  notdec::bin2llvm::NativeRegisterBoundaryKind::Exit &&
+              call->arg_size() >= 3 && call->getArgOperand(2) == phi) {
+            sawPhiExit = true;
+          }
+        }
+      }
+    }
+  }
+  bool ok = expect(sawPhiExit,
+                   "epilogue flag PHI did not feed a notdec.reg.exit.i8 "
+                   "boundary in common.ret");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "epilogue flag PHI exit test left boundary nodes");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) ==
+                   nullptr,
+               "epilogue flag PHI exit test kept the [RSP.entry+8] store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) ==
+                   nullptr,
+               "epilogue flag PHI exit test kept the [RSP.entry+16] store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.IncomingLoad32) ==
+          nullptr,
+      "epilogue flag PHI exit test kept the incoming i32 stack load");
+  llvm::Function *caller = module.getFunction("flag_phi_exit_caller");
+  ok &= expect(caller != nullptr,
+               "epilogue flag PHI exit test caller is missing");
+  if (caller != nullptr) {
+    bool sawI32StackParam = false;
+    bool sawI64StackParam = false;
+    for (llvm::Argument &arg : caller->args()) {
+      if (arg.getType()->isIntegerTy(32) &&
+          arg.getName() == "stack+16.arg") {
+        sawI32StackParam = true;
+      } else if (arg.getType()->isIntegerTy(64) &&
+                 arg.getName() == "stack+8.arg") {
+        sawI64StackParam = true;
+      }
+    }
+    ok &= expect(sawI32StackParam,
+                 "incoming i32 [RSP.entry+16] load was not replaced by the "
+                 "stack+16 parameter");
+    ok &= expect(sawI64StackParam,
+                 "incoming i64 [RSP.entry+8] load was not replaced by the "
+                 "stack+8 parameter");
+    const llvm::CallBase *call =
+        findCallTo(*caller, "flag_phi_exit_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "epilogue flag PHI exit test tail call lost its two stack "
+                 "arguments");
+    if (call != nullptr && call->arg_size() == 2) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "epilogue flag PHI exit test tail call lost its marker");
+      const auto *arg8 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      const auto *arg16 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      ok &= expect(arg8 != nullptr && arg8->getBitWidth() == 32 &&
+                       arg8->getZExtValue() == 0x12345678ULL,
+                   "epilogue flag PHI exit test lost the i32 stack+8 arg");
+      ok &= expect(arg16 != nullptr && arg16->getBitWidth() == 64 &&
+                       arg16->getZExtValue() == 0x1122334455667788ULL,
+                   "epilogue flag PHI exit test lost the i64 stack+16 arg");
+    }
+  }
+  ok &= expect(rsp != nullptr && countLoadsOfGlobal(module, rsp) == 0,
+               "epilogue flag PHI exit test kept a residual @RSP load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after epilogue flag PHI exit test");
+}
+
+// 负例：同样的 i8 PHINode 标志汇合链，但 PHI 流向条件分支
+//（icmp ne i8 %phi, 0 -> br）、notdec.reg.call_in.i8 边界，或 zext i64
+// 后写入普通内存。即使 PHI 本身允许透传，这些终结 sink 仍必须让
+// traceEpilogueFlagChain 返回 false 并保守保留尾调用传出 store。
+bool testEpilogueFlagPhiFeedingBranchOrRetKeepsTailStore() {
+  auto runCase = [](EpilogueFlagPhiTailCallMode mode, const char *moduleName,
+                    const char *callerName, const char *calleeName,
+                    const char *description) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    module.setDataLayout("e-p:64:64");
+    attachX64StackTestAbi(module);
+    EpilogueFlagPhiTailCallFixture fixture =
+        createEpilogueFlagPhiTailCallCaller(module, mode, callerName,
+                                            calleeName);
+    notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+    localSsaOptions.RunStandardSimplification = false;
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+    auto expectWith = [](bool condition, const std::string &message) {
+      return expect(condition, message.c_str());
+    };
+    bool ok = true;
+    if (mode == EpilogueFlagPhiTailCallMode::CallInBoundary) {
+      llvm::Function *caller = module.getFunction(callerName);
+      llvm::PHINode *phi =
+          llvm::dyn_cast_or_null<llvm::PHINode>(fixture.PhiSf);
+      if (phi == nullptr && caller != nullptr) {
+        for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+          auto *candidate = llvm::dyn_cast<llvm::PHINode>(&inst);
+          if (candidate != nullptr &&
+              candidate->getName() == "epilogue.phi.sf") {
+            phi = candidate;
+            break;
+          }
+        }
+      }
+      llvm::GlobalVariable *sf = module.getGlobalVariable("SF");
+      llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+      bool inserted = false;
+      if (phi != nullptr && sf != nullptr && phi->getParent() != nullptr &&
+          phi->getParent()->getTerminator() != nullptr) {
+        llvm::IRBuilder<> builder(phi->getParent()->getTerminator());
+        (void)notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, sf,
+            i8Type, 8, 0, phi, "SF.phi.call_in", /*callsiteId=*/0);
+        inserted = true;
+      }
+      ok &= expectWith(inserted,
+                       std::string(description) +
+                           " did not insert its call_in.i8 boundary");
+    }
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+        notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    ok &= expectWith(summary.RemainingBoundaryNodes == 0,
+                     std::string(description) + " left boundary nodes");
+    ok &= expectWith(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8) != nullptr,
+        std::string(description) + " erased the [RSP.entry+8] store");
+    ok &= expectWith(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store16) != nullptr,
+        std::string(description) + " erased the [RSP.entry+16] store");
+    llvm::Function *caller = module.getFunction(callerName);
+    ok &= expectWith(caller != nullptr,
+                     std::string(description) + " caller is missing");
+    if (caller != nullptr) {
+      const llvm::CallBase *call = findCallTo(*caller, calleeName);
+      ok &= expectWith(call != nullptr && call->arg_size() == 2,
+                       std::string(description) +
+                           " tail call lost its two stack arguments");
+      if (call != nullptr) {
+        const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+        ok &= expectWith(callInst != nullptr && callInst->isTailCall(),
+                         std::string(description) +
+                             " tail call lost its marker");
+      }
+    }
+    return ok && verifyOk(module, (std::string(description) +
+                                   " failed module verifier")
+                                      .c_str());
+  };
+  bool ok = runCase(EpilogueFlagPhiTailCallMode::BranchCondition,
+                    "interface-tail-flag-phi-branch",
+                    "flag_phi_branch_caller", "flag_phi_branch_callee",
+                    "epilogue flag PHI feeding branch condition");
+  ok &= runCase(EpilogueFlagPhiTailCallMode::CallInBoundary,
+                "interface-tail-flag-phi-call-in",
+                "flag_phi_call_in_caller", "flag_phi_call_in_callee",
+                "epilogue flag PHI feeding call_in.i8");
+  ok &= runCase(EpilogueFlagPhiTailCallMode::ZextMemoryStore,
+                "interface-tail-flag-phi-zext-mem",
+                "flag_phi_zext_caller", "flag_phi_zext_callee",
+                "epilogue flag PHI feeding zext i64 + memory store");
+  return ok;
+}
+
+struct TailStoreDeepFrameReloadFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::WeakTrackingVH Store8;
+  llvm::WeakTrackingVH FrameLoad;
+};
+
+// 构造尾调用传出 [RSP.entry+8] store 后、尾调用前从本地 native 帧固定偏移
+// 32 reload i64 的函数；reload 指针经 ptrtoint -> >70 层 add 链 -> inttoptr
+// 推导，crossAddressSpace=true 时链中夹带 AS0->AS1->AS0 的 addrspacecast。
+TailStoreDeepFrameReloadFixture createTailStoreDeepFrameReloadCaller(
+    llvm::Module &module, bool crossAddressSpace, const char *callerName,
+    const char *calleeName) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(callerName) + ".sink").str());
+  llvm::Function *callee =
+      createTailCallStackCallee(module, rsp, sink, calleeName);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *commonRet =
+      llvm::BasicBlock::Create(context, "common.ret", caller);
+  llvm::StoreInst *store8 = nullptr;
+  llvm::LoadInst *frameLoad = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    llvm::FunctionCallee keep = module.getOrInsertFunction(
+        (llvm::Twine(callerName) + ".keep").str(),
+        llvm::FunctionType::get(voidType, {ptrType}, false));
+    builder.CreateCall(keep, {frame});
+    llvm::Value *outPtr = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "outgoing.stack8.address"),
+        ptrType, "outgoing.stack8.ptr");
+    store8 = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), outPtr);
+    llvm::Value *slot = builder.CreateGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 32),
+        "callee.saved.slot");
+    llvm::Value *slotPtr = slot;
+    if (crossAddressSpace) {
+      llvm::Type *ptr1Type = llvm::PointerType::get(context, 1);
+      llvm::Value *as1Slot = builder.CreateAddrSpaceCast(
+          slot, ptr1Type, "callee.saved.as1.slot");
+      slotPtr = builder.CreateAddrSpaceCast(
+          as1Slot, ptrType, "callee.saved.as0.slot");
+    }
+    llvm::Value *index = builder.CreatePtrToInt(
+        slotPtr, i64Type, "callee.saved.int");
+    for (unsigned index_i = 0; index_i < 80; ++index_i) {
+      index = builder.CreateAdd(
+          index, llvm::ConstantInt::get(i64Type, 0),
+          "deep.frame.chain");
+    }
+    llvm::Value *reloadPtr = builder.CreateIntToPtr(
+        index, ptrType, "callee.saved.ptr");
+    frameLoad =
+        builder.CreateLoad(i64Type, reloadPtr, "callee.saved.load");
+    storeRegister(builder, rax, frameLoad, "RAX");
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateBr(commonRet);
+  }
+  {
+    llvm::IRBuilder<> builder(commonRet);
+    builder.CreateRetVoid();
+  }
+
+  TailStoreDeepFrameReloadFixture fixture;
+  fixture.Caller = caller;
+  fixture.Store8 = llvm::WeakTrackingVH(store8);
+  fixture.FrameLoad = llvm::WeakTrackingVH(frameLoad);
+  return fixture;
+}
+
+// 正/负例：单地址空间函数的 >70 层 AS0 算术链驱动本地帧 reload 时，
+// functionUsesOnlyAddressSpace 放行并清理尾调用传出 store；链中夹带
+// addrspacecast 到 AS1 的多地址空间 reload 则必须保守保留 store。
+bool testTailStoreLocalReloadSingleVsMultiAddressSpace() {
+  auto runCase = [](bool crossAddressSpace, const char *moduleName,
+                    const char *callerName, const char *calleeName,
+                    bool expectErased, const char *description) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    module.setDataLayout(crossAddressSpace ? "e-p:64:64-p1:64:64"
+                                           : "e-p:64:64");
+    attachX64StackTestAbi(module);
+    TailStoreDeepFrameReloadFixture fixture =
+        createTailStoreDeepFrameReloadCaller(
+            module, crossAddressSpace, callerName, calleeName);
+    llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+    notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+    localSsaOptions.RunStandardSimplification = false;
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+    bool ok = expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.FrameLoad) != nullptr,
+        (std::string(description) +
+         " lost its local-frame reload after LocalRegisterSSA")
+            .c_str());
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+        notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    auto expectWith = [](bool condition, const std::string &message) {
+      return expect(condition, message.c_str());
+    };
+    ok &= expectWith(summary.RemainingBoundaryNodes == 0,
+                     std::string(description) + " left boundary nodes");
+    llvm::StoreInst *remainingStore =
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.Store8);
+    if (expectErased) {
+      ok &= expectWith(remainingStore == nullptr,
+                       std::string(description) +
+                           " kept the tail-call outgoing stack store");
+    } else {
+      ok &= expectWith(remainingStore != nullptr,
+                       std::string(description) +
+                           " erased the tail-call outgoing stack store");
+    }
+    llvm::Function *caller = module.getFunction(callerName);
+    ok &= expectWith(caller != nullptr,
+                     std::string(description) + " caller is missing");
+    if (caller != nullptr) {
+      const llvm::CallBase *call = findCallTo(*caller, calleeName);
+      ok &= expectWith(call != nullptr && call->arg_size() == 1,
+                       std::string(description) +
+                           " tail call lost its stack argument");
+      if (call != nullptr) {
+        const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+        ok &= expectWith(callInst != nullptr && callInst->isTailCall(),
+                         std::string(description) +
+                             " tail call lost its marker");
+      }
+    }
+    if (expectErased) {
+      ok &= expectWith(rsp != nullptr && countLoadsOfGlobal(module, rsp) == 0,
+                       std::string(description) +
+                           " kept a residual @RSP load");
+    }
+    return ok && verifyOk(module, (std::string(description) +
+                                   " failed module verifier")
+                                      .c_str());
+  };
+  bool ok = runCase(/*crossAddressSpace=*/false,
+                    "interface-tail-store-deep-frame-single-as",
+                    "deep_frame_single_as_caller",
+                    "deep_frame_single_as_callee",
+                    /*expectErased=*/true,
+                    "single-AS deep arithmetic local-frame reload");
+  ok &= runCase(/*crossAddressSpace=*/true,
+                "interface-tail-store-deep-frame-multi-as",
+                "deep_frame_multi_as_caller",
+                "deep_frame_multi_as_callee",
+                /*expectErased=*/false,
+                "cross-AS addrspacecast local-frame reload");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -18271,5 +18919,8 @@ int main() {
   ok &= testEpilogueOffsetEscapesKeepTailStackStore();
   ok &= testRspSummaryPhiUniformOffsetCleansTailStore();
   ok &= testRspSummaryPhiDivergentOffsetKeepsTailStore();
+  ok &= testEpilogueFlagPhiInCommonRetAllowsTailStoreCleanup();
+  ok &= testEpilogueFlagPhiFeedingBranchOrRetKeepsTailStore();
+  ok &= testTailStoreLocalReloadSingleVsMultiAddressSpace();
   return ok ? 0 : 1;
 }
