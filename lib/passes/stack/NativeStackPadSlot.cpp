@@ -20,6 +20,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -2087,6 +2088,10 @@ public:
     identifyCallsitePads();
     identifyProloguePad();
     Summary.PadPushesFound += CallsitePadPushes.size();
+    // 不安全的序言补位必须在 decideReclaims() 之前撤销：否则
+    // isProloguePadEpilogueReclaim() 可能把异寄存器尾声 pop 标成 Rewrite，
+    // 随后 push 被撤销却留下孤立的 pop 删除，破坏成对不变量。
+    unmarkUnsafeProloguePadPush();
     // 先定 PendingReclaims 并做成对定点，再跑 fp80/clobber 块内识别：
     // isDeadPadReclaim 需要稳定的 PopRecord.Rewrite（经 PopRecordByLoad
     // 复用）；后跑的识别也不会反过来干扰成对定点。
@@ -2208,6 +2213,9 @@ private:
       if (store == nullptr) {
         continue;
       }
+      if (store->isVolatile() || store->isAtomic()) {
+        return;
+      }
       if (isRegisterGlobal(store->getPointerOperand()) &&
           registerNameOf(store->getPointerOperand()) == SPName) {
         std::optional<int64_t> delta = spDeltaOfStore(store);
@@ -2251,7 +2259,14 @@ private:
           before->Base != after->Base) {
         return std::nullopt;
       }
-      return after->Offset - before->Offset;
+      const __int128 delta =
+          static_cast<__int128>(after->Offset) -
+          static_cast<__int128>(before->Offset);
+      if (delta < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+          delta > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        return std::nullopt;
+      }
+      return static_cast<int64_t>(delta);
     }
     return std::nullopt;
   }
@@ -2265,9 +2280,31 @@ private:
     }
     bool sawCalleeSavedSave = false;
     for (llvm::Instruction &inst : F.getEntryBlock()) {
+      // 原子操作/栅栏表示序言 push 序列已经结束，不能再把后续 push 当补位。
+      if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+          llvm::isa<llvm::AtomicCmpXchgInst>(&inst) ||
+          llvm::isa<llvm::FenceInst>(&inst)) {
+        return;
+      }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        // memcpy/memset/memmove 是真实内存写，必须结束序言区，不能因
+        // llvm.* 前缀被当成 lifter helper 跳过。
+        if (llvm::isa<llvm::MemIntrinsic>(call)) {
+          return;
+        }
+        // notdec.partial_write.* 写 @RSP 改变栈指针布局，同样结束序言区。
+        if (isRegisterPartialWriteToSP(*call)) {
+          return;
+        }
         // notdec.*/llvm.* helper 不会截断序言；真实调用才表示序言区结束。
         if (!isLifterHelper(*call)) {
+          return;
+        }
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        // volatile/atomic load 可能观察并发或设备状态，序言区到此结束。
+        if (load->isVolatile() || load->isAtomic()) {
           return;
         }
         continue;
@@ -2278,16 +2315,91 @@ private:
       }
       if (isRegisterGlobal(store->getPointerOperand()) &&
           registerNameOf(store->getPointerOperand()) == SPName) {
-        std::optional<int64_t> delta = spDeltaOfStore(store);
-        if (delta && *delta != -8) {
+        std::optional<NativeStackAddress> before =
+            Addresses.stackPointerBefore(*store);
+        std::optional<NativeStackAddress> after =
+            Addresses.addressForIntegerValue(store->getValueOperand());
+        if (!before || !after || before->Kind != after->Kind ||
+            before->Base != after->Base) {
           // 帧分配开始，序言 push 区结束。
+          return;
+        }
+        const __int128 delta =
+            static_cast<__int128>(after->Offset) -
+            static_cast<__int128>(before->Offset);
+        if (delta != -8) {
+          // 帧分配开始，序言 push 区结束。
+          return;
+        }
+        // 只有紧跟一条同偏移的 push 槽写入（PushRecordByStore）时，
+        // 这次 -8 的 @RSP 更新才是 push 的配对 SP 递减；独立的
+        // `sub $8, %rsp` 帧分配没有配对 push store，序言 push 区到此结束。
+        const SlotKey afterKey = slotKey(*after);
+        bool pairedPush = false;
+        for (llvm::Instruction *next = store->getNextNode(); next != nullptr;
+             next = next->getNextNode()) {
+          if (next->isTerminator()) {
+            break;
+          }
+          if (llvm::isa<llvm::AtomicRMWInst>(next) ||
+              llvm::isa<llvm::AtomicCmpXchgInst>(next) ||
+              llvm::isa<llvm::FenceInst>(next)) {
+            break;
+          }
+          if (llvm::isa<llvm::MemIntrinsic>(next)) {
+            break;
+          }
+          if (auto *nextCall = llvm::dyn_cast<llvm::CallBase>(next)) {
+            if (isRegisterPartialWriteToSP(*nextCall)) {
+              break;
+            }
+            if (!isLifterHelper(*nextCall)) {
+              break;
+            }
+            continue;
+          }
+          if (auto *nextLoad = llvm::dyn_cast<llvm::LoadInst>(next)) {
+            if (nextLoad->isVolatile() || nextLoad->isAtomic()) {
+              break;
+            }
+            continue;
+          }
+          auto *nextStore = llvm::dyn_cast<llvm::StoreInst>(next);
+          if (nextStore == nullptr) {
+            continue;
+          }
+          if (nextStore->isVolatile() || nextStore->isAtomic()) {
+            break;
+          }
+          if (isRegisterGlobal(nextStore->getPointerOperand()) &&
+              registerNameOf(nextStore->getPointerOperand()) == SPName) {
+            break;
+          }
+          auto push = PushRecordByStore.find(nextStore);
+          if (push != PushRecordByStore.end() &&
+              push->second.Key == afterKey &&
+              !push->second.Register.empty()) {
+            pairedPush = true;
+            break;
+          }
+        }
+        if (!pairedPush) {
           return;
         }
         continue;
       }
       auto found = PushRecordByStore.find(store);
-      if (found == PushRecordByStore.end() || found->second.Register.empty()) {
+      if (found == PushRecordByStore.end()) {
+        // 非寄存器全局且不是栈顶 push 槽写入：函数体普通内存写已开始。
+        if (!isRegisterGlobal(store->getPointerOperand())) {
+          return;
+        }
+        // 寄存器间 mov（如 mov %rsp,%rbp / mov %rdi,%rbx）不截断序言。
         continue;
+      }
+      if (found->second.Register.empty()) {
+        // push 立即数等非寄存器 push 是真实传出栈实参，不是 -8 寄存器补位。
+        return;
       }
       if (CalleeSaved.count(found->second.Register) != 0) {
         sawCalleeSavedSave = true;
@@ -2320,6 +2432,13 @@ private:
     }
     llvm::StringRef name = callee->getName();
     return name.starts_with("notdec.") || name.starts_with("llvm.");
+  }
+
+  bool isRegisterPartialWriteToSP(const llvm::CallBase &call) {
+    std::optional<NativeRegisterPartialWriteInfo> partial =
+        parseNativeRegisterPartialWrite(call);
+    return partial.has_value() && partial->Global != nullptr &&
+           registerNameOf(partial->Global) == SPName;
   }
 
   std::optional<NativeStackAddress>
@@ -5547,9 +5666,14 @@ private:
           Addresses.stackPointerBefore(*record.Load);
       std::optional<NativeStackAddress> after =
           Addresses.addressForIntegerValue(store->getValueOperand());
-      return before && after && before->Kind == after->Kind &&
-             before->Base == after->Base &&
-             after->Offset - before->Offset == 8;
+      if (!before || !after || before->Kind != after->Kind ||
+          before->Base != after->Base) {
+        return false;
+      }
+      const __int128 diff =
+          static_cast<__int128>(after->Offset) -
+          static_cast<__int128>(before->Offset);
+      return diff == 8;
     };
     bool started = false;
     bool passedRegisterStore = false;
@@ -5985,8 +6109,13 @@ private:
           auto after =
               Addresses.addressForIntegerValue(storeInst->getValueOperand());
           if (!before || !after || before->Kind != after->Kind ||
-              before->Base != after->Base ||
-              after->Offset - before->Offset != -8) {
+              before->Base != after->Base) {
+            return false;
+          }
+          const __int128 diff =
+              static_cast<__int128>(after->Offset) -
+              static_cast<__int128>(before->Offset);
+          if (diff != -8) {
             return false;
           }
           continue;
@@ -6455,6 +6584,86 @@ private:
       }
       tracePop("rewrite", reaching.Calls.size(), defs.size());
       record.Rewrite = true;
+    }
+  }
+
+  // 纵深防御：序言补位槽若落在任何真实调用的 outgoing 栈实参区，或落在
+  // callee 可能读取的栈实参范围内，callee 会读取该槽，绝不能当作补位删除。
+  void unmarkUnsafeProloguePadPush() {
+    if (ProloguePadPush == nullptr ||
+        PadPushSet.count(ProloguePadPush) == 0) {
+      return;
+    }
+    auto found = PushRecordByStore.find(ProloguePadPush);
+    if (found == PushRecordByStore.end()) {
+      return;
+    }
+    const SlotKey padKey = found->second.Key;
+    const int64_t padOff = found->second.Offset;
+    const NativeStackAddress pad = addressFromKey(padKey);
+    bool revoke = false;
+    for (llvm::Instruction &inst : llvm::instructions(F)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || isLifterHelper(*call)) {
+        continue;
+      }
+      std::optional<NativeStackAddress> sp =
+          Addresses.stackPointerBefore(*call);
+      if (!sp || sp->Kind != pad.Kind || sp->Base != pad.Base) {
+        continue;
+      }
+      if (sp->Offset > padOff) {
+        continue;
+      }
+      const __int128 difference =
+          static_cast<__int128>(padOff) - static_cast<__int128>(sp->Offset);
+      if (difference < 0 ||
+          difference >
+              static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        // 差值溢出：保守撤销序言补位。
+        revoke = true;
+        break;
+      }
+      const uint64_t offsetFromCallSp = static_cast<uint64_t>(difference);
+      llvm::Function *callee = call->getCalledFunction();
+      const CalleeStackInfo *info = nullptr;
+      if (callee != nullptr) {
+        auto infoIt = CalleeInfo.find(callee);
+        if (infoIt != CalleeInfo.end()) {
+          info = &infoIt->second;
+        }
+      }
+      if (info != nullptr && info->Known) {
+        // Known 时 info->Bytes 是内部 callee 实际读取栈实参字节数的下界：
+        // 即使 !ExactUpperBound，落在 [0, Bytes) 内也一定会读出该槽。
+        if (offsetFromCallSp < info->Bytes) {
+          revoke = true;
+          break;
+        }
+      }
+      // 调用点提示或外部原型给出精确栈实参字节数时，同样按精确 D 撤销。
+      std::optional<uint64_t> stackBytes =
+          hintedCallsiteStackBytes(*call, Options);
+      if (!stackBytes && callee != nullptr && callee->isDeclaration()) {
+        if (const NativeExternalPrototype *proto =
+                lookupPadExternalPrototype(Options, callee->getName())) {
+          stackBytes = externalPrototypeFixedStackBytesForPad(*proto);
+        }
+      }
+      if (stackBytes && offsetFromCallSp < *stackBytes) {
+        revoke = true;
+        break;
+      }
+      // 无已知栈实参字节数的未知外部/间接调用不因 offsetFromCallSp == 0
+      // 撤销：真实 GCC -Os 序言补位（如 push %rbx; push %rcx; call ext1）
+      // 天然位于调用点栈顶，由 identifyProloguePad() 的序言区与成对规则守卫。
+    }
+    if (revoke && PadPushSet.erase(ProloguePadPush)) {
+      ++Summary.PairUnmarkedPushes;
+      if (TraceFunction == F.getName()) {
+        llvm::errs() << "PADUNMARK " << F.getName() << " off=" << padOff
+                     << " witness=prologue-callee-stack-args\n";
+      }
     }
   }
 
