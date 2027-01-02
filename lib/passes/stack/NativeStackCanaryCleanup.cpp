@@ -189,6 +189,18 @@ bool fitsPointerSignedOffset(int64_t offset, unsigned width) {
   return width == 64;
 }
 
+bool fitsSignedBitWidth(int64_t value, unsigned width) {
+  if (width == 0) {
+    return false;
+  }
+  if (width >= 64) {
+    return true;
+  }
+  int64_t max = (int64_t{1} << (width - 1)) - 1;
+  int64_t min = -max - 1;
+  return value >= min && value <= max;
+}
+
 bool combinePointerOffset(int64_t lhs, int64_t rhs, bool subtract,
                           unsigned pointerWidth, int64_t &result) {
   bool overflow = subtract ? __builtin_sub_overflow(lhs, rhs, &result)
@@ -2281,6 +2293,677 @@ bool registerStoreIsDeadAfterCheck(llvm::StoreInst &store,
   return true;
 }
 
+bool isDebugOrPseudoInstruction(const llvm::Instruction &inst) {
+  return inst.isDebugOrPseudoInst();
+}
+
+llvm::StringRef canonicalGprName(llvm::StringRef name) {
+  if (name == "EAX" || name == "AX" || name == "AL" || name == "AH") {
+    return "RAX";
+  }
+  if (name == "EBX" || name == "BX" || name == "BL" || name == "BH") {
+    return "RBX";
+  }
+  if (name == "ECX" || name == "CX" || name == "CL" || name == "CH") {
+    return "RCX";
+  }
+  if (name == "EDX" || name == "DX" || name == "DL" || name == "DH") {
+    return "RDX";
+  }
+  if (name == "ESI" || name == "SI" || name == "SIL") {
+    return "RSI";
+  }
+  if (name == "EDI" || name == "DI" || name == "DIL") {
+    return "RDI";
+  }
+  if (name == "EBP" || name == "BP" || name == "BPL") {
+    return "RBP";
+  }
+  if (name == "ESP" || name == "SP" || name == "SPL") {
+    return "RSP";
+  }
+  static const char *const ExtendedNames[] = {
+      "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"};
+  for (const char *extendedLiteral : ExtendedNames) {
+    llvm::StringRef extended(extendedLiteral);
+    if (name == extended) {
+      return extended;
+    }
+    if (name.size() == extended.size() + 1 &&
+        name.starts_with(extended) &&
+        (name.back() == 'D' || name.back() == 'W' || name.back() == 'B')) {
+      return extended;
+    }
+  }
+  return name;
+}
+
+bool isAuxiliaryCanaryEpilogueCall(const llvm::CallBase &call) {
+  if (call.isDebugOrPseudoInst()) {
+    return true;
+  }
+  return parseNativeRegisterPartialRead(call).has_value() ||
+         parseNativeRegisterPartialWrite(call).has_value();
+}
+
+bool isAbiUnaffectedRegister(const NativeAbiSpec &abi,
+                             llvm::StringRef name) {
+  llvm::StringRef canonical = canonicalGprName(name);
+  if (canonical.empty()) {
+    return false;
+  }
+  for (const NativeAbiEffect &effect : abi.Effects) {
+    if (effect.Kind == NativeAbiEffectKind::Unaffected &&
+        effect.Storage.Kind == NativeAbiStorageKind::Register &&
+        canonicalGprName(effect.Storage.Name) == canonical) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isAbiKilledByCallRegister(const NativeAbiSpec &abi,
+                               llvm::StringRef name) {
+  llvm::StringRef canonical = canonicalGprName(name);
+  if (canonical.empty()) {
+    return false;
+  }
+  for (const NativeAbiEffect &effect : abi.Effects) {
+    if (effect.Kind == NativeAbiEffectKind::KilledByCall &&
+        effect.Storage.Kind == NativeAbiStorageKind::Register &&
+        canonicalGprName(effect.Storage.Name) == canonical) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isAbiOutputRegister(const NativeAbiSpec &abi, llvm::StringRef name) {
+  llvm::StringRef canonical = canonicalGprName(name);
+  if (canonical.empty()) {
+    return false;
+  }
+  for (const NativeAbiParamEntry &output : abi.Outputs) {
+    if (output.Storage.Kind == NativeAbiStorageKind::Register &&
+        !output.Storage.Name.empty() &&
+        canonicalGprName(output.Storage.Name) == canonical) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool abiHasNonRegisterOutput(const NativeAbiSpec &abi) {
+  for (const NativeAbiParamEntry &output : abi.Outputs) {
+    if (output.Storage.Kind != NativeAbiStorageKind::Register) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isAbiCalleeSavedRegister(const NativeAbiSpec &abi, llvm::StringRef name,
+                              llvm::StringRef stackPointerRegister) {
+  if (isAbiKilledByCallRegister(abi, name)) {
+    return false;
+  }
+  llvm::StringRef canonical = canonicalGprName(name);
+  if (canonical.empty()) {
+    return false;
+  }
+  if (stackPointerRegister == "ESP") {
+    return canonical == "RBX" || canonical == "RBP" || canonical == "RSI" ||
+           canonical == "RDI";
+  }
+  if (stackPointerRegister == "RSP") {
+    return canonical == "RBX" || canonical == "RBP" || canonical == "R12" ||
+           canonical == "R13" || canonical == "R14" || canonical == "R15";
+  }
+  return false;
+}
+
+bool resolveStackPointerDeltaFromLoad(llvm::Value *value,
+                                      llvm::GlobalVariable *spGlobal,
+                                      int64_t &netDelta, unsigned depth) {
+  if (value == nullptr || spGlobal == nullptr || depth > 8) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    if (load->isVolatile() || load->isAtomic()) {
+      return false;
+    }
+    if (load->getPointerOperand()->stripPointerCasts() != spGlobal) {
+      return false;
+    }
+    if (load->getType() != spGlobal->getValueType()) {
+      return false;
+    }
+    netDelta = 0;
+    return true;
+  }
+  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  if (binary == nullptr) {
+    return false;
+  }
+  auto *integerType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (integerType == nullptr || integerType->getBitWidth() > 64) {
+    return false;
+  }
+  unsigned bitWidth = integerType->getBitWidth();
+  unsigned opcode = binary->getOpcode();
+  if (opcode != llvm::Instruction::Add && opcode != llvm::Instruction::Sub) {
+    return false;
+  }
+  llvm::Value *base = nullptr;
+  llvm::ConstantInt *constant = nullptr;
+  if (opcode == llvm::Instruction::Add) {
+    if ((constant =
+             llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)))) {
+      base = binary->getOperand(0);
+    } else if ((constant = llvm::dyn_cast<llvm::ConstantInt>(
+                    binary->getOperand(0)))) {
+      base = binary->getOperand(1);
+    }
+  } else if ((constant =
+                  llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)))) {
+    base = binary->getOperand(0);
+  }
+  if (base == nullptr || constant == nullptr ||
+      constant->getBitWidth() > 64) {
+    return false;
+  }
+  int64_t subDelta = 0;
+  if (!resolveStackPointerDeltaFromLoad(base, spGlobal, subDelta,
+                                        depth + 1)) {
+    return false;
+  }
+  int64_t constantValue = constant->getSExtValue();
+  int64_t result = 0;
+  bool overflow =
+      opcode == llvm::Instruction::Add
+          ? __builtin_add_overflow(subDelta, constantValue, &result)
+          : __builtin_sub_overflow(subDelta, constantValue, &result);
+  if (overflow || !fitsSignedBitWidth(result, bitWidth)) {
+    return false;
+  }
+  netDelta = result;
+  return true;
+}
+
+bool isPositiveStackPointerReclamationValue(llvm::Value *value,
+                                            llvm::GlobalVariable *spGlobal) {
+  int64_t delta = 0;
+  return resolveStackPointerDeltaFromLoad(value, spGlobal, delta, 0) &&
+         delta > 0;
+}
+
+bool valueReferencesGlobal(llvm::Value *value,
+                           const llvm::GlobalVariable &global) {
+  if (value == nullptr) {
+    return false;
+  }
+  constexpr std::size_t NodeBudget = 256;
+  llvm::SmallPtrSet<const llvm::Value *, 16> visited;
+  llvm::SmallVector<const llvm::Value *, 16> worklist{value};
+  while (!worklist.empty()) {
+    llvm::Value *current =
+        const_cast<llvm::Value *>(worklist.pop_back_val());
+    if (current == nullptr) {
+      continue;
+    }
+    if (current == &global) {
+      return true;
+    }
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    if (visited.size() > NodeBudget) {
+      return true;
+    }
+    // Never walk a GlobalValue's operands: GlobalVariable initializers (and
+    // aliases/functions) are not runtime uses and can be huge constant trees.
+    if (llvm::isa<llvm::GlobalValue>(current)) {
+      continue;
+    }
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(current)) {
+      if (instructionReadsRegisterGlobal(*inst, global) ||
+          instructionWritesRegisterGlobal(*inst, global)) {
+        return true;
+      }
+    }
+    auto *user = llvm::dyn_cast<llvm::User>(current);
+    if (user == nullptr) {
+      continue;
+    }
+    for (const llvm::Use &operand : user->operands()) {
+      worklist.push_back(operand.get());
+    }
+    if (worklist.size() > NodeBudget) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool instructionOperandReferencesGlobal(const llvm::Instruction &inst,
+                                        const llvm::GlobalVariable &global) {
+  for (const llvm::Use &operand : inst.operands()) {
+    if (valueReferencesGlobal(operand.get(), global)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool checkBlockSlotIsCleanAfterSavedLoad(llvm::BasicBlock &checkBlock,
+                                         llvm::LoadInst &savedLoad,
+                                         llvm::BranchInst &branch) {
+  if (savedLoad.getParent() != &checkBlock ||
+      branch.getParent() != &checkBlock) {
+    return false;
+  }
+  for (auto it = std::next(savedLoad.getIterator()); it != checkBlock.end();
+       ++it) {
+    llvm::Instruction &inst = *it;
+    if (&inst == &branch) {
+      break;
+    }
+    if (inst.isDebugOrPseudoInst()) {
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (registerGlobalFromPointer(store->getPointerOperand()) == nullptr) {
+        return false;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(&inst) ||
+        llvm::isa<llvm::FenceInst>(&inst) ||
+        llvm::isa<llvm::VAArgInst>(&inst)) {
+      return false;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (parseNativeRegisterPartialRead(*call).has_value() ||
+          parseNativeRegisterPartialWrite(*call).has_value()) {
+        continue;
+      }
+      auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
+      if (intrinsic != nullptr && !call->mayWriteToMemory() &&
+          !call->mayReadFromMemory() && !call->mayHaveSideEffects()) {
+        continue;
+      }
+      return false;
+    }
+    if (llvm::isa<llvm::LoadInst>(&inst)) {
+      continue;
+    }
+    if (inst.mayWriteToMemory()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// GCC -Os cold epilogue tail uses `pop <caller-saved scratch>` as a 1-byte
+// `add rsp, 8`.  Its load reads the canary slot that the just-removed check
+// proved equals `%fs:0x28`; the unique-predecessor funnel makes the canary
+// ciphertext the only possible value, so the store into the scratch register
+// is a dead stack adjustment.  Match the whole epilogue shape strictly and
+// remove only that load/store pair; the SP reclamation instructions stay.
+bool eraseEpilogueDummyCanaryPops(
+    llvm::Function &function, llvm::BasicBlock *success,
+    llvm::BasicBlock *checkBlock,
+    const std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+        &removedCheckSlot,
+    std::optional<uint64_t> savedLoadStoreSize, bool fullWidthUnmaskedCompare,
+    llvm::StringRef stackPointerRegister, const NativeAbiSpec *abi,
+    const llvm::DataLayout &layout, bool onlyFrameAddressSpace,
+    bool checkBlockSlotCleanAfterSavedLoad,
+    NativeStackCanaryCleanupSummary &summary) {
+  if (!checkBlockSlotCleanAfterSavedLoad || !fullWidthUnmaskedCompare) {
+    return false;
+  }
+  if (!removedCheckSlot || removedCheckSlot->second < 0) {
+    return false;
+  }
+  llvm::AllocaInst *frame = removedCheckSlot->first;
+  if (frame == nullptr || frame->getFunction() != &function ||
+      !isNativeStackAlloca(*frame, /*includeAligned=*/true,
+                           /*includeShadow=*/false)) {
+    return false;
+  }
+  int64_t slotOffset = removedCheckSlot->second;
+  std::optional<llvm::TypeSize> frameSize = frame->getAllocationSize(layout);
+  if (!frameSize || !frameSize->isFixed()) {
+    return false;
+  }
+  uint64_t frameBytes = frameSize->getFixedValue();
+  if (!savedLoadStoreSize) {
+    return false;
+  }
+  uint64_t slotSize = *savedLoadStoreSize;
+  if (slotSize != 4 && slotSize != 8) {
+    return false;
+  }
+  uint64_t slotEnd = 0;
+  if (__builtin_add_overflow(static_cast<uint64_t>(slotOffset), slotSize,
+                             &slotEnd)) {
+    return false;
+  }
+  if (slotEnd > frameBytes) {
+    return false;
+  }
+  if (abi == nullptr || stackPointerRegister.empty()) {
+    return false;
+  }
+  if (success == nullptr || checkBlock == nullptr ||
+      success == checkBlock || success->getParent() != &function ||
+      checkBlock->getParent() != &function ||
+      success->getSinglePredecessor() != checkBlock) {
+    return false;
+  }
+
+  // success must terminate directly in `ret`, or reach a PHI/debug+ret
+  // block through at most two unconditional branches with pure PHI/debug
+  // intermediate blocks and no cycle.
+  llvm::Instruction *successTerminator = success->getTerminator();
+  if (successTerminator == nullptr) {
+    return false;
+  }
+  {
+    llvm::BasicBlock *cursor = success;
+    unsigned hops = 0;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 4> seenBlocks;
+    while (true) {
+      if (!seenBlocks.insert(cursor).second) {
+        return false;
+      }
+      llvm::Instruction *terminator = cursor->getTerminator();
+      if (terminator == nullptr) {
+        return false;
+      }
+      if (llvm::isa<llvm::ReturnInst>(terminator)) {
+        if (cursor != success) {
+          for (llvm::Instruction &inst : *cursor) {
+            if (llvm::isa<llvm::PHINode>(inst) ||
+                isDebugOrPseudoInstruction(inst) || &inst == terminator) {
+              continue;
+            }
+            return false;
+          }
+        }
+        break;
+      }
+      auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator);
+      if (branch == nullptr || branch->isConditional()) {
+        return false;
+      }
+      if (cursor != success) {
+        for (llvm::Instruction &inst : *cursor) {
+          if (llvm::isa<llvm::PHINode>(inst) ||
+              isDebugOrPseudoInstruction(inst) || &inst == terminator) {
+            continue;
+          }
+          return false;
+        }
+      }
+      if (hops >= 2) {
+        return false;
+      }
+      ++hops;
+      cursor = branch->getSuccessor(0);
+      if (cursor == nullptr || cursor->getParent() != &function) {
+        return false;
+      }
+    }
+  }
+
+  // At most one non-helper call, and it must be a tail call with no ordinary
+  // memory access or other call after it before the terminator.
+  llvm::CallInst *tailCall = nullptr;
+  for (llvm::Instruction &inst : *success) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || isAuxiliaryCanaryEpilogueCall(*call)) {
+      continue;
+    }
+    auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+    if (callInst == nullptr || !callInst->isTailCall() ||
+        tailCall != nullptr) {
+      return false;
+    }
+    tailCall = callInst;
+  }
+  if (tailCall != nullptr) {
+    for (auto it = std::next(tailCall->getIterator()); it != success->end();
+         ++it) {
+      llvm::Instruction &inst = *it;
+      if (&inst == successTerminator) {
+        break;
+      }
+      if (!inst.isDebugOrPseudoInst()) {
+        return false;
+      }
+    }
+  }
+
+  std::vector<llvm::StoreInst *> positiveSpStores;
+  for (llvm::Instruction &inst : *success) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr || store->isVolatile() || store->isAtomic()) {
+      continue;
+    }
+    llvm::GlobalVariable *spGlobal =
+        registerGlobalFromPointer(store->getPointerOperand());
+    if (spGlobal == nullptr) {
+      continue;
+    }
+    std::string spName = registerName(*spGlobal);
+    if (llvm::StringRef(spName) != stackPointerRegister) {
+      continue;
+    }
+    if (isPositiveStackPointerReclamationValue(store->getValueOperand(),
+                                               spGlobal)) {
+      positiveSpStores.push_back(store);
+    }
+  }
+  if (positiveSpStores.empty()) {
+    return false;
+  }
+
+  std::optional<llvm::DominatorTree> dominators;
+  llvm::Instruction *scanEnd =
+      tailCall != nullptr ? static_cast<llvm::Instruction *>(tailCall)
+                          : successTerminator;
+  std::vector<std::pair<llvm::LoadInst *, llvm::StoreInst *>> candidates;
+  bool forbiddenSeen = false;
+  auto pointerMayReferenceFrame = [&](llvm::Value *pointer) {
+    if (pointer == nullptr) {
+      return false;
+    }
+    if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> nativeSlot =
+            resolveNativeFrameConstantOffset(pointer, layout)) {
+      return nativeSlot->first == frame;
+    }
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    return pointerDerivesFromAlloca(pointer, frame, seen);
+  };
+  for (auto it = success->begin();
+       it != success->end() && &*it != scanEnd; ++it) {
+    llvm::Instruction &inst = *it;
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (registerGlobalFromPointer(store->getPointerOperand()) == nullptr) {
+        forbiddenSeen = true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::AtomicRMWInst>(inst) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(inst) ||
+        llvm::isa<llvm::FenceInst>(inst) ||
+        llvm::isa<llvm::VAArgInst>(inst)) {
+      forbiddenSeen = true;
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (!isAuxiliaryCanaryEpilogueCall(*call)) {
+        forbiddenSeen = true;
+      }
+      continue;
+    }
+    if (!inst.isDebugOrPseudoInst() && inst.mayWriteToMemory()) {
+      forbiddenSeen = true;
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    if (load->getPointerAddressSpace() != frame->getAddressSpace()) {
+      continue;
+    }
+    llvm::TypeSize loadStoreSize =
+        layout.getTypeStoreSize(load->getType());
+    if (!loadStoreSize.isFixed() ||
+        loadStoreSize.getFixedValue() != slotSize) {
+      continue;
+    }
+    if (!onlyFrameAddressSpace &&
+        !valueExpressionStaysInAddressSpace(load->getPointerOperand(),
+                                            frame->getAddressSpace())) {
+      return false;
+    }
+    if (!pointerMayReferenceFrame(load->getPointerOperand())) {
+      continue;
+    }
+    if (!dominators) {
+      dominators.emplace(function);
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> resolved =
+        resolveFrameConstantOffset(load->getPointerOperand(), load, layout,
+                                   *dominators, onlyFrameAddressSpace);
+    if (!resolved || resolved->first != frame ||
+        resolved->second != slotOffset) {
+      continue;
+    }
+    if (forbiddenSeen || load->isVolatile() || load->isAtomic()) {
+      return false;
+    }
+    if (!load->hasOneUse()) {
+      return false;
+    }
+    auto *popRegStore =
+        llvm::dyn_cast<llvm::StoreInst>(*load->user_begin());
+    if (popRegStore == nullptr || popRegStore->getParent() != success ||
+        !load->comesBefore(popRegStore) || popRegStore->isVolatile() ||
+        popRegStore->isAtomic() ||
+        popRegStore->getValueOperand() != load ||
+        !popRegStore->comesBefore(scanEnd)) {
+      return false;
+    }
+    bool hasLaterReclamation = false;
+    for (llvm::StoreInst *positiveStore : positiveSpStores) {
+      if (load->comesBefore(positiveStore)) {
+        hasLaterReclamation = true;
+        break;
+      }
+    }
+    if (!hasLaterReclamation) {
+      return false;
+    }
+    llvm::GlobalVariable *regGlobal =
+        registerGlobalFromPointer(popRegStore->getPointerOperand());
+    if (regGlobal == nullptr ||
+        !storeOverwritesRegisterGlobal(*popRegStore, *regGlobal)) {
+      return false;
+    }
+    std::string regNameStorage = registerName(*regGlobal);
+    llvm::StringRef regName(regNameStorage);
+    if (regName.empty() || regName == stackPointerRegister ||
+        canonicalGprName(regName) ==
+            canonicalGprName(stackPointerRegister) ||
+        isFlagRegisterName(regName) ||
+        isAbiUnaffectedRegister(*abi, regName) ||
+        isAbiCalleeSavedRegister(*abi, regName, stackPointerRegister)) {
+      return false;
+    }
+    bool overwritten = false;
+    for (auto next = std::next(popRegStore->getIterator());
+         next != success->end(); ++next) {
+      llvm::Instruction &nextInst = *next;
+      if (&nextInst == scanEnd) {
+        break;
+      }
+      if (auto *nextStore = llvm::dyn_cast<llvm::StoreInst>(&nextInst)) {
+        if (!nextStore->isVolatile() && !nextStore->isAtomic() &&
+            storeOverwritesRegisterGlobal(*nextStore, *regGlobal)) {
+          overwritten = true;
+          break;
+        }
+      }
+      if (instructionReadsRegisterGlobal(nextInst, *regGlobal) ||
+          instructionOperandReferencesGlobal(nextInst, *regGlobal)) {
+        return false;
+      }
+      if (auto *nextCall = llvm::dyn_cast<llvm::CallBase>(&nextInst)) {
+        if (std::optional<NativeRegisterPartialWriteInfo> write =
+                parseNativeRegisterPartialWrite(*nextCall);
+            write && write->Global == regGlobal) {
+          return false;
+        }
+        if (!isAuxiliaryCanaryEpilogueCall(*nextCall)) {
+          return false;
+        }
+      }
+    }
+    if (!overwritten) {
+      if (tailCall != nullptr) {
+        if (instructionReadsRegisterGlobal(*tailCall, *regGlobal) ||
+            instructionOperandReferencesGlobal(*tailCall, *regGlobal)) {
+          return false;
+        }
+        llvm::StringRef canonical = canonicalGprName(regName);
+        if (canonical == "RAX") {
+          return false;
+        }
+      } else {
+        if (isAbiOutputRegister(*abi, regName)) {
+          return false;
+        }
+        if (abiHasNonRegisterOutput(*abi)) {
+          llvm::StringRef canonical = canonicalGprName(regName);
+          if (canonical == "RAX" || canonical == "RDX") {
+            return false;
+          }
+        }
+      }
+      if (instructionReadsRegisterGlobal(*successTerminator, *regGlobal) ||
+          instructionOperandReferencesGlobal(*successTerminator,
+                                             *regGlobal)) {
+        return false;
+      }
+    }
+    candidates.emplace_back(load, popRegStore);
+  }
+  if (candidates.empty()) {
+    return false;
+  }
+
+  for (std::pair<llvm::LoadInst *, llvm::StoreInst *> &candidate :
+       candidates) {
+    llvm::LoadInst *popLoad = candidate.first;
+    llvm::StoreInst *popRegStore = candidate.second;
+    if (popRegStore->getParent() != nullptr) {
+      popRegStore->eraseFromParent();
+    }
+    if (popLoad->getParent() != nullptr) {
+      eraseDeadLoadAndPointer(*popLoad);
+    }
+    ++summary.DummyCanaryPopsRemoved;
+  }
+  return true;
+}
+
 // GCC emits `mov rax, [saved]; xor rax, fs:0x28; store rax, @RAX`.  The first
 // write is dead once the second one is removed, provided nothing reads the
 // register in between.
@@ -2452,11 +3135,34 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
     return false;
   }
 
+  const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+  bool fullWidthUnmaskedCompare = false;
+  {
+    llvm::TypeSize savedLoadSize =
+        layout.getTypeStoreSize(savedLoad->getType());
+    llvm::TypeSize tlsCanarySize =
+        layout.getTypeStoreSize(tlsCanaryLoad->getType());
+    if (!savedLoadSize.isFixed() || !tlsCanarySize.isFixed()) {
+      return false;
+    }
+    uint64_t savedBytes = savedLoadSize.getFixedValue();
+    uint64_t tlsBytes = tlsCanarySize.getFixedValue();
+    if (savedBytes != tlsBytes || (savedBytes != 4 && savedBytes != 8)) {
+      return false;
+    }
+    fullWidthUnmaskedCompare =
+        ((equalCmp->getOperand(0) == savedLoad &&
+          equalCmp->getOperand(1) == tlsCanaryLoad) ||
+         (equalCmp->getOperand(1) == savedLoad &&
+          equalCmp->getOperand(0) == tlsCanaryLoad)) &&
+        tlsCanaryLoad->getType() == savedLoad->getType() &&
+        savedBytes == tlsBytes && (savedBytes == 4 || savedBytes == 8);
+  }
+
   // Capture the saved-load slot identity before any IR is erased.  When the
   // address resolves to a fixed native frame slot record that exact slot;
   // otherwise record the raw-SP phase marker so a later orphan-store cleanup
   // can only use its fast path under the narrow unique-slot handoff rules.
-  const llvm::DataLayout &layout = function->getParent()->getDataLayout();
   llvm::DominatorTree dominators(*function);
   const bool onlyFrameAddressSpace =
       functionUsesOnlyAddressSpace(*function,
@@ -2464,6 +3170,20 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> removedCheckSlot =
       resolveFrameConstantOffset(savedLoad->getPointerOperand(), savedLoad,
                                  layout, dominators, onlyFrameAddressSpace);
+  llvm::WeakTrackingVH removedCheckFrameHandle;
+  int64_t removedCheckSlotOffset = 0;
+  if (removedCheckSlot) {
+    removedCheckFrameHandle = removedCheckSlot->first;
+    removedCheckSlotOffset = removedCheckSlot->second;
+  }
+  std::optional<uint64_t> removedCheckSlotSize;
+  {
+    llvm::TypeSize savedSize =
+        layout.getTypeStoreSize(savedLoad->getType());
+    if (savedSize.isFixed()) {
+      removedCheckSlotSize = savedSize.getFixedValue();
+    }
+  }
   std::optional<std::pair<std::string, int64_t>> removedCheckSlotIdentity;
   if (removedCheckSlot) {
     removedCheckSlotIdentity.emplace(removedCheckSlot->first->getName().str(),
@@ -2471,6 +3191,8 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   }
 
   llvm::BasicBlock *checkBlock = branch.getParent();
+  bool checkBlockSlotCleanAfterSavedLoad =
+      checkBlockSlotIsCleanAfterSavedLoad(*checkBlock, *savedLoad, branch);
   llvm::Value *oldCondition = branch.getCondition();
   llvm::WeakTrackingVH savedLoadHandle(savedLoad);
   llvm::WeakTrackingVH savedCanaryStoreHandle(
@@ -2650,6 +3372,17 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       llvm::RecursivelyDeleteTriviallyDeadInstructions(root);
     }
   }
+
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> liveRemovedCheckSlot;
+  if (auto *liveFrame = llvm::dyn_cast_or_null<llvm::AllocaInst>(
+          removedCheckFrameHandle)) {
+    liveRemovedCheckSlot.emplace(liveFrame, removedCheckSlotOffset);
+  }
+  eraseEpilogueDummyCanaryPops(
+      *function, success, checkBlock, liveRemovedCheckSlot,
+      removedCheckSlotSize, fullWidthUnmaskedCompare, stackPointerRegister, abi,
+      layout, onlyFrameAddressSpace, checkBlockSlotCleanAfterSavedLoad,
+      summary);
 
   // Only drop the prologue save when the epilogue load really became dead.
   // Otherwise a non-canary user still reads the stack slot and removing the

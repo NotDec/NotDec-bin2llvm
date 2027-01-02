@@ -23,6 +23,7 @@ struct NativeStackCanaryCleanupSummary {
   uint64_t FailBlocksRemoved = 0;
   uint64_t FailFunctionsRemoved = 0;
   uint64_t OrphanStoresRemoved = 0;
+  uint64_t DummyCanaryPopsRemoved = 0;
 };
 
 NativeStackCanaryCleanupSummary runNativeStackCanaryCleanup(

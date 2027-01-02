@@ -10969,6 +10969,1304 @@ bool testNestedConstantStructHiddenAddrSpaceCast() {
                         "address-space test");
 }
 
+struct CanaryDummyPopGlobals {
+  llvm::GlobalVariable *FsOffset = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+  llvm::GlobalVariable *Rdx = nullptr;
+  llvm::GlobalVariable *Rcx = nullptr;
+  llvm::GlobalVariable *Rax = nullptr;
+  llvm::GlobalVariable *Rbx = nullptr;
+  llvm::Function *StackChkFail = nullptr;
+  llvm::Function *VarArgCallee = nullptr;
+  llvm::Function *EscapeCallee = nullptr;
+  llvm::Function *PopRegSinkCallee = nullptr;
+  llvm::GlobalVariable *OrdinarySink = nullptr;
+  llvm::GlobalVariable *ReadSink = nullptr;
+};
+
+void attachFullSysVTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__full_sysv_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  for (llvm::StringRef name :
+       {"RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R11"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name.str();
+    abi.Effects.push_back(killed);
+  }
+  for (llvm::StringRef name : {"RBX", "RBP", "R12", "R13", "R14", "R15"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+CanaryDummyPopGlobals createCanaryDummyPopGlobals(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  CanaryDummyPopGlobals globals;
+  globals.FsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  globals.Rsp = createRegisterGlobal(module, "RSP");
+  globals.Rdx = createRegisterGlobal(module, "RDX");
+  globals.Rcx = createRegisterGlobal(module, "RCX");
+  globals.Rax = createRegisterGlobal(module, "RAX");
+  globals.Rbx = createRegisterGlobal(module, "RBX");
+  globals.StackChkFail = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail", module);
+  globals.VarArgCallee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "vararg_callee", module);
+  globals.EscapeCallee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "escape_callee", module);
+  globals.PopRegSinkCallee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "pop_reg_sink", module);
+  globals.OrdinarySink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dummy_pop_ordinary_sink");
+  globals.ReadSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dummy_pop_read_sink");
+  return globals;
+}
+
+struct DummyCanaryPopBuildOptions {
+  const char *Name = nullptr;
+  bool UseTailCall = true;
+  bool MaskedSavedCompare = false;
+  bool OrdinaryInstAfterTailCall = false;
+  bool SecondPredecessor = false;
+  bool CommonRetExtraPredecessor = false;
+  bool AddPseudoprobe = false;
+  bool PopRdxBeforeCanary = true;
+  bool PopRbxAfter = true;
+  bool AddRspReclaim = true;
+  bool NestedNegativeRspReclaim = false;
+  bool NonRegStoreBeforeCanaryPop = false;
+  bool NonRegStoreInCheckBlockAfterSavedLoad = false;
+  bool ReadCanaryPopRegAfterPop = false;
+  bool OverwriteCanaryPopRegAfterPop = false;
+  bool AppendPartialWriteToPopReg = false;
+  bool AppendAtomicRmwOnPopReg = false;
+  bool TailCallTakesPopRegPointer = false;
+  bool SharedGepWithExtraLoad = false;
+  llvm::GlobalVariable *CanaryPopReg = nullptr;
+};
+
+struct DummyCanaryPopFixture {
+  llvm::Function *Function = nullptr;
+  llvm::BasicBlock *Success = nullptr;
+  llvm::BasicBlock *CommonRet = nullptr;
+  llvm::StoreInst *PrologueSave = nullptr;
+  llvm::LoadInst *CanaryPopLoad = nullptr;
+  llvm::StoreInst *CanaryPopStore = nullptr;
+  llvm::Value *SharedCanaryPopPtr = nullptr;
+  llvm::LoadInst *ExtraSharedGepLoad = nullptr;
+  llvm::StoreInst *ExtraSharedGepStore = nullptr;
+  llvm::StoreInst *PopRegOverwriteStore = nullptr;
+  llvm::LoadInst *PopRdxLoad = nullptr;
+  llvm::StoreInst *PopRdxStore = nullptr;
+  llvm::LoadInst *PopRbxLoad = nullptr;
+  llvm::StoreInst *PopRbxStore = nullptr;
+  llvm::LoadInst *RspLoad = nullptr;
+  llvm::Value *RspAdd = nullptr;
+  llvm::StoreInst *RspStore = nullptr;
+  llvm::CallInst *TailCall = nullptr;
+  llvm::CallInst *PartialWriteCall = nullptr;
+  llvm::AtomicRMWInst *AtomicRmw = nullptr;
+  llvm::StoreInst *BeforePopNonRegStore = nullptr;
+  llvm::StoreInst *CheckBlockNonRegStore = nullptr;
+  llvm::LoadInst *ReadCanaryPopReg = nullptr;
+  llvm::StoreInst *ReadSinkStore = nullptr;
+  llvm::PHINode *CommonRetPhi = nullptr;
+  llvm::CallInst *PseudoProbeBeforePop = nullptr;
+  llvm::CallInst *PseudoProbeInCommonRet = nullptr;
+  llvm::Instruction *AfterTailCallAdd = nullptr;
+};
+
+DummyCanaryPopFixture buildCanaryDummyPopFunction(
+    llvm::Module &module, const CanaryDummyPopGlobals &globals,
+    const DummyCanaryPopBuildOptions &options) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, options.Name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+  llvm::BasicBlock *commonRet =
+      options.UseTailCall
+          ? llvm::BasicBlock::Create(context, "common.ret", function)
+          : nullptr;
+  llvm::BasicBlock *altPredecessor =
+      options.SecondPredecessor
+          ? llvm::BasicBlock::Create(context, "alt", function)
+          : nullptr;
+  llvm::BasicBlock *altRet =
+      options.UseTailCall && options.CommonRetExtraPredecessor
+          ? llvm::BasicBlock::Create(context, "alt.ret", function)
+          : nullptr;
+
+  DummyCanaryPopFixture fixture;
+  fixture.Function = function;
+  fixture.Success = success;
+  fixture.CommonRet = commonRet;
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *canarySlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8),
+      "saved_canary_ptr");
+  llvm::Value *escapedSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 4),
+      "escaped_local_ptr");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, globals.FsOffset, "FS_OFFSET", "fs_base_save");
+  llvm::Value *prologuePointer = builder.CreateIntToPtr(
+      builder.CreateAdd(prologueBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_save_addr"),
+      ptrType, "tls_canary_save_ptr");
+  llvm::Value *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls_canary_save");
+  fixture.PrologueSave = builder.CreateStore(prologueCanary, canarySlot);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 7), escapedSlot);
+  builder.CreateCall(globals.EscapeCallee->getFunctionType(),
+                     globals.EscapeCallee, {escapedSlot});
+  if (altPredecessor != nullptr || altRet != nullptr) {
+    auto *branchCond = new llvm::GlobalVariable(
+        module, llvm::Type::getInt1Ty(context), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr,
+        std::string(options.Name) + ".branch_cond");
+    llvm::Value *condition =
+        builder.CreateLoad(llvm::Type::getInt1Ty(context), branchCond,
+                           "branch_cond");
+    builder.CreateCondBr(condition, check,
+                         altPredecessor != nullptr ? altPredecessor : altRet);
+  } else {
+    builder.CreateBr(check);
+  }
+  if (altPredecessor != nullptr) {
+    builder.SetInsertPoint(altPredecessor);
+    builder.CreateBr(success);
+  }
+  if (altRet != nullptr) {
+    builder.SetInsertPoint(altRet);
+    builder.CreateBr(commonRet);
+  }
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, canarySlot, "saved_canary");
+  if (options.NonRegStoreInCheckBlockAfterSavedLoad) {
+    fixture.CheckBlockNonRegStore = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 321), globals.OrdinarySink);
+  }
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, globals.FsOffset, "FS_OFFSET", "fs_base");
+  llvm::Value *tlsPointer = builder.CreateIntToPtr(
+      builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_addr"),
+      ptrType, "tls_canary_ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls_canary");
+  llvm::Value *savedCompare = savedLoad;
+  if (options.MaskedSavedCompare) {
+    savedCompare = builder.CreateAnd(
+        savedLoad, llvm::ConstantInt::get(i64Type, 0xffffffffULL),
+        "saved_canary_low32");
+  }
+  llvm::Value *same =
+      builder.CreateICmpEQ(savedCompare, tlsCanary, "canary_same");
+  builder.CreateCondBr(same, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  if (options.AddPseudoprobe) {
+    llvm::Function *probeDeclaration =
+        llvm::Intrinsic::getOrInsertDeclaration(&module,
+                                                llvm::Intrinsic::pseudoprobe);
+    fixture.PseudoProbeBeforePop = builder.CreateCall(
+        probeDeclaration,
+        {llvm::ConstantInt::get(i64Type, 1),
+         llvm::ConstantInt::get(i64Type, 2),
+         llvm::ConstantInt::get(i32Type, 0),
+         llvm::ConstantInt::get(i64Type, 3)});
+  }
+  if (options.PopRdxBeforeCanary) {
+    llvm::Value *rdxPtr = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "pop_rdx_ptr");
+    fixture.PopRdxLoad =
+        builder.CreateLoad(i64Type, rdxPtr, "pop_rdx");
+    fixture.PopRdxStore =
+        storeRegister(builder, globals.Rdx, fixture.PopRdxLoad, "RDX");
+  }
+  if (options.NonRegStoreBeforeCanaryPop) {
+    fixture.BeforePopNonRegStore = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 123), globals.OrdinarySink);
+  }
+  llvm::Value *canaryPopPtr = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "pop_canary_ptr");
+  fixture.SharedCanaryPopPtr = canaryPopPtr;
+  fixture.CanaryPopLoad =
+      builder.CreateLoad(i64Type, canaryPopPtr, "pop_canary");
+  std::string canaryPopName = options.CanaryPopReg->getName().str();
+  fixture.CanaryPopStore = storeRegister(
+      builder, options.CanaryPopReg, fixture.CanaryPopLoad, canaryPopName);
+  if (options.OverwriteCanaryPopRegAfterPop) {
+    fixture.PopRegOverwriteStore = builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0), options.CanaryPopReg);
+  }
+  if (options.ReadCanaryPopRegAfterPop) {
+    fixture.ReadCanaryPopReg = loadRegister(
+        builder, options.CanaryPopReg, canaryPopName, "canary_pop_read");
+    fixture.ReadSinkStore =
+        builder.CreateStore(fixture.ReadCanaryPopReg, globals.ReadSink);
+  }
+  if (options.SharedGepWithExtraLoad) {
+    fixture.ExtraSharedGepLoad = builder.CreateLoad(
+        i32Type, canaryPopPtr, "shared_gep_extra_load");
+    fixture.ExtraSharedGepStore = builder.CreateStore(
+        fixture.ExtraSharedGepLoad, globals.OrdinarySink);
+  }
+  if (options.AppendPartialWriteToPopReg) {
+    llvm::Function *partialWrite =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+        module, ptrType, i32Type, 64, 32);
+    fixture.PartialWriteCall = builder.CreateCall(
+        partialWrite,
+        {options.CanaryPopReg, llvm::ConstantInt::get(i32Type, 0),
+         llvm::ConstantInt::get(i64Type, 0)});
+  }
+  if (options.AppendAtomicRmwOnPopReg) {
+    fixture.AtomicRmw = builder.CreateAtomicRMW(
+        llvm::AtomicRMWInst::Add, options.CanaryPopReg,
+        llvm::ConstantInt::get(i64Type, 0), llvm::Align(8),
+        llvm::AtomicOrdering::Monotonic);
+  }
+  if (options.AddRspReclaim) {
+    fixture.RspLoad =
+        loadRegister(builder, globals.Rsp, "RSP", "rsp_reclaim_load");
+    if (options.NestedNegativeRspReclaim) {
+      llvm::Value *inner = builder.CreateAdd(
+          fixture.RspLoad, llvm::ConstantInt::getSigned(i64Type, -32),
+          "rsp_reclaim_inner");
+      fixture.RspAdd = builder.CreateAdd(
+          inner, llvm::ConstantInt::getSigned(i64Type, 8),
+          "rsp_reclaim_outer");
+    } else {
+      fixture.RspAdd = builder.CreateAdd(
+          fixture.RspLoad, llvm::ConstantInt::get(i64Type, 16),
+          "rsp_reclaim_add");
+    }
+    fixture.RspStore =
+        storeRegister(builder, globals.Rsp, fixture.RspAdd, "RSP");
+  }
+  if (options.PopRbxAfter) {
+    llvm::Value *rbxPtr = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "pop_rbx_ptr");
+    fixture.PopRbxLoad =
+        builder.CreateLoad(i64Type, rbxPtr, "pop_rbx");
+    fixture.PopRbxStore =
+        storeRegister(builder, globals.Rbx, fixture.PopRbxLoad, "RBX");
+  }
+  if (options.UseTailCall) {
+    if (options.TailCallTakesPopRegPointer) {
+      fixture.TailCall = builder.CreateCall(
+          globals.PopRegSinkCallee->getFunctionType(),
+          globals.PopRegSinkCallee, {options.CanaryPopReg});
+    } else {
+      fixture.TailCall = builder.CreateCall(
+          globals.VarArgCallee->getFunctionType(), globals.VarArgCallee, {});
+    }
+    fixture.TailCall->setTailCallKind(llvm::CallInst::TCK_Tail);
+    if (options.OrdinaryInstAfterTailCall) {
+      llvm::Value *addBase =
+          fixture.RspAdd != nullptr
+              ? fixture.RspAdd
+              : (fixture.RspLoad != nullptr
+                     ? static_cast<llvm::Value *>(fixture.RspLoad)
+                     : static_cast<llvm::Value *>(fixture.PopRdxLoad));
+      fixture.AfterTailCallAdd = llvm::cast<llvm::Instruction>(
+          builder.CreateAdd(addBase, llvm::ConstantInt::get(i64Type, 1),
+                            "after_tail_call_add"));
+    }
+    builder.CreateBr(commonRet);
+    builder.SetInsertPoint(commonRet);
+    if (options.CommonRetExtraPredecessor) {
+      fixture.CommonRetPhi = builder.CreatePHI(i64Type, 2, "common.ret.phi");
+      fixture.CommonRetPhi->addIncoming(llvm::ConstantInt::get(i64Type, 0),
+                                        success);
+      fixture.CommonRetPhi->addIncoming(llvm::ConstantInt::get(i64Type, 1),
+                                        altRet);
+    }
+    if (options.AddPseudoprobe) {
+      llvm::Function *probeDeclaration =
+          llvm::Intrinsic::getOrInsertDeclaration(
+              &module, llvm::Intrinsic::pseudoprobe);
+      fixture.PseudoProbeInCommonRet = builder.CreateCall(
+          probeDeclaration,
+          {llvm::ConstantInt::get(i64Type, 4),
+           llvm::ConstantInt::get(i64Type, 5),
+           llvm::ConstantInt::get(i32Type, 0),
+           llvm::ConstantInt::get(i64Type, 6)});
+    }
+    builder.CreateRetVoid();
+  } else {
+    builder.CreateRetVoid();
+  }
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(globals.StackChkFail->getFunctionType(),
+                     globals.StackChkFail, {});
+  builder.CreateUnreachable();
+  return fixture;
+}
+
+// GCC -Os cold epilogue `pop` into a caller-saved scratch register that reads
+// the just-validated canary slot before a vararg tail call.  Removing the
+// dummy load/store must let the prologue canary save and FS_OFFSET load die
+// while keeping the @RSP reclamation, callee-saved pop and tail call intact.
+bool testCanaryEpilogueDummyPopBeforeTailCallRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-tailcall", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_before_tailcall";
+  options.UseTailCall = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+  llvm::WeakTrackingVH popRdxLoadHandle(fixture.PopRdxLoad);
+  llvm::WeakTrackingVH popRdxStoreHandle(fixture.PopRdxStore);
+  llvm::WeakTrackingVH popRbxLoadHandle(fixture.PopRbxLoad);
+  llvm::WeakTrackingVH popRbxStoreHandle(fixture.PopRbxStore);
+  llvm::WeakTrackingVH rspLoadHandle(fixture.RspLoad);
+  llvm::WeakTrackingVH rspAddHandle(fixture.RspAdd);
+  llvm::WeakTrackingVH rspStoreHandle(fixture.RspStore);
+  llvm::WeakTrackingVH tailCallHandle(fixture.TailCall);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  auto *rspAddInst =
+      llvm::dyn_cast_or_null<llvm::BinaryOperator>(rspAddHandle);
+  auto *rspAddConstant =
+      rspAddInst != nullptr
+          ? llvm::dyn_cast<llvm::ConstantInt>(rspAddInst->getOperand(1))
+          : nullptr;
+  auto *tailCall = llvm::dyn_cast_or_null<llvm::CallInst>(tailCallHandle);
+  bool tailCallPreserved =
+      tailCall != nullptr && tailCall->isTailCall() &&
+      tailCall->getCalledFunction() != nullptr &&
+      tailCall->getCalledFunction()->getName() == "vararg_callee";
+  return expect(summary.CanaryChecksRemoved == 1,
+                "dummy-pop tail-call canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 1,
+                "dummy-pop tail-call removal was not counted in summary") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "dummy-pop tail-call kept the fail call") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "dummy-pop tail-call kept an FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    prologueSaveHandle) == nullptr,
+                "dummy-pop tail-call kept the prologue canary store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(
+                    canaryPopLoadHandle) == nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        canaryPopStoreHandle) == nullptr,
+                "dummy-pop tail-call kept the canary slot pop") &&
+         expect(!hasRegisterStore(*fixture.Function, "RCX"),
+                "dummy-pop tail-call kept the dummy @RCX store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(popRdxLoadHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(popRdxStoreHandle) !=
+                        nullptr,
+                "dummy-pop tail-call removed the @RDX pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(rspLoadHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(rspStoreHandle) !=
+                        nullptr &&
+                    rspAddConstant != nullptr &&
+                    rspAddConstant->getSExtValue() == 16,
+                "dummy-pop tail-call removed the @RSP += 16 reclamation") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(popRbxLoadHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(popRbxStoreHandle) !=
+                        nullptr,
+                "dummy-pop tail-call removed the pop @RBX") &&
+         expect(tailCallPreserved,
+                "dummy-pop tail-call removed the vararg tail call") &&
+         expect(hasCallTo(*fixture.Function, "escape_callee"),
+                "dummy-pop tail-call removed the escaped-frame call") &&
+         verifyOk(module,
+                  "module failed verifier after dummy-pop tail-call removal");
+}
+
+// Direct-return epilogue: popping the canary slot into a non-return register
+// (RCX) is removable, while popping it into the ABI return register (RAX)
+// without a full overwrite before `ret` must stay conservative.
+bool testCanaryEpilogueDummyPopBeforeDirectRetRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-direct-ret", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+
+  DummyCanaryPopBuildOptions rcxOptions;
+  rcxOptions.Name = "dummy_pop_direct_ret_rcx";
+  rcxOptions.UseTailCall = false;
+  rcxOptions.PopRbxAfter = false;
+  rcxOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture rcxFixture =
+      buildCanaryDummyPopFunction(module, globals, rcxOptions);
+
+  DummyCanaryPopBuildOptions raxOptions;
+  raxOptions.Name = "dummy_pop_direct_ret_rax";
+  raxOptions.UseTailCall = false;
+  raxOptions.PopRbxAfter = false;
+  raxOptions.CanaryPopReg = globals.Rax;
+  DummyCanaryPopFixture raxFixture =
+      buildCanaryDummyPopFunction(module, globals, raxOptions);
+
+  llvm::WeakTrackingVH rcxPrologueHandle(rcxFixture.PrologueSave);
+  llvm::WeakTrackingVH rcxCanaryLoadHandle(rcxFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH rcxCanaryStoreHandle(rcxFixture.CanaryPopStore);
+  llvm::WeakTrackingVH rcxRspAddHandle(rcxFixture.RspAdd);
+  llvm::WeakTrackingVH rcxRspStoreHandle(rcxFixture.RspStore);
+  llvm::WeakTrackingVH rcxPopRdxStoreHandle(rcxFixture.PopRdxStore);
+  llvm::WeakTrackingVH raxPrologueHandle(raxFixture.PrologueSave);
+  llvm::WeakTrackingVH raxCanaryLoadHandle(raxFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH raxCanaryStoreHandle(raxFixture.CanaryPopStore);
+  llvm::WeakTrackingVH raxRspStoreHandle(raxFixture.RspStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 2,
+                "direct-ret dummy-pop canary checks were not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 1,
+                "direct-ret dummy-pop summary count mismatch") &&
+         expect(!hasCallTo(*rcxFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*raxFixture.Function, "__stack_chk_fail"),
+                "direct-ret dummy-pop kept a fail call") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(rcxPrologueHandle) ==
+                        nullptr,
+                "direct-ret RCX dummy pop kept the prologue canary store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(rcxCanaryLoadHandle) ==
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        rcxCanaryStoreHandle) == nullptr,
+                "direct-ret RCX dummy pop was not removed") &&
+         expect(!hasRegisterLoad(*rcxFixture.Function, "FS_OFFSET"),
+                "direct-ret RCX dummy pop kept an FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::BinaryOperator>(rcxRspAddHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        rcxRspStoreHandle) != nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        rcxPopRdxStoreHandle) != nullptr,
+                "direct-ret RCX dummy pop removed kept epilogue ops") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(raxPrologueHandle) !=
+                        nullptr,
+                "direct-ret RAX dummy pop removed the prologue canary store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(raxCanaryLoadHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        raxCanaryStoreHandle) != nullptr,
+                "direct-ret RAX dummy pop was incorrectly removed") &&
+         expect(hasRegisterLoad(*raxFixture.Function, "FS_OFFSET"),
+                "direct-ret RAX dummy pop removed its prologue FS_OFFSET read") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(raxRspStoreHandle) !=
+                    nullptr,
+                "direct-ret RAX dummy pop removed the RSP reclaim") &&
+         verifyOk(module,
+                  "module failed verifier after direct-ret dummy-pop test");
+}
+
+// A second predecessor of the success block means the canary slot value is no
+// longer guaranteed by the removed check, so the pop and prologue store stay.
+bool testCanaryEpilogueDummyPopMultiPredecessorKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-multi-pred", context);
+  attachTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_multi_predecessor";
+  options.UseTailCall = true;
+  options.SecondPredecessor = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryStoreHandle(fixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "multi-predecessor canary check was not removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "multi-predecessor canary kept the fail call") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(canaryLoadHandle) !=
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(canaryStoreHandle) !=
+                        nullptr,
+                "multi-predecessor dummy pop was incorrectly removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueSaveHandle) !=
+                        nullptr,
+                "multi-predecessor dummy pop removed the prologue canary "
+                "store") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "multi-predecessor dummy pop removed the prologue FS_OFFSET "
+                "read") &&
+         verifyOk(module,
+                  "module failed verifier after multi-predecessor canary test");
+}
+
+// Conservative rejection cases: a non-register store before the canary pop,
+// a read of the popped scratch register before the tail call, and a pop into
+// a callee-saved ABI Unaffected register must all keep the pop and prologue
+// canary store.
+bool testCanaryEpilogueDummyPopStoreBeforePopOrRegReadAfterKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-kept", context);
+  attachTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+
+  DummyCanaryPopBuildOptions storeOptions;
+  storeOptions.Name = "dummy_pop_store_before";
+  storeOptions.UseTailCall = true;
+  storeOptions.NonRegStoreBeforeCanaryPop = true;
+  storeOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture storeFixture =
+      buildCanaryDummyPopFunction(module, globals, storeOptions);
+
+  DummyCanaryPopBuildOptions readOptions;
+  readOptions.Name = "dummy_pop_reg_read_after";
+  readOptions.UseTailCall = true;
+  readOptions.ReadCanaryPopRegAfterPop = true;
+  readOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture readFixture =
+      buildCanaryDummyPopFunction(module, globals, readOptions);
+
+  DummyCanaryPopBuildOptions calleeSavedOptions;
+  calleeSavedOptions.Name = "dummy_pop_callee_saved_rbx";
+  calleeSavedOptions.UseTailCall = true;
+  calleeSavedOptions.PopRbxAfter = false;
+  calleeSavedOptions.CanaryPopReg = globals.Rbx;
+  DummyCanaryPopFixture calleeSavedFixture =
+      buildCanaryDummyPopFunction(module, globals, calleeSavedOptions);
+
+  llvm::WeakTrackingVH storePrologueHandle(storeFixture.PrologueSave);
+  llvm::WeakTrackingVH storeLoadHandle(storeFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH storeStoreHandle(storeFixture.CanaryPopStore);
+  llvm::WeakTrackingVH beforeStoreHandle(
+      storeFixture.BeforePopNonRegStore);
+  llvm::WeakTrackingVH readPrologueHandle(readFixture.PrologueSave);
+  llvm::WeakTrackingVH readLoadHandle(readFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH readStoreHandle(readFixture.CanaryPopStore);
+  llvm::WeakTrackingVH readRegHandle(readFixture.ReadCanaryPopReg);
+  llvm::WeakTrackingVH calleeSavedPrologueHandle(
+      calleeSavedFixture.PrologueSave);
+  llvm::WeakTrackingVH calleeSavedLoadHandle(
+      calleeSavedFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH calleeSavedStoreHandle(
+      calleeSavedFixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  auto keptPop = [](llvm::WeakTrackingVH &loadHandle,
+                    llvm::WeakTrackingVH &storeHandle,
+                    llvm::WeakTrackingVH &prologueHandle) {
+    return llvm::dyn_cast_or_null<llvm::LoadInst>(loadHandle) != nullptr &&
+           llvm::dyn_cast_or_null<llvm::StoreInst>(storeHandle) != nullptr &&
+           llvm::dyn_cast_or_null<llvm::StoreInst>(prologueHandle) != nullptr;
+  };
+  return expect(summary.CanaryChecksRemoved == 3,
+                "conservative dummy-pop canary checks were not removed") &&
+         expect(!hasCallTo(*storeFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*readFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*calleeSavedFixture.Function,
+                               "__stack_chk_fail"),
+                "conservative dummy-pop kept a fail call") &&
+         expect(keptPop(storeLoadHandle, storeStoreHandle,
+                        storePrologueHandle),
+                "non-register store before dummy pop did not keep the pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(beforeStoreHandle) !=
+                    nullptr,
+                "non-register store before dummy pop was removed") &&
+         expect(keptPop(readLoadHandle, readStoreHandle, readPrologueHandle),
+                "register read after dummy pop did not keep the pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(readRegHandle) !=
+                        nullptr &&
+                    hasRegisterLoad(*readFixture.Function, "RCX"),
+                "register read after dummy pop was removed") &&
+         expect(keptPop(calleeSavedLoadHandle, calleeSavedStoreHandle,
+                        calleeSavedPrologueHandle),
+                "callee-saved dummy pop target did not keep the pop") &&
+         expect(hasRegisterStore(*calleeSavedFixture.Function, "RBX"),
+                "callee-saved dummy pop target store was removed") &&
+         expect(hasRegisterLoad(*storeFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*readFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*calleeSavedFixture.Function, "FS_OFFSET"),
+                "conservative dummy-pop removed a prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after conservative dummy-pop test");
+}
+
+bool canaryDummyPopKept(llvm::WeakTrackingVH &loadHandle,
+                        llvm::WeakTrackingVH &storeHandle,
+                        llvm::WeakTrackingVH &prologueHandle) {
+  return llvm::dyn_cast_or_null<llvm::LoadInst>(loadHandle) != nullptr &&
+         llvm::dyn_cast_or_null<llvm::StoreInst>(storeHandle) != nullptr &&
+         llvm::dyn_cast_or_null<llvm::StoreInst>(prologueHandle) != nullptr;
+}
+
+// A tail-call epilogue that also shares its return block with a second
+// predecessor (carrying a PHI) and carries `llvm.pseudoprobe` markers must
+// still be recognized and cleaned.
+bool testCanaryEpilogueDummyPopSharedRetPhiPseudoProbeRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-shared-ret-phi", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_shared_ret_phi_pseudoprobe";
+  options.UseTailCall = true;
+  options.CommonRetExtraPredecessor = true;
+  options.AddPseudoprobe = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+  llvm::WeakTrackingVH tailCallHandle(fixture.TailCall);
+  llvm::WeakTrackingVH rspStoreHandle(fixture.RspStore);
+  llvm::WeakTrackingVH commonRetPhiHandle(fixture.CommonRetPhi);
+  llvm::WeakTrackingVH probeBeforePopHandle(fixture.PseudoProbeBeforePop);
+  llvm::WeakTrackingVH probeInCommonRetHandle(fixture.PseudoProbeInCommonRet);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  auto *tailCall = llvm::dyn_cast_or_null<llvm::CallInst>(tailCallHandle);
+  bool tailCallPreserved =
+      tailCall != nullptr && tailCall->isTailCall() &&
+      tailCall->getCalledFunction() != nullptr &&
+      tailCall->getCalledFunction()->getName() == "vararg_callee";
+  return expect(summary.CanaryChecksRemoved == 1,
+                "shared-ret PHI canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 1,
+                "shared-ret PHI dummy pop was not counted") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "shared-ret PHI kept the fail call") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "shared-ret PHI kept an FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    prologueSaveHandle) == nullptr,
+                "shared-ret PHI kept the prologue canary store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(
+                    canaryPopLoadHandle) == nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        canaryPopStoreHandle) == nullptr,
+                "shared-ret PHI kept the canary slot pop") &&
+         expect(!hasRegisterStore(*fixture.Function, "RCX"),
+                "shared-ret PHI kept the dummy @RCX store") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(rspStoreHandle) !=
+                    nullptr,
+                "shared-ret PHI removed the @RSP reclamation") &&
+         expect(tailCallPreserved,
+                "shared-ret PHI removed the vararg tail call") &&
+         expect(llvm::dyn_cast_or_null<llvm::PHINode>(commonRetPhiHandle) !=
+                    nullptr,
+                "shared-ret PHI removed the shared return PHI") &&
+         expect(llvm::dyn_cast_or_null<llvm::CallInst>(
+                    probeBeforePopHandle) != nullptr &&
+                    llvm::dyn_cast_or_null<llvm::CallInst>(
+                        probeInCommonRetHandle) != nullptr,
+                "shared-ret PHI removed a pseudoprobe marker") &&
+         verifyOk(module,
+                  "module failed verifier after shared-ret PHI pop test");
+}
+
+// A full-width overwrite of the dummy-pop destination (`pop %rax` followed by
+// `store i64 0, ptr @RAX`) makes both the tail-call and direct-ret shapes safe
+// to clean even though RAX is an ABI return/vararg register.
+bool testCanaryEpilogueDummyPopOverwrittenRaxRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-overwritten-rax", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+
+  DummyCanaryPopBuildOptions tailOptions;
+  tailOptions.Name = "dummy_pop_rax_overwritten_tailcall";
+  tailOptions.UseTailCall = true;
+  tailOptions.CanaryPopReg = globals.Rax;
+  tailOptions.OverwriteCanaryPopRegAfterPop = true;
+  DummyCanaryPopFixture tailFixture =
+      buildCanaryDummyPopFunction(module, globals, tailOptions);
+
+  DummyCanaryPopBuildOptions retOptions;
+  retOptions.Name = "dummy_pop_rax_overwritten_ret";
+  retOptions.UseTailCall = false;
+  retOptions.PopRbxAfter = false;
+  retOptions.CanaryPopReg = globals.Rax;
+  retOptions.OverwriteCanaryPopRegAfterPop = true;
+  DummyCanaryPopFixture retFixture =
+      buildCanaryDummyPopFunction(module, globals, retOptions);
+
+  llvm::WeakTrackingVH tailPrologueHandle(tailFixture.PrologueSave);
+  llvm::WeakTrackingVH tailLoadHandle(tailFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH tailStoreHandle(tailFixture.CanaryPopStore);
+  llvm::WeakTrackingVH tailOverwriteHandle(
+      tailFixture.PopRegOverwriteStore);
+  llvm::WeakTrackingVH tailRspStoreHandle(tailFixture.RspStore);
+  llvm::WeakTrackingVH retPrologueHandle(retFixture.PrologueSave);
+  llvm::WeakTrackingVH retLoadHandle(retFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH retStoreHandle(retFixture.CanaryPopStore);
+  llvm::WeakTrackingVH retOverwriteHandle(retFixture.PopRegOverwriteStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 2,
+                "overwritten-RAX dummy-pop checks were not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 2,
+                "overwritten-RAX dummy pops were not counted") &&
+         expect(!hasCallTo(*tailFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*retFixture.Function, "__stack_chk_fail"),
+                "overwritten-RAX dummy pop kept a fail call") &&
+         expect(!hasRegisterLoad(*tailFixture.Function, "FS_OFFSET") &&
+                    !hasRegisterLoad(*retFixture.Function, "FS_OFFSET"),
+                "overwritten-RAX dummy pop kept an FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    tailPrologueHandle) == nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        retPrologueHandle) == nullptr,
+                "overwritten-RAX dummy pop kept the prologue canary store") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(tailLoadHandle) ==
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(tailStoreHandle) ==
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::LoadInst>(retLoadHandle) ==
+                        nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(retStoreHandle) ==
+                        nullptr,
+                "overwritten-RAX dummy pop was not removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    tailOverwriteHandle) != nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        retOverwriteHandle) != nullptr,
+                "overwritten-RAX dummy pop removed the overwriting store") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(tailRspStoreHandle) !=
+                    nullptr,
+                "overwritten-RAX tail-call dummy pop removed the RSP reclaim") &&
+         verifyOk(module,
+                  "module failed verifier after overwritten-RAX pop test");
+}
+
+// Positive stack-pointer reclamation must be a full-width @RSP load with a
+// net-positive signed delta; no reclamation or a nested negative-net delta
+// keeps the dummy pop and prologue canary store.
+bool testCanaryEpilogueDummyPopReclamationShapeKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-reclaim-shape", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+
+  DummyCanaryPopBuildOptions noReclaimOptions;
+  noReclaimOptions.Name = "dummy_pop_no_rsp_reclaim";
+  noReclaimOptions.UseTailCall = true;
+  noReclaimOptions.PopRbxAfter = false;
+  noReclaimOptions.AddRspReclaim = false;
+  noReclaimOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture noReclaimFixture =
+      buildCanaryDummyPopFunction(module, globals, noReclaimOptions);
+
+  DummyCanaryPopBuildOptions nestedOptions;
+  nestedOptions.Name = "dummy_pop_nested_negative_rsp";
+  nestedOptions.UseTailCall = true;
+  nestedOptions.PopRbxAfter = false;
+  nestedOptions.NestedNegativeRspReclaim = true;
+  nestedOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture nestedFixture =
+      buildCanaryDummyPopFunction(module, globals, nestedOptions);
+
+  llvm::WeakTrackingVH noReclaimPrologueHandle(
+      noReclaimFixture.PrologueSave);
+  llvm::WeakTrackingVH noReclaimLoadHandle(noReclaimFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH noReclaimStoreHandle(noReclaimFixture.CanaryPopStore);
+  llvm::WeakTrackingVH nestedPrologueHandle(nestedFixture.PrologueSave);
+  llvm::WeakTrackingVH nestedLoadHandle(nestedFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH nestedStoreHandle(nestedFixture.CanaryPopStore);
+  llvm::WeakTrackingVH nestedRspStoreHandle(nestedFixture.RspStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 2,
+                "reclamation-shape canary checks were not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "reclamation-shape dummy pops were incorrectly removed") &&
+         expect(!hasCallTo(*noReclaimFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*nestedFixture.Function, "__stack_chk_fail"),
+                "reclamation-shape kept a fail call") &&
+         expect(canaryDummyPopKept(noReclaimLoadHandle, noReclaimStoreHandle,
+                                   noReclaimPrologueHandle),
+                "missing @RSP reclamation did not keep the dummy pop") &&
+         expect(canaryDummyPopKept(nestedLoadHandle, nestedStoreHandle,
+                                   nestedPrologueHandle),
+                "nested negative @RSP delta did not keep the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    nestedRspStoreHandle) != nullptr,
+                "nested negative @RSP delta removed the RSP store") &&
+         expect(hasRegisterLoad(*noReclaimFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*nestedFixture.Function, "FS_OFFSET"),
+                "reclamation-shape removed a prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after reclamation-shape pop test");
+}
+
+// A non-register store in the check block after the saved-canary load could
+// rewrite the canary slot before the pop, so the dummy pop must stay.
+bool testCanaryEpilogueDummyPopCheckBlockStoreKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-check-store", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_check_block_store";
+  options.UseTailCall = true;
+  options.PopRbxAfter = false;
+  options.NonRegStoreInCheckBlockAfterSavedLoad = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+  llvm::WeakTrackingVH checkBlockStoreHandle(fixture.CheckBlockNonRegStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "check-block-store canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "check-block-store dummy pop was incorrectly removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "check-block-store kept the fail call") &&
+         expect(canaryDummyPopKept(canaryPopLoadHandle, canaryPopStoreHandle,
+                                   prologueSaveHandle),
+                "check-block store did not keep the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    checkBlockStoreHandle) != nullptr,
+                "check-block store was removed") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "check-block store removed the prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after check-block store pop test");
+}
+
+// Indirect observations of the dummy-pop destination register after the pop
+// must keep the pop: partial_write, atomicrmw, and using the register as a
+// tail-call argument all observe the canary value before it is overwritten.
+bool testCanaryEpilogueDummyPopIndirectObservationKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-observation", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+
+  DummyCanaryPopBuildOptions partialOptions;
+  partialOptions.Name = "dummy_pop_partial_write";
+  partialOptions.UseTailCall = true;
+  partialOptions.PopRbxAfter = false;
+  partialOptions.AppendPartialWriteToPopReg = true;
+  partialOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture partialFixture =
+      buildCanaryDummyPopFunction(module, globals, partialOptions);
+
+  DummyCanaryPopBuildOptions atomicOptions;
+  atomicOptions.Name = "dummy_pop_atomic_rmw";
+  atomicOptions.UseTailCall = true;
+  atomicOptions.PopRbxAfter = false;
+  atomicOptions.AppendAtomicRmwOnPopReg = true;
+  atomicOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture atomicFixture =
+      buildCanaryDummyPopFunction(module, globals, atomicOptions);
+
+  DummyCanaryPopBuildOptions tailPtrOptions;
+  tailPtrOptions.Name = "dummy_pop_tailcall_ptr_arg";
+  tailPtrOptions.UseTailCall = true;
+  tailPtrOptions.PopRbxAfter = false;
+  tailPtrOptions.TailCallTakesPopRegPointer = true;
+  tailPtrOptions.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture tailPtrFixture =
+      buildCanaryDummyPopFunction(module, globals, tailPtrOptions);
+
+  llvm::WeakTrackingVH partialPrologueHandle(partialFixture.PrologueSave);
+  llvm::WeakTrackingVH partialLoadHandle(partialFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH partialStoreHandle(partialFixture.CanaryPopStore);
+  llvm::WeakTrackingVH partialWriteHandle(partialFixture.PartialWriteCall);
+  llvm::WeakTrackingVH atomicPrologueHandle(atomicFixture.PrologueSave);
+  llvm::WeakTrackingVH atomicLoadHandle(atomicFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH atomicStoreHandle(atomicFixture.CanaryPopStore);
+  llvm::WeakTrackingVH atomicRmwHandle(atomicFixture.AtomicRmw);
+  llvm::WeakTrackingVH tailPtrPrologueHandle(tailPtrFixture.PrologueSave);
+  llvm::WeakTrackingVH tailPtrLoadHandle(tailPtrFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH tailPtrStoreHandle(tailPtrFixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 3,
+                "indirect-observation canary checks were not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "indirect-observation dummy pops were incorrectly removed") &&
+         expect(!hasCallTo(*partialFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*atomicFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*tailPtrFixture.Function, "__stack_chk_fail"),
+                "indirect-observation kept a fail call") &&
+         expect(canaryDummyPopKept(partialLoadHandle, partialStoreHandle,
+                                   partialPrologueHandle),
+                "partial_write did not keep the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::CallInst>(partialWriteHandle) !=
+                    nullptr,
+                "partial_write was removed") &&
+         expect(canaryDummyPopKept(atomicLoadHandle, atomicStoreHandle,
+                                   atomicPrologueHandle),
+                "atomicrmw did not keep the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::AtomicRMWInst>(atomicRmwHandle) !=
+                    nullptr,
+                "atomicrmw was removed") &&
+         expect(canaryDummyPopKept(tailPtrLoadHandle, tailPtrStoreHandle,
+                                   tailPtrPrologueHandle),
+                "tail-call pointer operand did not keep the dummy pop") &&
+         expect(hasCallTo(*tailPtrFixture.Function, "pop_reg_sink"),
+                "tail-call pointer operand call was removed") &&
+         expect(hasRegisterLoad(*partialFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*atomicFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*tailPtrFixture.Function, "FS_OFFSET"),
+                "indirect-observation removed a prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after indirect-observation pop test");
+}
+
+// A pop into RAX before a vararg tail call has no overwrite: preserving the
+// SysV vararg AL vector count requires keeping the dummy pop.
+bool testCanaryEpilogueDummyPopRaxTailCallKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-rax-tailcall", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_rax_tailcall";
+  options.UseTailCall = true;
+  options.PopRbxAfter = false;
+  options.CanaryPopReg = globals.Rax;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "RAX tail-call canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "RAX tail-call dummy pop was incorrectly removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "RAX tail-call kept the fail call") &&
+         expect(canaryDummyPopKept(canaryPopLoadHandle, canaryPopStoreHandle,
+                                   prologueSaveHandle),
+                "RAX vararg tail-call protection was bypassed") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "RAX tail-call removed the prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after RAX tail-call pop test");
+}
+
+// Subregister normalization against ABI Unaffected effects and fail-closed
+// callee-saved protection must keep EBX (aliasing RBX) and R12 pops even when
+// a trimmed test ABI omits R12 from its effect list.
+bool testCanaryEpilogueDummyPopSubregisterCalleeSavedKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-subreg", context);
+  attachTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  llvm::GlobalVariable *ebx = createRegisterGlobal(module, "EBX");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+
+  DummyCanaryPopBuildOptions ebxOptions;
+  ebxOptions.Name = "dummy_pop_ebx_subregister";
+  ebxOptions.UseTailCall = true;
+  ebxOptions.PopRbxAfter = false;
+  ebxOptions.CanaryPopReg = ebx;
+  DummyCanaryPopFixture ebxFixture =
+      buildCanaryDummyPopFunction(module, globals, ebxOptions);
+
+  DummyCanaryPopBuildOptions r12Options;
+  r12Options.Name = "dummy_pop_r12_callee_saved";
+  r12Options.UseTailCall = true;
+  r12Options.PopRbxAfter = false;
+  r12Options.CanaryPopReg = r12;
+  DummyCanaryPopFixture r12Fixture =
+      buildCanaryDummyPopFunction(module, globals, r12Options);
+
+  llvm::WeakTrackingVH ebxPrologueHandle(ebxFixture.PrologueSave);
+  llvm::WeakTrackingVH ebxLoadHandle(ebxFixture.CanaryPopLoad);
+  llvm::WeakTrackingVH ebxStoreHandle(ebxFixture.CanaryPopStore);
+  llvm::WeakTrackingVH r12PrologueHandle(r12Fixture.PrologueSave);
+  llvm::WeakTrackingVH r12LoadHandle(r12Fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH r12StoreHandle(r12Fixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 2,
+                "subregister/callee-saved canary checks were not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "subregister/callee-saved dummy pops were removed") &&
+         expect(!hasCallTo(*ebxFixture.Function, "__stack_chk_fail") &&
+                    !hasCallTo(*r12Fixture.Function, "__stack_chk_fail"),
+                "subregister/callee-saved kept a fail call") &&
+         expect(canaryDummyPopKept(ebxLoadHandle, ebxStoreHandle,
+                                   ebxPrologueHandle),
+                "EBX subregister did not keep the dummy pop against RBX") &&
+         expect(canaryDummyPopKept(r12LoadHandle, r12StoreHandle,
+                                   r12PrologueHandle),
+                "R12 callee-saved did not keep the dummy pop") &&
+         expect(hasRegisterLoad(*ebxFixture.Function, "FS_OFFSET") &&
+                    hasRegisterLoad(*r12Fixture.Function, "FS_OFFSET"),
+                "subregister/callee-saved removed a prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after subregister/callee-saved test");
+}
+
+// Removing the dummy pop load must not delete a GEP pointer that is still
+// shared with another load, and must leave that load/store intact.
+bool testCanaryEpilogueDummyPopSharedGepKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-shared-gep", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_shared_gep";
+  options.UseTailCall = true;
+  options.SharedGepWithExtraLoad = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+  llvm::WeakTrackingVH sharedGepHandle(fixture.SharedCanaryPopPtr);
+  llvm::WeakTrackingVH extraLoadHandle(fixture.ExtraSharedGepLoad);
+  llvm::WeakTrackingVH extraStoreHandle(fixture.ExtraSharedGepStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "shared-GEP canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 1,
+                "shared-GEP dummy pop was not counted") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "shared-GEP kept the fail call") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                    prologueSaveHandle) != nullptr,
+                "shared-GEP removed the prologue canary store while an "
+                "overlapping load remains") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(
+                    canaryPopLoadHandle) == nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(
+                        canaryPopStoreHandle) == nullptr,
+                "shared-GEP kept the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(
+                    sharedGepHandle) != nullptr,
+                "shared-GEP deleted the still-used GEP pointer") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(extraLoadHandle) !=
+                    nullptr &&
+                    llvm::dyn_cast_or_null<llvm::StoreInst>(extraStoreHandle) !=
+                        nullptr,
+                "shared-GEP deleted the other shared-pointer user") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "shared-GEP removed the prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after shared-GEP pop test");
+}
+
+// A low-32 masked canary comparison still removes the check, but the epilogue
+// dummy-pop rewrite requires the saved load to be compared directly at full
+// width, so it must conservatively keep the pop.
+bool testCanaryEpilogueDummyPopMaskedCompareKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-masked-compare", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_masked_compare";
+  options.UseTailCall = true;
+  options.MaskedSavedCompare = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "masked-compare canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "masked-compare dummy pop was incorrectly removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "masked-compare canary kept the fail call") &&
+         expect(canaryDummyPopKept(canaryPopLoadHandle, canaryPopStoreHandle,
+                                   prologueSaveHandle),
+                "masked-compare canary removed the dummy pop") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "masked-compare dummy pop removed the prologue FS_OFFSET read") &&
+         verifyOk(module,
+                  "module failed verifier after masked-compare pop test");
+}
+
+// The native frame alloca may be deleted together with the removed saved-load
+// chain.  The epilogue cleanup must observe the null tracked frame handle and
+// skip instead of dereferencing the freed alloca.
+bool testCanaryEpilogueDummyPopRemovedFrameAllocaSafe() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-removed-frame-alloca",
+                      context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "dummy_pop_removed_frame_alloca", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *fail =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "saved_canary_ptr");
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, globals.FsOffset, "FS_OFFSET", "fs_base");
+  llvm::Value *tlsPointer = builder.CreateIntToPtr(
+      builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_addr"),
+      ptrType, "tls_canary_ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls_canary");
+  llvm::Value *same =
+      builder.CreateICmpEQ(savedLoad, tlsCanary, "canary_same");
+  builder.CreateCondBr(same, success, fail);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(fail);
+  builder.CreateCall(globals.StackChkFail->getFunctionType(),
+                     globals.StackChkFail, {});
+  builder.CreateUnreachable();
+
+  llvm::WeakTrackingVH frameHandle(frame);
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "removed-frame-alloca canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "removed-frame-alloca dummy pop was incorrectly removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::AllocaInst>(frameHandle) ==
+                    nullptr,
+                "saved-load-only frame alloca was not cleaned up") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "removed-frame-alloca kept the fail call") &&
+         verifyOk(module,
+                  "module failed verifier after removed-frame-alloca test");
+}
+
+// An ordinary (non-debug/pseudo) instruction after the tail call blocks the
+// dummy-pop rewrite because the tail call is no longer immediately followed by
+// pure debug markers before the terminator.
+bool testCanaryEpilogueDummyPopInstAfterTailCallKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-dummy-pop-after-tailcall", context);
+  attachFullSysVTestAbi(module);
+  CanaryDummyPopGlobals globals = createCanaryDummyPopGlobals(module);
+  DummyCanaryPopBuildOptions options;
+  options.Name = "dummy_pop_inst_after_tailcall";
+  options.UseTailCall = true;
+  options.OrdinaryInstAfterTailCall = true;
+  options.CanaryPopReg = globals.Rcx;
+  DummyCanaryPopFixture fixture =
+      buildCanaryDummyPopFunction(module, globals, options);
+
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+  llvm::WeakTrackingVH canaryPopLoadHandle(fixture.CanaryPopLoad);
+  llvm::WeakTrackingVH canaryPopStoreHandle(fixture.CanaryPopStore);
+  llvm::WeakTrackingVH afterTailCallAddHandle(fixture.AfterTailCallAdd);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "after-tailcall canary check was not removed") &&
+         expect(summary.DummyCanaryPopsRemoved == 0,
+                "after-tailcall dummy pop was incorrectly removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "after-tailcall canary kept the fail call") &&
+         expect(canaryDummyPopKept(canaryPopLoadHandle, canaryPopStoreHandle,
+                                   prologueSaveHandle),
+                "after-tailcall instruction did not keep the dummy pop") &&
+         expect(llvm::dyn_cast_or_null<llvm::Instruction>(
+                    afterTailCallAddHandle) != nullptr,
+                "after-tailcall instruction was removed") &&
+         verifyOk(module,
+                  "module failed verifier after after-tailcall pop test");
+}
+
 } // namespace
 
 int main() {
@@ -11114,5 +12412,20 @@ int main() {
   ok &= testGlobalIFuncResolverHiddenAddrSpaceCast();
   ok &= testTypedAttributeContainsForeignAddressSpace();
   ok &= testNestedConstantStructHiddenAddrSpaceCast();
+  ok &= testCanaryEpilogueDummyPopBeforeTailCallRemoved();
+  ok &= testCanaryEpilogueDummyPopBeforeDirectRetRemoved();
+  ok &= testCanaryEpilogueDummyPopMultiPredecessorKept();
+  ok &= testCanaryEpilogueDummyPopStoreBeforePopOrRegReadAfterKept();
+  ok &= testCanaryEpilogueDummyPopSharedRetPhiPseudoProbeRemoved();
+  ok &= testCanaryEpilogueDummyPopOverwrittenRaxRemoved();
+  ok &= testCanaryEpilogueDummyPopReclamationShapeKept();
+  ok &= testCanaryEpilogueDummyPopCheckBlockStoreKept();
+  ok &= testCanaryEpilogueDummyPopIndirectObservationKept();
+  ok &= testCanaryEpilogueDummyPopRaxTailCallKept();
+  ok &= testCanaryEpilogueDummyPopSubregisterCalleeSavedKept();
+  ok &= testCanaryEpilogueDummyPopSharedGepKept();
+  ok &= testCanaryEpilogueDummyPopMaskedCompareKept();
+  ok &= testCanaryEpilogueDummyPopRemovedFrameAllocaSafe();
+  ok &= testCanaryEpilogueDummyPopInstAfterTailCallKept();
   return ok ? 0 : 1;
 }
