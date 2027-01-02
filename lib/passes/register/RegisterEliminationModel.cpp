@@ -2,6 +2,7 @@
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
+#include "notdec-bin2llvm/passes/stack/NativeFrameUtils.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -495,9 +496,7 @@ AbiConvention abiConventionFor(const llvm::Function &function,
 }
 
 bool pointerIsRegisterGlobal(const llvm::Value *value) {
-  const llvm::Value *stripped = value->stripPointerCasts();
-  const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(stripped);
-  return global != nullptr && global->getMetadata("notdec.register") != nullptr;
+  return nativeRegisterGlobalFromPointer(value) != nullptr;
 }
 
 NativeRegisterValueSourceAudit

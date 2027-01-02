@@ -84,12 +84,7 @@ bool accessMatchesRegister(const llvm::MDNode *access,
 }
 
 std::string registerName(const llvm::GlobalVariable &global) {
-  if (auto name = mdField(global.getMetadata("notdec.register"), "name")) {
-    if (!name->empty()) {
-      return *name;
-    }
-  }
-  return global.getName().str();
+  return nativeRegisterName(global);
 }
 
 bool loadReadsRegister(const llvm::LoadInst &load,
@@ -103,11 +98,9 @@ bool loadReadsRegister(const llvm::LoadInst &load,
           wantedRegister)) {
     return true;
   }
-  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-      load.getPointerOperand()->stripPointerCasts());
-  return global != nullptr &&
-         global->getMetadata("notdec.register") != nullptr &&
-         registerName(*global) == wantedRegister;
+  const llvm::GlobalVariable *global =
+      nativeRegisterGlobalFromPointer(load.getPointerOperand());
+  return global != nullptr && nativeRegisterName(*global) == wantedRegister;
 }
 
 bool storeWritesRegister(const llvm::StoreInst &store,
@@ -116,11 +109,9 @@ bool storeWritesRegister(const llvm::StoreInst &store,
                             wantedRegister)) {
     return true;
   }
-  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-      store.getPointerOperand()->stripPointerCasts());
-  return global != nullptr &&
-         global->getMetadata("notdec.register") != nullptr &&
-         registerName(*global) == wantedRegister;
+  const llvm::GlobalVariable *global =
+      nativeRegisterGlobalFromPointer(store.getPointerOperand());
+  return global != nullptr && nativeRegisterName(*global) == wantedRegister;
 }
 
 bool isZeroFlagRegisterName(llvm::StringRef name) {
@@ -131,10 +122,10 @@ bool storeWritesZeroFlag(const llvm::StoreInst &store) {
   if (store.isVolatile() || store.isAtomic()) {
     return false;
   }
-  if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-          store.getPointerOperand()->stripPointerCasts());
-      global != nullptr && global->getMetadata("notdec.register") != nullptr &&
-      isZeroFlagRegisterName(registerName(*global))) {
+  if (const llvm::GlobalVariable *global =
+          nativeRegisterGlobalFromPointer(store.getPointerOperand());
+      global != nullptr &&
+      isZeroFlagRegisterName(nativeRegisterName(*global))) {
     return true;
   }
   return storeWritesRegister(store, "ZF") ||
@@ -2101,12 +2092,7 @@ void eraseDeadFlagStoreAndValue(llvm::StoreInst &store) {
 }
 
 llvm::GlobalVariable *registerGlobalFromPointer(llvm::Value *pointer) {
-  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-      pointer->stripPointerCasts());
-  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
-    return nullptr;
-  }
-  return global;
+  return nativeRegisterGlobalFromPointer(pointer);
 }
 
 bool storeOverwritesRegisterGlobal(const llvm::StoreInst &store,

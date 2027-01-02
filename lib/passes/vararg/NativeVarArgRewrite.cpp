@@ -89,19 +89,17 @@ int floatArgIndex(llvm::StringRef name) {
 }
 
 bool isRegisterGlobal(const llvm::Value *value) {
-  const auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
-      value->stripPointerCasts());
-  return global != nullptr && global->hasMetadata("notdec.register");
+  return nativeRegisterGlobalFromPointer(value) != nullptr;
 }
 
 bool isFlagRegisterGlobal(const llvm::Value *value) {
-  const auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
-      value->stripPointerCasts());
+  const llvm::GlobalVariable *global = nativeRegisterGlobalFromPointer(value);
   if (global == nullptr) {
     return false;
   }
-  for (llvm::StringRef name : FlagRegisterNames) {
-    if (global->getName() == name) {
+  const std::string name = nativeRegisterName(*global);
+  for (llvm::StringRef flagName : FlagRegisterNames) {
+    if (llvm::StringRef(name) == flagName) {
       return true;
     }
   }

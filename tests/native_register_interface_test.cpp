@@ -18946,6 +18946,548 @@ bool testNativeRegisterGlobalHelpers() {
   return ok;
 }
 
+// 正例（复刻 FUN_48d250 / FUN_b2270）：入口块先向本地 native 帧写
+// callee-saved，再读 [RSP.entry+8]；后续块有跨槽更宽的 store 覆写同一槽。
+// 入口块首个屏障之前的只读 load 必须替换为 stack+8 入口形参，后置 DAE 不得
+// 因此删除形参；跨槽 store 保持不动。
+bool testUnsafeStackSlotEntryLoadBeforeBarrierReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-entry-load", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unsafe_entry_stack_field_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+
+  llvm::Function *tailTarget = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "unsafe_entry_stack_tail_target", module);
+  llvm::IRBuilder<> tailBuilder(
+      llvm::BasicBlock::Create(context, "entry", tailTarget));
+  tailBuilder.CreateRetVoid();
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unsafe_entry_stack_target",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  llvm::StoreInst *disjointStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *savedSlot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 16),
+        "callee.saved.slot");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL),
+                        savedSlot);
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack24Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 24),
+                          "stack24.address"),
+        ptrType, "stack24.ptr");
+    disjointStore = builder.CreateStore(
+        llvm::ConstantInt::get(i32Type, 0x55667788), stack24Pointer);
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    entryLoad = builder.CreateLoad(i32Type, stack8Pointer, "stack8.load");
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    llvm::Value *widened =
+        nextBuilder.CreateZExt(entryLoad, i64Type, "stack8.widened");
+    widerStore = nextBuilder.CreateStore(widened, stack8Pointer);
+    llvm::Value *entryRdi =
+        loadRegister(nextBuilder, rdi, "RDI", "RDI.entry");
+    llvm::Value *fieldPointer = nextBuilder.CreateIntToPtr(
+        nextBuilder.CreateAdd(entryRdi, llvm::ConstantInt::get(i64Type, 68),
+                              "rdi.field.address"),
+        ptrType, "rdi.field.ptr");
+    llvm::Value *field =
+        nextBuilder.CreateLoad(i32Type, fieldPointer, "rdi.field.load");
+    nextBuilder.CreateStore(field, sink);
+    llvm::CallInst *tail = nextBuilder.CreateCall(tailTarget);
+    tail->setTailCall(true);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "unsafe_entry_stack_wrapper", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapper));
+    llvm::AllocaInst *callerFrame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {callerFrame});
+    llvm::Value *outgoingSlot = builder.CreateInBoundsGEP(
+        i8Type, callerFrame, llvm::ConstantInt::get(i64Type, 0),
+        "outgoing.stack8.slot");
+    builder.CreateStore(llvm::ConstantInt::get(i32Type, 42), outgoingSlot);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1000),
+                  "RDI");
+    builder.CreateCall(target);
+    builder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  llvm::WeakTrackingVH disjointStoreHandle(disjointStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "unsafe entry stack load test left boundary nodes");
+  target = module.getFunction("unsafe_entry_stack_target");
+  ok &= expect(target != nullptr,
+               "unsafe entry stack target function is missing");
+  const llvm::Argument *stackArg = nullptr;
+  if (target != nullptr) {
+    for (const llvm::Argument &argument : target->args()) {
+      if (argument.getName() == "stack+8.arg") {
+        stackArg = &argument;
+        break;
+      }
+    }
+    ok &= expect(stackArg != nullptr &&
+                     stackArg->getType() == i32Type,
+                 "unsafe entry stack target lost i32 stack+8.arg");
+    ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle) ==
+                     nullptr,
+                 "entry block pre-barrier stack load was not replaced by the "
+                 "incoming stack parameter");
+    if (stackArg != nullptr) {
+      ok &= expect(!stackArg->use_empty(),
+                   "incoming stack+8 parameter became unused after replacement");
+    }
+  }
+  llvm::StoreInst *retainedStore =
+      llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle);
+  ok &= expect(retainedStore != nullptr &&
+                   retainedStore->getValueOperand()->getType() == i64Type,
+               "wider cross-slot stack store was not preserved");
+  if (retainedStore != nullptr) {
+    auto *widened =
+        llvm::dyn_cast<llvm::ZExtInst>(retainedStore->getValueOperand());
+    ok &= expect(widened != nullptr && widened->getOperand(0) == stackArg,
+                 "wider cross-slot stack store does not consume the incoming "
+                 "stack+8 parameter data chain");
+  }
+  llvm::StoreInst *retainedDisjointStore =
+      llvm::dyn_cast_or_null<llvm::StoreInst>(disjointStoreHandle);
+  ok &= expect(retainedDisjointStore != nullptr &&
+                   retainedDisjointStore->getValueOperand()->getType() ==
+                       i32Type,
+               "disjoint EntrySP+24 store was not safely skipped and preserved");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unsafe entry stack load test");
+}
+
+// 负例 1（入口块屏障之后不替换）：入口块先执行未知 RAM 写，之后的
+// [RSP.entry+8] load 位于首个内存屏障之后；后续块仍有跨槽更宽 store，
+// 该 load 不得被替换。
+bool testUnsafeStackSlotLoadAfterEntryBarrierNotReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-entry-barrier", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "entry_barrier_stack_sink");
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "entry_barrier_stack_target", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *entryRdi = loadRegister(builder, rdi, "RDI", "RDI.entry");
+    llvm::Value *ramPointer =
+        builder.CreateIntToPtr(entryRdi, ptrType, "barrier.ram.ptr");
+    llvm::Value *storedValue = builder.CreateAdd(
+        entryRdi, llvm::ConstantInt::get(i64Type, 1), "barrier.ram.value");
+    builder.CreateStore(storedValue, ramPointer);
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    entryLoad = builder.CreateLoad(i32Type, stack8Pointer, "stack8.load");
+    builder.CreateStore(entryLoad, sink);
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    widerStore = nextBuilder.CreateStore(storedValue, stack8Pointer);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  auto *retainedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle);
+  ok &= expect(retainedLoad != nullptr && retainedLoad->getType() == i32Type,
+               "stack load after an entry-block barrier was wrongly replaced");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle) !=
+                   nullptr,
+               "wider cross-slot store was dropped in entry barrier test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after entry barrier stack load test");
+}
+
+// 负例 2（入口块内同槽提前覆写不替换）：入口块先以同槽宽 i32 store 覆写
+// [RSP.entry+8]，随后再 load i32；后续块中用更宽 i64 store 触发 unsafe
+// 分支，入口块内的同槽写必须作为 firstBarrier 拦住其后的 load。
+bool testUnsafeStackSlotLoadAfterSameBlockOverwriteNotReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-same-block-overwrite", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "same_block_stack_sink");
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "same_block_stack_target", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *overwritingStore = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    llvm::Value *entryRdi = loadRegister(builder, rdi, "RDI", "RDI.entry");
+    llvm::Value *storedValue = builder.CreateTrunc(
+        entryRdi, i32Type, "overwrite.value");
+    overwritingStore = builder.CreateStore(storedValue, stack8Pointer);
+    // 用独立指针表达式读取同一 [RSP.entry+8] 槽，避免后置 InstCombine 把
+    // 同宽 store->load 前向掉，确保断言观察的是接口重建是否替换了该 load。
+    llvm::Value *stack8LoadPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.load.address"),
+        ptrType, "stack8.load.ptr");
+    entryLoad =
+        builder.CreateLoad(i32Type, stack8LoadPointer, "stack8.load");
+    builder.CreateStore(entryLoad, sink);
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    llvm::Value *widened =
+        nextBuilder.CreateZExt(entryLoad, i64Type, "stack8.widened");
+    widerStore = nextBuilder.CreateStore(widened, stack8Pointer);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH overwritingStoreHandle(overwritingStore);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  auto *retainedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle);
+  ok &= expect(retainedLoad != nullptr && retainedLoad->getType() == i32Type,
+               "stack load after an earlier same-slot entry store was wrongly "
+               "replaced");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                   overwritingStoreHandle) != nullptr,
+               "overwriting entry stack store was dropped");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle) !=
+                   nullptr,
+               "wider cross-slot store was dropped in same-block overwrite "
+               "test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after same-block overwrite test");
+}
+
+// 负例 3a（入口块先写 notdec_stack.shadow 不替换）：shadow alloca 代表
+// 入口栈侧别名区域，绝不能当作与入口栈形参不相交的本地局部对象；写
+// shadow 后再 load [RSP.entry+8] 必须被 firstBarrier 拦住。
+bool testUnsafeStackSlotLoadAfterShadowStoreNotReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-shadow-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "shadow_store_stack_sink");
+  auto *shadowEscape = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "shadow_store_stack_escape");
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "shadow_store_stack_target", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *shadowStore = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *shadow = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.shadow");
+    shadow->setAlignment(llvm::Align(8));
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    shadowStore = builder.CreateStore(
+        llvm::ConstantInt::get(i32Type, 0x11223344), shadow);
+    entryLoad = builder.CreateLoad(i32Type, stack8Pointer, "stack8.load");
+    builder.CreateStore(entryLoad, sink);
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    nextBuilder.CreateStore(shadow, shadowEscape);
+    llvm::Value *widened =
+        nextBuilder.CreateZExt(entryLoad, i64Type, "stack8.widened");
+    widerStore = nextBuilder.CreateStore(widened, stack8Pointer);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH shadowStoreHandle(shadowStore);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  auto *retainedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle);
+  ok &= expect(retainedLoad != nullptr && retainedLoad->getType() == i32Type,
+               "stack load after an entry shadow-alloca store was wrongly "
+               "replaced");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(shadowStoreHandle) !=
+                   nullptr,
+               "entry notdec_stack.shadow store was dropped");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle) !=
+                   nullptr,
+               "wider cross-slot store was dropped in shadow store test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after entry shadow store test");
+}
+
+// 负例 3b（入口块先写越界 notdec_stack.native 偏移不替换）：对本地 native
+// 帧 alloca 的越界 store 不属于可安全跳过的本地对象写，必须作为屏障。
+bool testUnsafeStackSlotLoadAfterOutOfBoundsNativeStoreNotReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-oob-native-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "oob_native_store_stack_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "oob_native_store_stack_target", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *oobSlot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 64),
+        "oob.native.slot");
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), oobSlot);
+    entryLoad = builder.CreateLoad(i32Type, stack8Pointer, "stack8.load");
+    builder.CreateStore(entryLoad, sink);
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    llvm::Value *widened =
+        nextBuilder.CreateZExt(entryLoad, i64Type, "stack8.widened");
+    widerStore = nextBuilder.CreateStore(widened, stack8Pointer);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  auto *retainedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle);
+  ok &= expect(retainedLoad != nullptr && retainedLoad->getType() == i32Type,
+               "stack load after an out-of-bounds native frame store was "
+               "wrongly replaced");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle) !=
+                   nullptr,
+               "wider cross-slot store was dropped in out-of-bounds native "
+               "store test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after out-of-bounds native store "
+                   "test");
+}
+
+// 负例 4（入口块先调用 notdec.register.userop.* 不替换）：userop 不是已知
+// 无 RAM 写副作用的辅助调用，不能走 CallBase 白名单，必须作为 firstBarrier。
+bool testUnsafeStackSlotLoadAfterUserOpCallNotReplaced() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unsafe-stack-userop-barrier", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "userop_barrier_stack_sink");
+  llvm::FunctionCallee userOp = module.getOrInsertFunction(
+      "notdec.register.userop.mystery",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false));
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "userop_barrier_stack_target", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", target);
+  llvm::BasicBlock *next = llvm::BasicBlock::Create(context, "next", target);
+  llvm::LoadInst *entryLoad = nullptr;
+  llvm::StoreInst *widerStore = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(userOp, {});
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *stack8Pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType, "stack8.ptr");
+    entryLoad = builder.CreateLoad(i32Type, stack8Pointer, "stack8.load");
+    builder.CreateStore(entryLoad, sink);
+    builder.CreateBr(next);
+
+    llvm::IRBuilder<> nextBuilder(next);
+    llvm::Value *widened =
+        nextBuilder.CreateZExt(entryLoad, i64Type, "stack8.widened");
+    widerStore = nextBuilder.CreateStore(widened, stack8Pointer);
+    nextBuilder.CreateRetVoid();
+  }
+
+  llvm::WeakTrackingVH entryLoadHandle(entryLoad);
+  llvm::WeakTrackingVH widerStoreHandle(widerStore);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  auto *retainedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(entryLoadHandle);
+  ok &= expect(retainedLoad != nullptr && retainedLoad->getType() == i32Type,
+               "stack load after an entry userop call was wrongly replaced");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(widerStoreHandle) !=
+                   nullptr,
+               "wider cross-slot store was dropped in userop barrier test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after userop barrier stack load "
+                   "test");
+}
+
 } // namespace
 
 int main() {
@@ -19128,5 +19670,11 @@ int main() {
   ok &= testTailStoreLocalReloadSingleVsMultiAddressSpace();
   ok &= testValueExpressionGepIndexAddressSpace();
   ok &= testNativeRegisterGlobalHelpers();
+  ok &= testUnsafeStackSlotEntryLoadBeforeBarrierReplaced();
+  ok &= testUnsafeStackSlotLoadAfterEntryBarrierNotReplaced();
+  ok &= testUnsafeStackSlotLoadAfterSameBlockOverwriteNotReplaced();
+  ok &= testUnsafeStackSlotLoadAfterShadowStoreNotReplaced();
+  ok &= testUnsafeStackSlotLoadAfterOutOfBoundsNativeStoreNotReplaced();
+  ok &= testUnsafeStackSlotLoadAfterUserOpCallNotReplaced();
   return ok ? 0 : 1;
 }

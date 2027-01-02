@@ -1558,7 +1558,11 @@ void InterfaceRewriter::rewriteStackParamLoads(llvm::Function &function,
         address->Offset < 0) {
       continue;
     }
-    uint64_t size = layout.getTypeStoreSize(type).getFixedValue();
+    llvm::TypeSize storeSize = layout.getTypeStoreSize(type);
+    if (storeSize.isScalable()) {
+      continue;
+    }
+    uint64_t size = storeSize.getFixedValue();
     if (size == 0) {
       continue;
     }
@@ -1631,7 +1635,11 @@ void InterfaceRewriter::rewriteStackParamLoads(llvm::Function &function,
         if (type == nullptr || !type->isSized()) {
           continue;
         }
-        slotSize = layout.getTypeStoreSize(type).getFixedValue();
+        llvm::TypeSize slotTypeSize = layout.getTypeStoreSize(type);
+        if (slotTypeSize.isScalable()) {
+          continue;
+        }
+        slotSize = slotTypeSize.getFixedValue();
       }
       if (slotSize == 0) {
         continue;
@@ -1816,6 +1824,15 @@ void InterfaceRewriter::rewriteStackParamLoads(llvm::Function &function,
     return;
   }
 
+  llvm::DenseMap<unsigned, bool> onlyAddressSpaceCache;
+  auto onlyAddressSpace = [&](unsigned addressSpace) {
+    auto [it, inserted] =
+        onlyAddressSpaceCache.try_emplace(addressSpace, false);
+    if (inserted) {
+      it->second = functionUsesOnlyAddressSpace(function, addressSpace);
+    }
+    return it->second;
+  };
   unsigned paramIndex = 0;
   for (const NativeSignatureSlot &slot : shape.Params) {
     llvm::Argument *argument =
@@ -1835,7 +1852,11 @@ void InterfaceRewriter::rewriteStackParamLoads(llvm::Function &function,
       if (type == nullptr || !type->isSized()) {
         continue;
       }
-      slotSize = layout.getTypeStoreSize(type).getFixedValue();
+      llvm::TypeSize slotTypeSize = layout.getTypeStoreSize(type);
+      if (slotTypeSize.isScalable()) {
+        continue;
+      }
+      slotSize = slotTypeSize.getFixedValue();
     }
     if (slotSize == 0) {
       continue;
@@ -1867,11 +1888,205 @@ void InterfaceRewriter::rewriteStackParamLoads(llvm::Function &function,
         mutated = true;
       }
     }
-    if (unsafe || contained.empty()) {
+    if (contained.empty()) {
       continue;
     }
     std::string slotName =
         slot.AbiName.empty() ? "stack.local" : slot.AbiName;
+    if (unsafe) {
+      llvm::BasicBlock &entryBlock = function.getEntryBlock();
+      if (llvm::pred_empty(&entryBlock)) {
+        auto storeTargetsLocalAlloca = [&](llvm::StoreInst &store) {
+          llvm::Type *valueType = store.getValueOperand()->getType();
+          if (valueType == nullptr || !valueType->isSized()) {
+            return false;
+          }
+          llvm::TypeSize storeTypeSize = layout.getTypeStoreSize(valueType);
+          if (storeTypeSize.isScalable() ||
+              storeTypeSize.getFixedValue() == 0) {
+            return false;
+          }
+          uint64_t storeSize = storeTypeSize.getFixedValue();
+          llvm::Value *pointer = store.getPointerOperand();
+          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> frameSlot =
+                  resolveNativeFrameConstantOffset(pointer, layout,
+                                                   /*includeAligned=*/true,
+                                                   /*includeShadow=*/false)) {
+            if (frameSlot->second < 0) {
+              return false;
+            }
+            llvm::AllocaInst *frame = frameSlot->first;
+            if (frame == nullptr || frame->getFunction() != &function ||
+                store.getPointerAddressSpace() != frame->getAddressSpace() ||
+                !(onlyAddressSpace(frame->getAddressSpace()) ||
+                  valueExpressionStaysInAddressSpace(
+                      pointer, frame->getAddressSpace()))) {
+              return false;
+            }
+            std::optional<llvm::TypeSize> frameSize =
+                frame->getAllocationSize(layout);
+            if (!frameSize || !frameSize->isFixed()) {
+              return false;
+            }
+            uint64_t slotBegin = static_cast<uint64_t>(frameSlot->second);
+            uint64_t slotEnd = 0;
+            if (__builtin_add_overflow(slotBegin, storeSize, &slotEnd)) {
+              return false;
+            }
+            if (slotEnd > frameSize->getFixedValue()) {
+              return false;
+            }
+            return true;
+          }
+          auto *alloca =
+              llvm::dyn_cast<llvm::AllocaInst>(pointer->stripPointerCasts());
+          if (alloca == nullptr || alloca->getFunction() != &function ||
+              alloca->getName().starts_with("notdec_stack.shadow")) {
+            return false;
+          }
+          if (store.getPointerAddressSpace() != alloca->getAddressSpace() ||
+              !(onlyAddressSpace(alloca->getAddressSpace()) ||
+                valueExpressionStaysInAddressSpace(
+                    pointer, alloca->getAddressSpace()))) {
+            return false;
+          }
+          std::optional<llvm::TypeSize> allocSize =
+              alloca->getAllocationSize(layout);
+          if (!allocSize || !allocSize->isFixed() ||
+              storeSize > allocSize->getFixedValue()) {
+            return false;
+          }
+          return true;
+        };
+        bool hasSlotLoadInEntry = false;
+        bool slotLoadAddressSpacesUniform = true;
+        unsigned slotLoadAddressSpace = 0;
+        for (size_t index : contained) {
+          const StackSlotAccess &access = accesses[index];
+          if (access.IsStore || access.Inst == nullptr ||
+              access.Inst->getParent() != &entryBlock) {
+            continue;
+          }
+          auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Inst);
+          if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+            continue;
+          }
+          if (!hasSlotLoadInEntry) {
+            hasSlotLoadInEntry = true;
+            slotLoadAddressSpace = load->getPointerAddressSpace();
+          } else if (slotLoadAddressSpace !=
+                     load->getPointerAddressSpace()) {
+            slotLoadAddressSpacesUniform = false;
+          }
+        }
+        llvm::Instruction *firstBarrier = nullptr;
+        for (llvm::Instruction &inst : entryBlock) {
+          if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+              llvm::isa<llvm::AtomicCmpXchgInst>(&inst) ||
+              llvm::isa<llvm::FenceInst>(&inst)) {
+            firstBarrier = &inst;
+            break;
+          }
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (parseNativeRegisterBoundary(*call).has_value() ||
+                parseNativeRegisterPartialRead(*call).has_value() ||
+                parseNativeRegisterPartialWrite(*call).has_value() ||
+                parseNativeCallsiteSp(*call).has_value() ||
+                isNativeFrameKeepCall(*call) ||
+                llvm::isa<llvm::DbgInfoIntrinsic>(&inst)) {
+              continue;
+            }
+            firstBarrier = &inst;
+            break;
+          }
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+            if (store->isVolatile() || store->isAtomic()) {
+              firstBarrier = store;
+              break;
+            }
+            if (nativeRegisterGlobalFromPointer(
+                    store->getPointerOperand()) != nullptr) {
+              continue;
+            }
+            if (storeTargetsLocalAlloca(*store)) {
+              continue;
+            }
+            bool storeAddressSpaceAllowed =
+                store->getPointerAddressSpace() == 0 ||
+                (hasSlotLoadInEntry && slotLoadAddressSpacesUniform &&
+                 store->getPointerAddressSpace() == slotLoadAddressSpace);
+            bool provenDisjointEntryStackStore = false;
+            if (storeAddressSpaceAllowed &&
+                (onlyAddressSpace(store->getPointerAddressSpace()) ||
+                 valueExpressionStaysInAddressSpace(
+                     store->getPointerOperand(),
+                     store->getPointerAddressSpace()))) {
+              std::optional<NativeStackAddress> address =
+                  analysis->addressForPointer(store->getPointerOperand());
+              if (address &&
+                  address->Kind ==
+                      NativeStackAddressKind::EntryStackPointer &&
+                  address->Offset >= 0 &&
+                  slot.StackOffset <=
+                      static_cast<uint64_t>(
+                          std::numeric_limits<int64_t>::max())) {
+                llvm::Type *valueType = store->getValueOperand()->getType();
+                if (valueType != nullptr && valueType->isSized()) {
+                  llvm::TypeSize storeSize =
+                      layout.getTypeStoreSize(valueType);
+                  if (!storeSize.isScalable() &&
+                      storeSize.getFixedValue() > 0 &&
+                      storeSize.getFixedValue() <=
+                          static_cast<uint64_t>(
+                              std::numeric_limits<int64_t>::max()) &&
+                      !nativeByteRangesOverlap(
+                          address->Offset, storeSize.getFixedValue(),
+                          static_cast<int64_t>(slot.StackOffset), slotSize)) {
+                    provenDisjointEntryStackStore = true;
+                  }
+                }
+              }
+            }
+            if (provenDisjointEntryStackStore) {
+              continue;
+            }
+            firstBarrier = store;
+            break;
+          }
+          if (inst.mayWriteToMemory()) {
+            firstBarrier = &inst;
+            break;
+          }
+        }
+        for (size_t index : contained) {
+          StackSlotAccess &access = accesses[index];
+          if (access.IsStore || access.Inst == nullptr ||
+              access.Inst->getParent() == nullptr) {
+            continue;
+          }
+          auto *load = llvm::cast<llvm::LoadInst>(access.Inst);
+          if (load->getParent() != &entryBlock || load->isVolatile() ||
+              load->isAtomic()) {
+            continue;
+          }
+          if (firstBarrier != nullptr &&
+              !load->comesBefore(firstBarrier)) {
+            continue;
+          }
+          llvm::IRBuilder<> builder(load);
+          llvm::Value *value = extractStackSlotValue(
+              builder, argument, access.Offset - slot.StackOffset,
+              load->getType(), slotName + ".load");
+          if (value == nullptr) {
+            continue;
+          }
+          load->replaceAllUsesWith(value);
+          load->eraseFromParent();
+          access.Inst = nullptr;
+        }
+      }
+      continue;
+    }
     if (!mutated) {
       for (size_t index : contained) {
         StackSlotAccess &access = accesses[index];
