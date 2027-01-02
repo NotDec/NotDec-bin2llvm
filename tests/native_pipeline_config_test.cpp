@@ -1,6 +1,13 @@
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
+#include "notdec-bin2llvm/core/NativePipeline.h"
+#include "notdec-bin2llvm/abi/NativeAbi.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -55,6 +62,49 @@ std::string printConfig(const NativeConfig &Config) {
 
 bool contains(const std::string &Text, const std::string &Needle) {
   return Text.find(Needle) != std::string::npos;
+}
+
+llvm::GlobalVariable *addTestRegisterGlobal(llvm::Module &Module,
+                                            llvm::StringRef Name) {
+  llvm::LLVMContext &Context = Module.getContext();
+  auto *Global = new llvm::GlobalVariable(
+      Module, llvm::Type::getInt64Ty(Context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, Name);
+  llvm::Metadata *Fields[] = {
+      llvm::MDString::get(Context, "space=register"),
+      llvm::MDString::get(Context, "offset=0"),
+      llvm::MDString::get(Context, "size=8"),
+      llvm::MDString::get(Context, "name=" + Name.str()),
+  };
+  Global->setMetadata("notdec.register", llvm::MDNode::get(Context, Fields));
+  return Global;
+}
+
+void attachTestAbiRaxOutput(llvm::Module &Module) {
+  NativeAbiSpec Abi;
+  Abi.PrototypeName = "pipeline_config_test";
+  Abi.StackPointerRegister = "RSP";
+  Abi.StackPointerSpace = "register";
+  for (const char *Name : {"RDI"}) {
+    NativeAbiParamEntry Input;
+    Input.MinSize = 1;
+    Input.MaxSize = 8;
+    Input.Storage.Kind = NativeAbiStorageKind::Register;
+    Input.Storage.Name = Name;
+    Abi.Inputs.push_back(Input);
+  }
+  NativeAbiParamEntry Output;
+  Output.MinSize = 1;
+  Output.MaxSize = 8;
+  Output.Storage.Kind = NativeAbiStorageKind::Register;
+  Output.Storage.Name = "RAX";
+  Abi.Outputs.push_back(Output);
+  NativeAbiEffect Killed;
+  Killed.Kind = NativeAbiEffectKind::KilledByCall;
+  Killed.Storage.Kind = NativeAbiStorageKind::Register;
+  Killed.Storage.Name = "RAX";
+  Abi.Effects.push_back(Killed);
+  attachNativeAbiMetadata(Module, Abi);
 }
 
 std::string sha256File(const std::string &Path) {
@@ -1382,6 +1432,245 @@ bool testExternalPrototypesValueErrors(const std::string &Dir) {
   return Ok;
 }
 
+bool testPreservesHints(const std::string &Dir) {
+  bool Ok = true;
+  std::string Path = Dir + "/preserves.json";
+  std::string Error;
+  std::string Text = R"({
+    "schema_version": 1,
+    "pipeline": [],
+    "functions": [
+      {"name": "notdec_native_foo",
+       "signature": {"params": ["RDI"], "returns": ["RAX"]},
+       "preserves": ["R10", {"register": "R11", "width": 32}]}
+    ],
+    "callsites": [
+      {"caller": "FUN_2", "callee": "FUN_3", "block": "bb",
+       "occurrence": 0,
+       "returns": ["RAX"],
+       "preserves": ["R10", {"register": "R11", "width": 32}]},
+      {"caller": "FUN_4", "callee": "FUN_5", "block": "bb",
+       "occurrence": 0,
+       "preserves": ["R10"]}
+    ]
+  })";
+  auto Config = parseText(Text, Path, Error);
+  if (!expect(Config.has_value(), "preserves config parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config->Callsites.size() == 2, "preserves callsites parsed");
+  if (Config->Callsites.size() == 2) {
+    const auto &Preserves = Config->Callsites[0].Preserves;
+    Ok &= expect(Preserves.has_value() && Preserves->size() == 2 &&
+                     (*Preserves)[0].Register == "R10" &&
+                     (*Preserves)[0].Width == 0 &&
+                     (*Preserves)[1].Register == "R11" &&
+                     (*Preserves)[1].Width == 32,
+                 "callsite preserves string/object forms parsed");
+    Ok &= expect(Config->Callsites[1].Preserves.has_value() &&
+                     Config->Callsites[1].Preserves->size() == 1,
+                 "callsite preserves without returns parsed");
+  }
+  Ok &= expect(Config->Functions.size() == 1 &&
+                   Config->Functions[0].Preserves.has_value() &&
+                   Config->Functions[0].Preserves->size() == 2 &&
+                   (*Config->Functions[0].Preserves)[0].Register == "R10" &&
+                   (*Config->Functions[0].Preserves)[1].Width == 32,
+               "function-level preserves parsed");
+  std::string Printed = printConfig(*Config);
+  Ok &= expect(contains(Printed, "\"preserves\""),
+               "printed config contains preserves");
+  auto Reparsed = parseText(Printed, Path, Error);
+  if (!expect(Reparsed.has_value(),
+              "printed preserves config re-parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(printConfig(*Reparsed) == Printed,
+               "preserves print/parse/print is stable");
+  Ok &= expect(Reparsed->Callsites.size() == 2 &&
+                   Reparsed->Callsites[0].Preserves.has_value() &&
+                   Reparsed->Callsites[0].Preserves->size() == 2 &&
+                   (*Reparsed->Callsites[0].Preserves)[1].Width == 32 &&
+                   Reparsed->Functions.size() == 1 &&
+                   Reparsed->Functions[0].Preserves.has_value() &&
+                   Reparsed->Functions[0].Preserves->size() == 2,
+               "preserves survives roundtrip");
+
+  auto expectParseError = [&](const std::string &BadText,
+                              const std::string &Needle,
+                              const std::string &Label) {
+    Error.clear();
+    auto Parsed = parseText(BadText, Path, Error);
+    return expect(!Parsed.has_value() && contains(Error, Needle),
+                  Label + " (got: " + Error + ")");
+  };
+  Ok &= expectParseError(
+      R"({"schema_version": 1, "pipeline": [], "callsites": [
+          {"caller": "F", "callee": "G", "returns": ["RAX"],
+           "preserves": ["RAX"]}]})",
+      "callsites[0].preserves: conflicts with returns on register 'RAX'",
+      "callsite preserves/returns same register conflict rejected");
+  Ok &= expectParseError(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo",
+           "signature": {"returns": ["RAX"]},
+           "preserves": ["RAX"]}]})",
+      "functions[0].preserves: conflicts with returns on register 'RAX'",
+      "function preserves/signature return same register conflict rejected");
+  Ok &= expectParseError(
+      R"({"schema_version": 1, "pipeline": [], "callsites": [
+          {"caller": "F", "callee": "G", "returns": ["z0"],
+           "preserves": ["q0"]}]})",
+      "callsites[0].preserves: conflicts with returns on register 'q0'",
+      "AArch64 q0/z0 family conflict rejected");
+  for (const char *BadRegister : {"RSP", "FS_OFFSET", "ZF", "af",
+                                  "tpidr_el0", "spl"}) {
+    std::string CallText =
+        R"({"schema_version": 1, "pipeline": [], "callsites": [
+            {"caller": "F", "callee": "G", "preserves": [")" +
+        std::string(BadRegister) + R"("]}]})";
+    Ok &= expectParseError(
+        CallText, "forbidden register",
+        std::string("callsite preserves forbidden register ") + BadRegister);
+    std::string FunctionText =
+        R"({"schema_version": 1, "pipeline": [], "functions": [
+            {"name": "notdec_native_foo", "preserves": [")" +
+        std::string(BadRegister) + R"("]}]})";
+    Ok &= expectParseError(
+        FunctionText, "forbidden register",
+        std::string("function preserves forbidden register ") + BadRegister);
+  }
+
+  // 已定义内部函数禁止声明级 preserves：applyFunctionClaims fail-closed。
+  llvm::LLVMContext Context;
+  llvm::Module Module("preserves-defined-internal", Context);
+  llvm::Function *Defined = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "notdec_native_foo", Module);
+  llvm::BasicBlock *Entry =
+      llvm::BasicBlock::Create(Context, "entry", Defined);
+  llvm::ReturnInst::Create(Context, Entry);
+  auto DefinedConfig = parseText(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"name": "notdec_native_foo", "preserves": ["R10"]}]})",
+      Path, Error);
+  if (!expect(DefinedConfig.has_value(),
+              "defined internal preserves config parses: " + Error)) {
+    return false;
+  }
+  NativePipelineContext Pipeline{Module, *DefinedConfig};
+  bool Ran = runNativePipeline(Pipeline, Error);
+  Ok &= expect(!Ran && contains(Error, "only supported on declarations"),
+               "defined internal function preserves rejected (got: " + Error +
+                   ")");
+  return Ok;
+}
+
+bool testPreservesPipelineConflictValidation(const std::string &Dir) {
+  bool Ok = true;
+  auto runCase = [&](const std::string &Text, const std::string &Needle,
+                     const std::string &Label) {
+    llvm::LLVMContext Context;
+    llvm::Module Module("preserves-pipeline-conflict", Context);
+    for (const char *Name : {"RAX", "R10", "RDI", "RSP", "RBX", "RBP"}) {
+      (void)addTestRegisterGlobal(Module, Name);
+    }
+    attachTestAbiRaxOutput(Module);
+    (void)llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {}, false),
+        llvm::GlobalValue::ExternalLinkage, "ext_target", Module);
+    std::string LocalError;
+    auto Config = parseText(Text, Dir + "/conflict.json", LocalError);
+    if (!expect(Config.has_value(), Label + " config parses: " + LocalError)) {
+      return false;
+    }
+    NativePipelineContext Pipeline{Module, *Config};
+    bool Ran = runNativePipeline(Pipeline, LocalError);
+    return expect(!Ran && contains(LocalError, Needle),
+                  Label + " (got: " + LocalError + ")");
+  };
+
+  Ok &= runCase(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"}, "signature": {"returns": ["RAX"]}},
+          {"select": {"name": "ext_target"}, "preserves": ["RAX"]}]})",
+      "functions[1].preserves: conflicts with returns on register 'RAX'",
+      "signature then preserves across functions[] entries rejected");
+  Ok &= runCase(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"}, "preserves": ["RAX"]},
+          {"select": {"name": "ext_target"}, "signature": {"returns": ["RAX"]}}]})",
+      "functions[1].signature: conflicts with returns on register 'RAX'",
+      "preserves then signature across functions[] entries rejected");
+  Ok &= runCase(
+      R"({"schema_version": 1, "pipeline": [],
+          "external_prototypes": {"ext_target": {"return": "i64"}},
+          "functions": [
+            {"select": {"name": "ext_target"}, "preserves": ["RAX"]}]})",
+      "functions[0].preserves: conflicts with returns on register 'RAX'",
+      "functions[].preserves conflicts with TypedReturn rejected");
+  Ok &= runCase(
+      R"({"schema_version": 1, "pipeline": [], "functions": [
+          {"select": {"name": "ext_target"}, "signature": {"returns": ["RAX"]}}],
+          "callsites": [
+            {"caller": "caller_fn", "callee": "ext_target", "block": "entry",
+             "occurrence": 0, "preserves": ["RAX"]}]})",
+      "callsites[0].preserves: conflicts with returns on register 'RAX'",
+      "callsite preserves conflicts with callee signature returns rejected");
+  Ok &= runCase(
+      R"({"schema_version": 1, "pipeline": [],
+          "external_prototypes": {
+            "ext_target": {"returns": [{"register": "RAX", "width": 64}]}},
+          "callsites": [
+            {"caller": "caller_fn", "callee": "ext_target", "block": "entry",
+             "occurrence": 0, "preserves": ["RAX"]}]})",
+      "callsites[0].preserves: conflicts with returns on register 'RAX'",
+      "callsite preserves conflicts with callee prototype returns rejected");
+  return Ok;
+}
+
+bool testStageExternalPrototypesPreservesConflict(const std::string &Dir) {
+  bool Ok = true;
+  const std::string PrototypePath = Dir + "/stage-conflict-protos.json";
+  writeFile(PrototypePath, "{\"foo\": {\"return\": \"i64\"}}\n");
+  for (const char *StageName : {"local-register-ssa",
+                                "register-demand-analysis",
+                                "register-interface-rewrite"}) {
+    llvm::LLVMContext Context;
+    llvm::Module Module("stage-prototypes-preserves-conflict", Context);
+    for (const char *Name : {"RAX", "R10", "RDI", "RSP", "RBX", "RBP"}) {
+      (void)addTestRegisterGlobal(Module, Name);
+    }
+    attachTestAbiRaxOutput(Module);
+    (void)llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {}, false),
+        llvm::GlobalValue::ExternalLinkage, "foo", Module);
+    std::string ConfigText =
+        std::string("{\"schema_version\": 1, \"pipeline\": [{\"stage\": \"") +
+        StageName +
+        "\", \"options\": {\"external_prototypes\": "
+        "\"stage-conflict-protos.json\"}}], \"functions\": [{\"select\": "
+        "{\"name\": \"foo\"}, \"preserves\": [\"RAX\"]}]}";
+    std::string Error;
+    auto Config = parseText(ConfigText, Dir + "/stage-conflict.json", Error);
+    if (!expect(Config.has_value(),
+                std::string(StageName) + " stage config parses: " + Error)) {
+      Ok = false;
+      continue;
+    }
+    NativePipelineContext Pipeline{Module, *Config};
+    bool Ran = runNativePipeline(Pipeline, Error);
+    Ok &= expect(
+        !Ran && contains(Error,
+                         "functions[0].preserves: conflicts with returns on "
+                         "register 'RAX'"),
+        std::string(StageName) +
+            " stage prototype preserves conflict rejected (got: " + Error +
+            ")");
+  }
+  return Ok;
+}
+
 } // namespace
 
 int main() {
@@ -1403,6 +1692,9 @@ int main() {
   Ok &= testConfigMutationAtomicity(Dir);
   Ok &= testEmptyExternalPrototypesArray(Dir);
   Ok &= testExternalPrototypesValueErrors(Dir);
+  Ok &= testPreservesHints(Dir);
+  Ok &= testPreservesPipelineConflictValidation(Dir);
+  Ok &= testStageExternalPrototypesPreservesConflict(Dir);
   std::filesystem::remove_all(Dir);
   if (!Ok) {
     return EXIT_FAILURE;

@@ -418,7 +418,10 @@ DemandAnalyzer::DemandAnalyzer(llvm::Module &module, const NativeRegisterDemandO
   }
   if (missingExitOriginFacts) {
     populateLocalSsaExitOriginFacts(Module, Facts, Units, Abi, Prototypes,
-                                    Options.IgnoredRegisters);
+                                    Options.IgnoredRegisters,
+                                    Options.CallsiteHints,
+                                    &Options.FunctionPreserves,
+                                    &Options.PinnedSignatures);
   }
   // Phase 1 的未知外部固定前缀 / 间接调用逐点输入槽。外部 vararg 的
   // 初始观察条件必须和 Phase 3 的 appendVarArgTails 使用同一份 shape。
@@ -426,6 +429,7 @@ DemandAnalyzer::DemandAnalyzer(llvm::Module &module, const NativeRegisterDemandO
   IndirectCallInputs = readNativeIndirectInputMetadata(Module);
   index();
   collectIndirectCallReturnHints();
+  collectCallPreservesHints();
   indexFrameAccesses();
 }
 
@@ -1473,6 +1477,113 @@ DemandAnalyzer::indirectCallHintReturnMask(const llvm::CallBase *call,
     return llvm::APInt(width, 0);
   }
   return normalize(maskIt->second, width);
+}
+
+void DemandAnalyzer::collectCallPreservesHints() {
+  CallPreservesHints.clear();
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      const bool opaque =
+          callee != nullptr ? callee->isDeclaration() : !call->isInlineAsm();
+      if (!opaque) {
+        continue;
+      }
+      for (const auto &[global, unit] : Units) {
+        (void)unit;
+        auto widthIt = Widths.find(global);
+        if (widthIt == Widths.end() || widthIt->second == 0) {
+          continue;
+        }
+        llvm::APInt mask = resolveCallsitePreservedMask(
+            call, global, widthIt->second, Units, Abi,
+            Options.CallsiteHints, Options.FunctionPreserves, Module,
+            Prototypes, &Options.PinnedSignatures);
+        if (!mask.isZero()) {
+          CallPreservesHints[call][global] = std::move(mask);
+        }
+      }
+    }
+  }
+}
+
+llvm::APInt DemandAnalyzer::callPreservedMask(
+    const llvm::CallBase *call, llvm::GlobalVariable *global,
+    unsigned width) const {
+  if (width == 0) {
+    return llvm::APInt();
+  }
+  llvm::APInt zero(width, 0);
+  if (call == nullptr || global == nullptr) {
+    return zero;
+  }
+  auto callIt = CallPreservesHints.find(call);
+  if (callIt == CallPreservesHints.end()) {
+    return zero;
+  }
+  auto maskIt = callIt->second.find(global);
+  if (maskIt == callIt->second.end()) {
+    return zero;
+  }
+  return normalize(maskIt->second, width);
+}
+
+llvm::APInt DemandAnalyzer::explicitCallReturnMask(
+    const llvm::CallBase *call, llvm::GlobalVariable *global,
+    unsigned width) const {
+  if (width == 0) {
+    return llvm::APInt();
+  }
+  llvm::APInt mask(width, 0);
+  if (call == nullptr || global == nullptr) {
+    return mask;
+  }
+  auto addSpecs = [&](llvm::ArrayRef<NativeRegisterSlotSpec> specs) {
+    for (const NativeRegisterSlotSpec &spec : specs) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot || slot->Unit == nullptr ||
+          slot->Unit->Global != global) {
+        continue;
+      }
+      mask |= rangeMask(width, slot->OffsetBits, slot->SizeBits);
+    }
+  };
+  if (!Options.CallsiteHints.empty()) {
+    if (const NativeCallsiteHint *hint =
+            findCallsiteHint(*call, Options.CallsiteHints)) {
+      if (hint->Returns.has_value()) {
+        addSpecs(*hint->Returns);
+      }
+    }
+  }
+  if (std::optional<std::vector<NativeRegisterSlotSpec>> metadataReturns =
+          readCallsiteIndirectReturnHintMetadata(*call)) {
+    addSpecs(*metadataReturns);
+  }
+  llvm::Function *callee = call->getCalledFunction();
+  if (callee != nullptr) {
+    auto pinIt = Options.PinnedSignatures.find(callee->getName().str());
+    if (pinIt != Options.PinnedSignatures.end()) {
+      addSpecs(pinIt->second.Returns);
+    }
+    if (Prototypes != nullptr) {
+      if (const NativeExternalPrototype *prototype =
+              lookupNativeExternalPrototype(*Prototypes,
+                                            callee->getName())) {
+        mask |= explicitPrototypeReturnMask(*prototype, global, width, Units,
+                                            Abi, Module);
+      }
+    }
+  }
+  return mask;
 }
 
 void DemandAnalyzer::initializeObservations() {
@@ -2948,6 +3059,21 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
     return;
   }
   // 外部 / 间接 / 缺事实：ABI 输出位由调用返回值承载，其余落边界读。
+  llvm::APInt preservedMask =
+      callPreservedMask(owner, info.Global, width) & nodeMask;
+  if (owner != nullptr) {
+    preservedMask &=
+        ~explicitCallReturnMask(owner, info.Global, width);
+  }
+  if (!preservedMask.isZero()) {
+    llvm::APInt throughBits = wanted & preservedMask;
+    if (!throughBits.isZero()) {
+      enqueue(info.Value,
+              throughBits.lshr(info.BitOffset).zextOrTrunc(info.BitWidth),
+              hard);
+    }
+  }
+  llvm::APInt remaining = wanted & ~preservedMask;
   llvm::APInt outputMask = abiOutputMask(info.Global) & nodeMask;
   if (callee == nullptr && owner != nullptr) {
     if (std::optional<llvm::APInt> hintMask =
@@ -2957,7 +3083,7 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
       outputMask &= *hintMask;
     }
   }
-  llvm::APInt outBits = wanted & outputMask;
+  llvm::APInt outBits = remaining & outputMask;
   if (!outBits.isZero()) {
     llvm::APInt &functionReturn = ExternalReturn[caller][info.Global];
     if (functionReturn.getBitWidth() != width) {
@@ -2974,7 +3100,7 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
       callsiteReturn |= outBits;
     }
   }
-  llvm::APInt rest = wanted & ~outputMask;
+  llvm::APInt rest = remaining & ~outputMask;
   if (!rest.isZero()) {
     BoundaryRead[caller][info.Global] |= rest;
   }

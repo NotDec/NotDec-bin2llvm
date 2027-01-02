@@ -91,6 +91,10 @@ struct LocalSsaEffectSummaryOptions {
   const std::set<llvm::Function *> *TargetFunctions = nullptr;
   bool IgnoreInternalVarArgCallIns = false;
   bool AbiInputsOnly = false;
+  std::vector<NativeCallsiteHint> CallsiteHints;
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
+  std::map<std::string, NativeSignaturePin> PinnedSignatures;
 };
 
 enum class NativeSignatureSlotKind {

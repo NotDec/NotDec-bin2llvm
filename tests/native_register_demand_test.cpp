@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <map>
+#include <set>
 #include <string>
 
 namespace {
@@ -12552,6 +12553,1213 @@ bool testRootFloatAbiReturnExplicitReturnSlotWidthOverTypedFloat() {
                    "module failed verifier after return slot width test");
 }
 
+bool moduleHasInstructionMetadataNamed(const llvm::Module &module,
+                                       llvm::StringRef name) {
+  for (const llvm::Function &function : module) {
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      if (inst.getMetadata(name) != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool preservesMetadataMentionsRegister(const llvm::Module &module,
+                                       llvm::StringRef reg) {
+  for (const llvm::Function &function : module) {
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      llvm::MDNode *node =
+          inst.getMetadata("notdec.callsite_preserves_hint");
+      if (node == nullptr) {
+        continue;
+      }
+      for (const llvm::MDOperand &operand : node->operands()) {
+        auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+        if (entry == nullptr || entry->getNumOperands() < 2) {
+          continue;
+        }
+        auto *name = llvm::dyn_cast_or_null<llvm::MDString>(
+            entry->getOperand(0).get());
+        if (name != nullptr && name->getString() == reg) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool preservesMetadataOverlapsBitRange(const llvm::Module &module,
+                                       llvm::StringRef reg, unsigned offset,
+                                       unsigned width) {
+  for (const llvm::Function &function : module) {
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      llvm::MDNode *node =
+          inst.getMetadata("notdec.callsite_preserves_hint");
+      if (node == nullptr) {
+        continue;
+      }
+      for (const llvm::MDOperand &operand : node->operands()) {
+        auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+        if (entry == nullptr || entry->getNumOperands() < 2) {
+          continue;
+        }
+        auto *name = llvm::dyn_cast_or_null<llvm::MDString>(
+            entry->getOperand(0).get());
+        if (name == nullptr || name->getString() != reg) {
+          continue;
+        }
+        auto *widthValue = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+            entry->getOperand(1).get());
+        auto *widthConstant =
+            widthValue != nullptr
+                ? llvm::dyn_cast<llvm::ConstantInt>(widthValue->getValue())
+                : nullptr;
+        if (widthConstant == nullptr) {
+          continue;
+        }
+        unsigned entryWidth =
+            static_cast<unsigned>(widthConstant->getZExtValue());
+        unsigned entryOffset = 0;
+        if (entry->getNumOperands() >= 3) {
+          auto *offsetValue =
+              llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+                  entry->getOperand(2).get());
+          auto *offsetConstant =
+              offsetValue != nullptr
+                  ? llvm::dyn_cast<llvm::ConstantInt>(offsetValue->getValue())
+                  : nullptr;
+          if (offsetConstant != nullptr) {
+            entryOffset =
+                static_cast<unsigned>(offsetConstant->getZExtValue());
+          }
+        }
+        if (entryWidth != 0 && entryOffset < offset + width &&
+            offset < entryOffset + entryWidth) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool valueDependsOnValue(const llvm::Value *root, const llvm::Value *target,
+                         std::set<const llvm::Value *> &visited) {
+  if (root == nullptr) {
+    return false;
+  }
+  if (root == target) {
+    return true;
+  }
+  if (!visited.insert(root).second) {
+    return false;
+  }
+  const auto *user = llvm::dyn_cast<llvm::User>(root);
+  if (user == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &operand : user->operands()) {
+    if (valueDependsOnValue(operand.get(), target, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool valueDependsOnValue(const llvm::Value *root, const llvm::Value *target) {
+  std::set<const llvm::Value *> visited;
+  return valueDependsOnValue(root, target, visited);
+}
+
+bool valueContainsConstant(const llvm::Value *root, uint64_t expected,
+                           std::set<const llvm::Value *> &visited) {
+  if (root == nullptr) {
+    return false;
+  }
+  if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(root)) {
+    const llvm::APInt &value = constant->getValue();
+    if (value.getBitWidth() <= 64 &&
+        value.getZExtValue() == expected) {
+      return true;
+    }
+    return false;
+  }
+  if (!visited.insert(root).second) {
+    return false;
+  }
+  const auto *user = llvm::dyn_cast<llvm::User>(root);
+  if (user == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &operand : user->operands()) {
+    if (valueContainsConstant(operand.get(), expected, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool valueContainsConstant(const llvm::Value *root, uint64_t expected) {
+  std::set<const llvm::Value *> visited;
+  return valueContainsConstant(root, expected, visited);
+}
+
+bool valueDependsOnRegisterRead(
+    const llvm::Value *root, const llvm::GlobalVariable *global,
+    std::set<const llvm::Value *> &visited) {
+  if (root == nullptr) {
+    return false;
+  }
+  if (!visited.insert(root).second) {
+    return false;
+  }
+  if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(root)) {
+    if (load->getPointerOperand()->stripPointerCasts() == global) {
+      return true;
+    }
+  }
+  if (const auto *call = llvm::dyn_cast<llvm::CallBase>(root)) {
+    if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+            partial = notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+      if (partial->Global == global) {
+        return true;
+      }
+    }
+  }
+  const auto *user = llvm::dyn_cast<llvm::User>(root);
+  if (user == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &operand : user->operands()) {
+    if (valueDependsOnRegisterRead(operand.get(), global, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool valueDependsOnRegisterRead(const llvm::Value *root,
+                                const llvm::GlobalVariable *global) {
+  std::set<const llvm::Value *> visited;
+  return valueDependsOnRegisterRead(root, global, visited);
+}
+
+const llvm::StoreInst *findStoreToGlobal(const llvm::Function &function,
+                                         const llvm::GlobalVariable *global) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() == global) {
+        return store;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool summaryRegisterMaskIsZero(const llvm::Function &function,
+                               llvm::StringRef unit,
+                               llvm::StringRef prefix) {
+  llvm::MDNode *summary = function.getMetadata("notdec.register.summary");
+  if (summary == nullptr) {
+    return false;
+  }
+  for (const llvm::MDOperand &operand : summary->operands()) {
+    auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (node == nullptr) {
+      continue;
+    }
+    bool matchesUnit = false;
+    bool sawMask = false;
+    for (const llvm::MDOperand &field : node->operands()) {
+      auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+      if (text == nullptr) {
+        continue;
+      }
+      llvm::StringRef value = text->getString();
+      if (value.consume_front("name=")) {
+        matchesUnit = value == unit;
+        continue;
+      }
+      if (value.consume_front(prefix)) {
+        sawMask = true;
+        if (value.consume_front("0x")) {
+          llvm::APInt parsed;
+          if (!value.getAsInteger(16, parsed)) {
+            return parsed.isZero();
+          }
+        }
+        return value == "0";
+      }
+    }
+    if (matchesUnit && !sawMask) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// 正例 1：间接调用 preserves R10/RDI + returns RAX，完整 Phase 1+2+3 后
+// 残留寄存器读为 0，R10 直通调用前局部值，RDI 成为形参并直通，RAX 从调用
+// 返回值取出。
+bool testIndirectCallPreservesHintEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-indirect-preserves", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "preserves_sink");
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, pointerType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "preserves_indirect_fp");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "preserve_indirect_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x1234), "R10");
+  builder.CreateCall(voidType, functionPointer, {});
+  llvm::Value *r10After = loadRegister(builder, r10, "R10", "r10.after");
+  llvm::Value *rdiAfter = loadRegister(builder, rdi, "RDI", "rdi.after");
+  llvm::Value *raxAfter = loadRegister(builder, rax, "RAX", "rax.after");
+  llvm::Value *sum = builder.CreateAdd(r10After, rdiAfter, "sum.rd");
+  sum = builder.CreateAdd(sum, raxAfter, "sum.rdx");
+  builder.CreateStore(sum, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "preserve_indirect_caller";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}};
+  hint.Preserves = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"R10", 0}, {"RDI", 0}};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint"),
+      "Phase 1 did not attach callsite preserves metadata");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("preserve_indirect_caller");
+  ok &= expect(caller != nullptr, "preserve indirect caller disappeared");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterReadsOfGlobal(*caller, r10) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rdi) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rax) == 0,
+               "indirect preserves left residual register reads");
+  ok &= expect(caller->arg_size() == 1,
+               "preserved RDI did not become a function parameter");
+  const llvm::CallBase *rewrittenCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr &&
+        call->getCalledOperand()->stripPointerCasts() == functionPointer) {
+      rewrittenCall = call;
+      break;
+    }
+  }
+  ok &= expect(rewrittenCall != nullptr,
+               "rewritten indirect call disappeared");
+  if (rewrittenCall != nullptr) {
+    ok &= expect(rewrittenCall->getType() == i64,
+                 "indirect call RAX return slot not extracted as i64");
+  }
+  const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+  if (sinkStore != nullptr) {
+    const llvm::Value *value = sinkStore->getValueOperand();
+    ok &= expect(rewrittenCall != nullptr &&
+                     valueDependsOnValue(value, rewrittenCall),
+                 "sink value does not use indirect call return");
+    ok &= expect(!caller->arg_empty() &&
+                     valueDependsOnValue(value, caller->getArg(0)),
+                 "sink value does not use preserved RDI parameter");
+    ok &= expect(valueContainsConstant(value, 0x1234),
+                 "sink value lost preserved R10 pre-call value");
+  } else {
+    ok &= expect(false, "preserves sink store disappeared");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "!notdec.callsite_preserves_hint survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect preserves test");
+}
+
+// 正例 2：声明级 functions[].preserves 经内部包装函数尾调用自动传播。
+bool testFunctionPreservesDeclaredCalleeThroughWrapper() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-function-preserves-wrapper", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "wrapper_preserves_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *asmFrag = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "asm_frag", module);
+  auto *wrapperSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "wrapper_preserves_entry_sink");
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "preserves_wrapper",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapper));
+    llvm::Value *entryR10 = loadRegister(builder, r10, "R10", "wrapper.r10");
+    builder.CreateStore(entryR10, wrapperSink);
+    llvm::CallInst *tail = builder.CreateCall(asmFrag);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "preserves_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x55), "R10");
+    builder.CreateCall(wrapper);
+    llvm::Value *after = loadRegister(builder, r10, "R10", "r10.after");
+    builder.CreateStore(after, sink);
+    builder.CreateRetVoid();
+  }
+
+  std::map<std::string, std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>>
+      functionPreserves;
+  functionPreserves["asm_frag"] = {
+      {"R10", 64}, {"RDX", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  llvm::Function *summaryWrapper = module.getFunction("preserves_wrapper");
+  bool ok = expect(summaryWrapper != nullptr, "wrapper disappeared");
+  if (summaryWrapper == nullptr) {
+    return false;
+  }
+  ok &= expect(summaryRegisterMaskIsZero(
+                   *summaryWrapper, "R10", "may_be_defined_mask="),
+               "wrapper MayBeDefined[R10] summary is not zero");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  const auto *wrapperFacts = functionFacts(demand, "preserves_wrapper");
+  ok &= expect(wrapperFacts != nullptr, "wrapper demand facts missing");
+  if (wrapperFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*wrapperFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->MayBeDefined, 64, 0),
+                 "wrapper demand MayBeDefined[R10] is not zero");
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("preserves_caller");
+  ok &= expect(caller != nullptr, "preserves caller disappeared");
+  if (caller != nullptr) {
+    ok &= expect(countRegisterReadsOfGlobal(*caller, r10) == 0,
+                 "caller kept residual R10 read after wrapper preserves");
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr &&
+                     valueContainsConstant(sinkStore->getValueOperand(),
+                                           0x55),
+                 "caller did not receive pre-call R10 value through wrapper");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "!notdec.callsite_preserves_hint survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after wrapper preserves test");
+}
+
+// 正例 3：部分位宽 preserves 只让被声明的低 32 位直通 pre，高 32 位仍
+// 保守落 clobber_read。
+bool testIndirectCallPreservesPartialWidth() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-indirect-preserves-partial", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sinkLow = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_sink_low");
+  auto *sinkHigh = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_sink_high");
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, pointerType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_indirect_fp");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "preserve_partial_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, r10,
+                llvm::ConstantInt::get(i64, 0x1122334455667788ULL), "R10");
+  builder.CreateCall(voidType, functionPointer, {});
+  llvm::Value *after = loadRegister(builder, r10, "R10", "r10.after");
+  llvm::Value *low =
+      builder.CreateAnd(after, llvm::ConstantInt::get(i64, 0xffffffffULL),
+                        "r10.low");
+  llvm::Value *high =
+      builder.CreateLShr(after, llvm::ConstantInt::get(i64, 32), "r10.high");
+  builder.CreateStore(low, sinkLow);
+  builder.CreateStore(high, sinkHigh);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "preserve_partial_caller";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Preserves = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"R10", 32}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint"),
+      "Phase 1 did not attach partial preserves metadata");
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    for (const auto &[node, bits] : demand.CallOutObserved) {
+      llvm::errs() << "CALL_OUT_OBSERVED " << maskHex(bits) << "\n";
+    }
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("preserve_partial_caller");
+  ok &= expect(caller != nullptr, "partial preserves caller disappeared");
+  if (caller != nullptr) {
+    ok &= expect(countRegisterReadsOfGlobal(*caller, r10) > 0,
+                 "partial preserves optimistically removed high clobber read");
+    const llvm::StoreInst *lowStore = findStoreToGlobal(*caller, sinkLow);
+    const llvm::StoreInst *highStore = findStoreToGlobal(*caller, sinkHigh);
+    ok &= expect(lowStore != nullptr && highStore != nullptr,
+                 "partial preserves sink stores disappeared");
+    if (lowStore != nullptr) {
+      const llvm::Value *lowValue = lowStore->getValueOperand();
+      ok &= expect(!valueDependsOnRegisterRead(lowValue, r10) &&
+                       valueContainsConstant(lowValue, 0x55667788ULL),
+                   "low 32 bits did not pass through pre value");
+    }
+    if (highStore != nullptr) {
+      const llvm::Value *highValue = highStore->getValueOperand();
+      ok &= expect(valueDependsOnRegisterRead(highValue, r10) &&
+                       !valueContainsConstant(highValue, 0x11223344ULL),
+                   "high 32 bits were optimistically treated as preserved");
+    }
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "!notdec.callsite_preserves_hint survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial preserves test");
+}
+
+// 负例 4：已定义内部 callee 上的 callsite preserves 必须被忽略，绝不能
+// 覆盖静态 MayBeDefined；caller 应观察到 callee 写入的 42 而非调用前旧值。
+bool testDefinedInternalCalleePreservesHintIgnored() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-preserves-defined-callee", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "defined_callee_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "defined_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 42), "R10");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "defined_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 7), "R10");
+    builder.CreateCall(callee);
+    llvm::Value *after = loadRegister(builder, r10, "R10", "r10.after");
+    builder.CreateStore(after, sink);
+    builder.CreateRetVoid();
+  }
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "defined_caller";
+  hint.Callee = "defined_callee";
+  hint.Block = "entry";
+  hint.Occurrence = 0;
+  hint.Preserves = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"R10", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      !moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint"),
+      "defined internal callee preserves hint was attached");
+  llvm::Function *summaryCallee = module.getFunction("defined_callee");
+  ok &= expect(summaryCallee != nullptr &&
+                   !summaryRegisterMaskIsZero(
+                       *summaryCallee, "R10", "may_be_defined_mask="),
+               "defined callee MayBeDefined[R10] was overridden to zero");
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  const auto *calleeFacts = functionFacts(demand, "defined_callee");
+  ok &= expect(calleeFacts != nullptr, "defined callee demand facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*calleeFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->MayBeDefined, 64, ~0ULL),
+                 "defined callee demand MayBeDefined[R10] was overwritten");
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("defined_caller");
+  callee = module.getFunction("defined_callee");
+  ok &= expect(caller != nullptr && callee != nullptr,
+               "defined caller/callee disappeared");
+  if (caller != nullptr) {
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr,
+                 "defined caller sink store disappeared");
+    if (sinkStore != nullptr) {
+      const llvm::Value *value = sinkStore->getValueOperand();
+      ok &= expect(!valueContainsConstant(value, 7),
+                   "caller received stale pre-call R10 value 7");
+      ok &= expect(valueContainsConstant(value, 42) ||
+                       valueDependsOnValue(value, callee),
+                   "caller did not receive callee R10 definition 42");
+    }
+  }
+  if (callee != nullptr) {
+    bool saw42 = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*callee)) {
+      if (valueContainsConstant(&inst, 42)) {
+        saw42 = true;
+        break;
+      }
+    }
+    ok &= expect(saw42,
+                 "defined callee no longer returns statically defined 42");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after defined callee preserves test");
+}
+
+// 正例 5：真正的快照 metadata-only 重跑。Phase 1 把 !notdec.callsite_*
+// 提示固化到调用指令后，Phase 2/3 在 CallsiteHints/FunctionPreserves 均为空
+// 时仍恢复完全一致的保留/返回语义，最终 0 残留读且临时 metadata 清理干净。
+bool testCallsitePreservesMetadataOnlySnapshotRerun() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-preserves-snapshot", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "snapshot_preserves_sink");
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, pointerType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "snapshot_preserves_fp");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "snapshot_preserves_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x1234), "R10");
+    builder.CreateCall(voidType, functionPointer, {});
+    llvm::Value *r10After = loadRegister(builder, r10, "R10", "r10.after");
+    llvm::Value *rdiAfter = loadRegister(builder, rdi, "RDI", "rdi.after");
+    llvm::Value *raxAfter = loadRegister(builder, rax, "RAX", "rax.after");
+    llvm::Value *sum = builder.CreateAdd(r10After, rdiAfter, "sum.snapshot");
+    sum = builder.CreateAdd(sum, raxAfter, "sum.snapshot.rax");
+    builder.CreateStore(sum, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "snapshot_preserves_caller";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}};
+  hint.Preserves = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"R10", 0}, {"RDI", 0}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint"),
+      "Phase 1 did not attach snapshot preserves metadata");
+  ok &= expect(preservesMetadataMentionsRegister(module, "R10") &&
+                   preservesMetadataMentionsRegister(module, "RDI") &&
+                   !preservesMetadataMentionsRegister(module, "RAX"),
+               "snapshot preserves metadata did not record effective R10/RDI");
+
+  // Snapshot rerun: both CallsiteHints and FunctionPreserves stay empty.
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  ok &= expect(demand.IrUnchanged, "snapshot demand analysis modified IR");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("snapshot_preserves_caller");
+  ok &= expect(caller != nullptr, "snapshot preserves caller disappeared");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterReadsOfGlobal(*caller, r10) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rdi) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rax) == 0,
+               "snapshot metadata-only rerun left residual register reads");
+  ok &= expect(caller->arg_size() == 1,
+               "snapshot preserved RDI did not become a function parameter");
+  const llvm::CallBase *rewrittenCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr &&
+        call->getCalledOperand()->stripPointerCasts() == functionPointer) {
+      rewrittenCall = call;
+      break;
+    }
+  }
+  ok &= expect(rewrittenCall != nullptr &&
+                   rewrittenCall->getType() == i64,
+               "snapshot rewritten indirect call missing i64 return");
+  const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+  ok &= expect(sinkStore != nullptr, "snapshot preserves sink disappeared");
+  if (sinkStore != nullptr) {
+    const llvm::Value *value = sinkStore->getValueOperand();
+    ok &= expect(rewrittenCall != nullptr &&
+                     valueDependsOnValue(value, rewrittenCall),
+                 "snapshot sink does not use indirect call return");
+    ok &= expect(!caller->arg_empty() &&
+                     valueDependsOnValue(value, caller->getArg(0)),
+                 "snapshot sink does not use preserved RDI parameter");
+    ok &= expect(valueContainsConstant(value, 0x1234),
+                 "snapshot sink lost preserved R10 pre-call value");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint") &&
+                   !moduleHasInstructionMetadataNamed(
+                       module,
+                       "notdec.callsite_indirect_returns_hint"),
+               "snapshot temporary call metadata survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after snapshot preserves rerun");
+}
+
+// 正例 6：metadata 必须保存扣除显式 TypedReturn 后的有效保留槽。Phase 1
+// 声明级 FunctionPreserves 同时写了 R10/RDI/RAX，但外部原型 TypedReturn=i64
+// 使 RAX 是显式返回槽；metadata 只能保存有效位 R10/RDI，快照空
+// CallsiteHints/FunctionPreserves 重跑时 RAX 仍必须按返回槽取值、R10/RDI 直通。
+bool testPreservesMetadataStoresEffectiveMaskAfterTypedReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-preserves-effective-metadata", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::FunctionType *extType =
+      llvm::FunctionType::get(i64, {}, false);
+  llvm::Function *ext = llvm::Function::Create(
+      extType, llvm::GlobalValue::ExternalLinkage, "ext_typed_ret", module);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "effective_metadata_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "effective_metadata_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x55), "R10");
+    llvm::Value *ret = builder.CreateCall(ext, {}, "typed.ret");
+    llvm::Value *r10After = loadRegister(builder, r10, "R10", "r10.after");
+    llvm::Value *rdiAfter = loadRegister(builder, rdi, "RDI", "rdi.after");
+    llvm::Value *sum = builder.CreateAdd(ret, r10After, "effective.sum");
+    sum = builder.CreateAdd(sum, rdiAfter, "effective.sum.rdi");
+    builder.CreateStore(sum, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.FixedArgs = 0;
+  prototype.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::I64;
+  std::map<std::string,
+           std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>>
+      functionPreserves;
+  functionPreserves["ext_typed_ret"] = {
+      {"R10", 64}, {"RDI", 64}, {"RAX", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.FunctionPreserves = functionPreserves;
+  localOptions.ExternalPrototypes["ext_typed_ret"] = prototype;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint"),
+      "Phase 1 did not attach effective preserves metadata");
+  ok &= expect(preservesMetadataMentionsRegister(module, "R10") &&
+                   preservesMetadataMentionsRegister(module, "RDI") &&
+                   !preservesMetadataMentionsRegister(module, "RAX"),
+               "preserves metadata did not subtract explicit TypedReturn RAX");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  demandOptions.CallsiteHints.clear();
+  demandOptions.FunctionPreserves.clear();
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  ok &= expect(demand.IrUnchanged,
+               "effective-metadata snapshot demand analysis modified IR");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  rewriteOptions.CallsiteHints.clear();
+  rewriteOptions.FunctionPreserves.clear();
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("effective_metadata_caller");
+  ok &= expect(caller != nullptr,
+               "effective-metadata snapshot caller disappeared");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterReadsOfGlobal(*caller, r10) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rdi) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, rax) == 0,
+               "effective-metadata snapshot left residual register reads");
+  ok &= expect(caller->arg_size() == 1,
+               "effective-metadata RDI did not become parameter");
+  const llvm::CallBase *rewrittenCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == ext) {
+      rewrittenCall = call;
+      break;
+    }
+  }
+  ok &= expect(rewrittenCall != nullptr &&
+                   rewrittenCall->getType() == i64,
+               "effective-metadata external call missing i64 return");
+  const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+  ok &= expect(sinkStore != nullptr,
+               "effective-metadata sink store disappeared");
+  if (sinkStore != nullptr) {
+    const llvm::Value *value = sinkStore->getValueOperand();
+    ok &= expect(rewrittenCall != nullptr &&
+                     valueDependsOnValue(value, rewrittenCall),
+                 "effective-metadata sink does not use TypedReturn result");
+    ok &= expect(!caller->arg_empty() &&
+                     valueDependsOnValue(value, caller->getArg(0)),
+                 "effective-metadata sink does not use preserved RDI param");
+    ok &= expect(valueContainsConstant(value, 0x55),
+                 "effective-metadata sink lost preserved R10 value");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "effective-metadata temporary metadata survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after effective preserves metadata");
+}
+
+// 正例 7：跳过 parser 直接构造 Returns 与 Preserves 运行时重叠，返回槽必须
+// 优先：RAX 只能从调用返回值取得，绝不能同时保留 pre 值或既返回又直通；
+// 同一声明里的 R10 仍正常直通。
+bool testPreservesRuntimeOverlapReturnsTakePriority() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-preserves-runtime-overlap", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sinkRax = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "overlap_sink_rax");
+  auto *sinkR10 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "overlap_sink_r10");
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, pointerType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "overlap_indirect_fp");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "overlap_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x1234), "R10");
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64, 0x5678), "RAX");
+    builder.CreateCall(voidType, functionPointer, {});
+    llvm::Value *raxAfter = loadRegister(builder, rax, "RAX", "rax.after");
+    llvm::Value *r10After = loadRegister(builder, r10, "R10", "r10.after");
+    builder.CreateStore(raxAfter, sinkRax);
+    builder.CreateStore(r10After, sinkR10);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "overlap_caller";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}};
+  hint.Preserves = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}, {"R10", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      moduleHasInstructionMetadataNamed(
+          module, "notdec.callsite_preserves_hint") &&
+          preservesMetadataMentionsRegister(module, "R10") &&
+          !preservesMetadataMentionsRegister(module, "RAX"),
+      "runtime overlap metadata did not exclude return register RAX");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  ok &= expect(demand.IrUnchanged,
+               "runtime overlap demand analysis modified IR");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("overlap_caller");
+  ok &= expect(caller != nullptr, "runtime overlap caller disappeared");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterReadsOfGlobal(*caller, rax) == 0 &&
+                   countRegisterReadsOfGlobal(*caller, r10) == 0,
+               "runtime overlap left residual register reads");
+  const llvm::CallBase *rewrittenCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr &&
+        call->getCalledOperand()->stripPointerCasts() == functionPointer) {
+      rewrittenCall = call;
+      break;
+    }
+  }
+  ok &= expect(rewrittenCall != nullptr &&
+                   rewrittenCall->getType() == i64,
+               "runtime overlap indirect call missing i64 return");
+  const llvm::StoreInst *raxStore = findStoreToGlobal(*caller, sinkRax);
+  ok &= expect(raxStore != nullptr, "runtime overlap rax sink disappeared");
+  if (raxStore != nullptr) {
+    const llvm::Value *value = raxStore->getValueOperand();
+    ok &= expect(rewrittenCall != nullptr &&
+                     valueDependsOnValue(value, rewrittenCall),
+                 "runtime overlap RAX did not take the return slot");
+    ok &= expect(!valueContainsConstant(value, 0x5678),
+                 "runtime overlap RAX kept the pre-call preserved value");
+  }
+  const llvm::StoreInst *r10Store = findStoreToGlobal(*caller, sinkR10);
+  ok &= expect(r10Store != nullptr, "runtime overlap r10 sink disappeared");
+  if (r10Store != nullptr) {
+    const llvm::Value *value = r10Store->getValueOperand();
+    ok &= expect(valueContainsConstant(value, 0x1234),
+                 "runtime overlap R10 lost preserved pre-call value");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "runtime overlap temporary metadata survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after runtime overlap preserves");
+}
+
+// 正例 8：AArch64 LongDouble 返回槽（q0/z0[0:128)）必须从声明级
+// preserves ["z0"] 中扣除，低 128 位绝不能被当作 preserved 直通。
+bool testAArch64LongDoubleReturnSlotSubtractsPreserves() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-aarch64-long-double-preserves", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_long_double_preserves_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  llvm::GlobalVariable *z0 =
+      createRegisterGlobal(module, "z0", zType, 0x5000, 32);
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *x1 = createRegisterGlobal(module, "x1");
+  auto *sink = new llvm::GlobalVariable(
+      module, i128, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_long_double_preserves_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *strtold = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "strtold", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_long_double_preserves_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, x0, llvm::ConstantInt::get(i64, 0x1000), "x0");
+  storeRegister(builder, x1, llvm::ConstantInt::get(i64, 0x2000), "x1");
+  builder.CreateCall(strtold);
+  llvm::Value *z0Value = loadRegister(builder, z0, "z0", "z0.returned", 32);
+  llvm::Value *low128 = builder.CreateTrunc(z0Value, i128, "z0.low128");
+  builder.CreateStore(low128, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.FixedArgs = 2;
+  prototype.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::LongDouble;
+  std::map<std::string, std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>>
+      functionPreserves;
+  functionPreserves["strtold"] = {{"z0", 0}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.FunctionPreserves = functionPreserves;
+  localOptions.ExternalPrototypes["strtold"] = prototype;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(
+      !preservesMetadataOverlapsBitRange(module, "z0", 0, 128),
+      "AArch64 long double return slot z0[0:128) was kept as preserved");
+  ok &= expect(preservesMetadataOverlapsBitRange(module, "z0", 128, 128),
+               "AArch64 long double preserves lost upper z0 bits");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.FunctionPreserves = functionPreserves;
+  demandOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  ok &= expect(demand.IrUnchanged,
+               "AArch64 long double preserves demand modified IR");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.FunctionPreserves = functionPreserves;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  caller = module.getFunction("aarch64_long_double_preserves_caller");
+  strtold = module.getFunction("strtold");
+  z0 = module.getGlobalVariable("z0");
+  sink = module.getGlobalVariable("aarch64_long_double_preserves_sink");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 long double preserves left boundary nodes");
+  ok &= expect(caller != nullptr && strtold != nullptr && sink != nullptr,
+               "AArch64 long double preserves module pieces disappeared");
+  if (caller != nullptr) {
+    ok &= expect(z0 == nullptr || countRegisterReadsOfGlobal(*caller, z0) == 0,
+                 "AArch64 long double preserves kept residual z0 read");
+    llvm::CallBase *strtoldCall = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() == strtold) {
+        strtoldCall = const_cast<llvm::CallBase *>(call);
+        break;
+      }
+    }
+    ok &= expect(strtoldCall != nullptr &&
+                     strtoldCall->getType()->isIntegerTy(128),
+                 "AArch64 long double call lost i128 return");
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr && strtoldCall != nullptr &&
+                     valueDependsOnValue(sinkStore->getValueOperand(),
+                                         strtoldCall),
+                 "AArch64 long double return did not feed sink");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "AArch64 long double preserves metadata survived finalize");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 long double preserves");
+}
+
+// 正例 9：零参 void 外部声明（空 shape）上的声明级 preserves 在 Phase 3 也
+// 必须直通调用前值，不得因为声明没有签名槽而被改写成 clobber_read。
+bool testZeroArgVoidDeclarationPreservesThroughPhases() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-zero-arg-declaration-preserves", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "zero_arg_preserves_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *asmNop = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "asm_nop", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "zero_arg_preserves_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 0x1234), "R10");
+    builder.CreateCall(asmNop);
+    llvm::Value *after = loadRegister(builder, r10, "R10", "r10.after");
+    builder.CreateStore(after, sink);
+    builder.CreateRetVoid();
+  }
+
+  std::map<std::string, std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>>
+      functionPreserves;
+  functionPreserves["asm_nop"] = {{"R10", 0}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  bool ok = expect(preservesMetadataMentionsRegister(module, "R10"),
+                   "Phase 1 did not attach zero-arg preserves metadata");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  ok &= expect(demand.IrUnchanged,
+               "zero-arg preserves demand analysis modified IR");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.FunctionPreserves = functionPreserves;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  asmNop = module.getFunction("asm_nop");
+  caller = module.getFunction("zero_arg_preserves_caller");
+  r10 = module.getGlobalVariable("R10");
+  sink = module.getGlobalVariable("zero_arg_preserves_sink");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "zero-arg preserves left boundary nodes");
+  ok &= expect(caller != nullptr && asmNop != nullptr && sink != nullptr,
+               "zero-arg preserves module pieces disappeared");
+  if (asmNop != nullptr) {
+    ok &= expect(asmNop->isDeclaration() && asmNop->arg_empty() &&
+                     asmNop->getReturnType()->isVoidTy(),
+                 "zero-arg declaration signature changed");
+  }
+  if (caller != nullptr) {
+    ok &= expect(r10 == nullptr ||
+                     countRegisterReadsOfGlobal(*caller, r10) == 0,
+                 "zero-arg declaration preserves kept residual R10 read");
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr &&
+                     valueContainsConstant(sinkStore->getValueOperand(),
+                                           0x1234),
+                 "zero-arg declaration preserves lost pre-call R10 value");
+    bool sawCall = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() == asmNop) {
+        sawCall = true;
+      }
+    }
+    ok &= expect(sawCall, "zero-arg declaration call disappeared");
+  }
+  ok &= expect(!moduleHasInstructionMetadataNamed(
+                   module, "notdec.callsite_preserves_hint"),
+               "zero-arg declaration preserves metadata survived finalize");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after zero-arg preserves test");
+}
+
 } // namespace
 
 int main() {
@@ -12723,5 +13931,14 @@ int main() {
   ok &= testRootFloatAbiReturnRejectsFPExtConsumedFmulFloat();
   ok &= testRootFloatAbiReturnRejectsCallInConsumedFmulDouble();
   ok &= testRootFloatAbiReturnExplicitReturnSlotWidthOverTypedFloat();
+  ok &= testIndirectCallPreservesHintEndToEnd();
+  ok &= testFunctionPreservesDeclaredCalleeThroughWrapper();
+  ok &= testIndirectCallPreservesPartialWidth();
+  ok &= testDefinedInternalCalleePreservesHintIgnored();
+  ok &= testCallsitePreservesMetadataOnlySnapshotRerun();
+  ok &= testPreservesMetadataStoresEffectiveMaskAfterTypedReturn();
+  ok &= testPreservesRuntimeOverlapReturnsTakePriority();
+  ok &= testAArch64LongDoubleReturnSlotSubtractsPreserves();
+  ok &= testZeroArgVoidDeclarationPreservesThroughPhases();
   return ok ? 0 : 1;
 }

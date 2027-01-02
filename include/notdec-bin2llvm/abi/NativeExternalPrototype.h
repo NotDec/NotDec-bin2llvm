@@ -41,6 +41,9 @@ struct NativeCallsiteHint {
   std::optional<uint64_t> StackArgBytes;
   std::optional<std::vector<NativeRegisterSlotSpec>> Params;
   std::optional<std::vector<NativeRegisterSlotSpec>> Returns;
+  // 不透明调用点（间接调用或声明调用）前后保持不变的寄存器槽位。与
+  // Returns 互斥；绝不允许覆盖已定义内部函数由 IR 静态求得的效应。
+  std::optional<std::vector<NativeRegisterSlotSpec>> Preserves;
   std::optional<bool> NoReturn;
 };
 
@@ -94,6 +97,49 @@ const NativeExternalPrototypeMap &defaultNativeExternalPrototypes();
 const NativeExternalPrototype *
 lookupNativeExternalPrototype(const NativeExternalPrototypeMap &prototypes,
                               llvm::StringRef name);
+
+// Shared forbidden-register predicate for preserves declarations.  A preserve
+// slot asserts that the callee leaves a register value unchanged across a
+// call; stack-pointer, flags/condition-code, and TLS/segment-base registers
+// are outside that contract and must be rejected uniformly by config parsing,
+// function-claim validation, and the mask layer (case-insensitive).
+inline bool isForbiddenPreservesRegisterName(llvm::StringRef Name) {
+  static const char *const Forbidden[] = {
+      // Stack pointer family.
+      "RSP", "ESP", "SP", "SPL",
+      // Flags / condition codes / lifted flag temporaries.
+      "CF", "OF", "SF", "ZF", "PF", "DF", "AF", "EFLAGS", "RFLAGS",
+      "NG", "ZR", "CY", "OV", "SHIFT_CARRY", "TMPCY", "TMPOV",
+      "TMPNG", "TMPZR",
+      // TLS / segment base registers.
+      "FS_OFFSET", "GS_OFFSET", "TPIDR_EL0", "TPIDRRO_EL0",
+  };
+  for (const char *Entry : Forbidden) {
+    llvm::StringRef ForbiddenName(Entry);
+    if (Name.size() != ForbiddenName.size()) {
+      continue;
+    }
+    bool Equal = true;
+    for (size_t Index = 0; Index < Name.size(); ++Index) {
+      char Left = Name[Index];
+      char Right = ForbiddenName[Index];
+      if (Left >= 'a' && Left <= 'z') {
+        Left = static_cast<char>(Left - 'a' + 'A');
+      }
+      if (Right >= 'a' && Right <= 'z') {
+        Right = static_cast<char>(Right - 'a' + 'A');
+      }
+      if (Left != Right) {
+        Equal = false;
+        break;
+      }
+    }
+    if (Equal) {
+      return true;
+    }
+  }
+  return false;
+}
 
 std::optional<NativeExternalPrototypeMap>
 loadNativeExternalPrototypesJson(llvm::StringRef path,

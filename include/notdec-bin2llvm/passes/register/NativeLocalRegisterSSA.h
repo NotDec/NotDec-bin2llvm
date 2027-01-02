@@ -3,6 +3,7 @@
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -35,6 +36,11 @@ struct NativeLocalRegisterSSAOptions {
   NativeExternalPrototypeMap ExternalPrototypes;
   // 逐调用点语义覆盖（noreturn / 间接调用输入槽 / 变参尾参个数）。
   std::vector<NativeCallsiteHint> CallsiteHints;
+  // 声明级 preserved 寄存器槽（仅对声明 isDeclaration() 生效）。
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
+  // 按函数钉死的输入/输出寄存器（仅用于显式返回槽冲突扣除）。
+  std::map<std::string, NativeSignaturePin> PinnedSignatures;
   // 调用点证据升级（B2：支配分支守卫消费的 LocalDefinition）关闭开关。
   // B1（全入边判零守卫的死零 PHI）是纯路径常量证明，不受此开关影响。
   bool Sound = false;

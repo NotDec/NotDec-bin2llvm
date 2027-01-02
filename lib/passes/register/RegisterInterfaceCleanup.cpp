@@ -868,6 +868,7 @@ void removeCallsiteVarArgHintMetadata(llvm::Module &module) {
   static constexpr const char *kTempMetadataNames[] = {
       "notdec.callsite_vararg_hint",
       "notdec.callsite_indirect_returns_hint",
+      "notdec.callsite_preserves_hint",
       "notdec.vararg_forwarded_entry",
       "notdec.vararg_tail_inputs",
   };
@@ -896,7 +897,8 @@ void warnUnmatchedCallsiteHints(llvm::Module &module,
   warnUnmatchedNativeCallsiteHints(
       module, hints, [](const NativeCallsiteHint &hint) {
         return hint.Params.has_value() || hint.Returns.has_value() ||
-               hint.NoReturn.has_value() || hint.VarArgIntArgs.has_value() ||
+               hint.Preserves.has_value() || hint.NoReturn.has_value() ||
+               hint.VarArgIntArgs.has_value() ||
                hint.VarArgFloatArgs.has_value();
       });
 }

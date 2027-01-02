@@ -253,6 +253,153 @@ bool readSelectors(const Object &Obj, StringRef Key,
 
 // `params`/`returns` 的数组元素：字符串 "RAX" 或对象 {"register":"RAX",
 // "width":64}。宽度缺省时后面按寄存器名/整宽推断。
+std::string uppercaseRegisterName(StringRef Name) {
+  std::string Result = Name.str();
+  for (char &Character : Result) {
+    if (Character >= 'a' && Character <= 'z') {
+      Character = static_cast<char>(Character - 'a' + 'A');
+    }
+  }
+  return Result;
+}
+
+// 把规范寄存器名与常见子寄存器归一到同一族，用于 returns/preserves 冲突
+// 校验。约定名统一大写后比较，至少严格拦截同名与 x86/AArch64 子寄存器。
+std::string registerConflictFamilyKey(StringRef Register) {
+  std::string Upper = uppercaseRegisterName(Register);
+  auto inFamilies = [&](llvm::ArrayRef<StringRef> Names) {
+    return llvm::find(Names, Upper) != Names.end();
+  };
+  static const StringRef RaxFamily[] = {"RAX", "EAX", "AX", "AL", "AH"};
+  static const StringRef RbxFamily[] = {"RBX", "EBX", "BX", "BL", "BH"};
+  static const StringRef RcxFamily[] = {"RCX", "ECX", "CX", "CL", "CH"};
+  static const StringRef RdxFamily[] = {"RDX", "EDX", "DX", "DL", "DH"};
+  static const StringRef RsiFamily[] = {"RSI", "ESI", "SI", "SIL"};
+  static const StringRef RdiFamily[] = {"RDI", "EDI", "DI", "DIL"};
+  static const StringRef RbpFamily[] = {"RBP", "EBP", "BP", "BPL"};
+  static const StringRef RspFamily[] = {"RSP", "ESP", "SP", "SPL"};
+  if (inFamilies(RaxFamily)) {
+    return "RAX";
+  }
+  if (inFamilies(RbxFamily)) {
+    return "RBX";
+  }
+  if (inFamilies(RcxFamily)) {
+    return "RCX";
+  }
+  if (inFamilies(RdxFamily)) {
+    return "RDX";
+  }
+  if (inFamilies(RsiFamily)) {
+    return "RSI";
+  }
+  if (inFamilies(RdiFamily)) {
+    return "RDI";
+  }
+  if (inFamilies(RbpFamily)) {
+    return "RBP";
+  }
+  if (inFamilies(RspFamily)) {
+    return "RSP";
+  }
+  auto digitsAfter = [&](StringRef Prefix, std::string &Digits) {
+    if (!StringRef(Upper).starts_with(Prefix)) {
+      return false;
+    }
+    StringRef Rest = StringRef(Upper).drop_front(Prefix.size());
+    if (Rest.empty()) {
+      return false;
+    }
+    for (char Character : Rest) {
+      if (Character < '0' || Character > '9') {
+        return false;
+      }
+    }
+    Digits = Rest.str();
+    return true;
+  };
+  std::string Digits;
+  if (digitsAfter("R", Digits)) {
+    return "R" + Digits;
+  }
+  for (StringRef Suffix : {StringRef("D"), StringRef("W"), StringRef("B")}) {
+    if (Upper.size() > 2 && Upper[0] == 'R' && Upper.back() == Suffix[0]) {
+      std::string Base = Upper.substr(0, Upper.size() - 1);
+      unsigned Index = 0;
+      if (digitsAfter(Base, Digits)) {
+        if (StringRef(Digits).getAsInteger(10, Index)) {
+          continue;
+        }
+      }
+      if (Index >= 8 && Index <= 15) {
+        return Base;
+      }
+    }
+  }
+  for (StringRef Prefix : {StringRef("XMM"), StringRef("YMM"),
+                           StringRef("ZMM")}) {
+    if (digitsAfter(Prefix, Digits)) {
+      return "ZMM" + Digits;
+    }
+  }
+  // AArch64 向量寄存器窄视图 q/d/s/h/b/v 与 z 归一化到同一 z 族。
+  for (StringRef Prefix : {StringRef("Z"), StringRef("Q"), StringRef("D"),
+                           StringRef("S"), StringRef("H"), StringRef("B"),
+                           StringRef("V")}) {
+    if (digitsAfter(Prefix, Digits)) {
+      return "Z" + Digits;
+    }
+  }
+  if (Upper.size() > 1 && (Upper[0] == 'X' || Upper[0] == 'W')) {
+    StringRef Rest = StringRef(Upper).drop_front(1);
+    bool AllDigits = !Rest.empty();
+    for (char Character : Rest) {
+      if (Character < '0' || Character > '9') {
+        AllDigits = false;
+        break;
+      }
+    }
+    if (AllDigits) {
+      return "X" + Rest.str();
+    }
+  }
+  return Upper;
+}
+
+bool checkPreservesRegisterConflicts(
+    const std::optional<std::vector<NativeRegisterSlotSpec>> &Returns,
+    const std::optional<std::vector<NativeRegisterSlotSpec>> &Preserves,
+    StringRef PreservesPath, std::string &Error) {
+  if (!Returns || !Preserves) {
+    return true;
+  }
+  for (const NativeRegisterSlotSpec &Preserved : *Preserves) {
+    std::string PreservedKey = registerConflictFamilyKey(Preserved.Register);
+    for (const NativeRegisterSlotSpec &Returned : *Returns) {
+      if (PreservedKey == registerConflictFamilyKey(Returned.Register)) {
+        return fail(Error, PreservesPath,
+                    "conflicts with returns on register '" +
+                        Preserved.Register + "'");
+      }
+    }
+  }
+  return true;
+}
+
+bool validatePreservesRegisterSlots(
+    const std::vector<NativeRegisterSlotSpec> &Slots, StringRef Path,
+    std::string &Error) {
+  for (const NativeRegisterSlotSpec &Spec : Slots) {
+    if (isForbiddenPreservesRegisterName(Spec.Register)) {
+      return fail(Error, Path,
+                  "forbidden register '" + Spec.Register +
+                      "' (preserves cannot declare stack pointer, flags, or "
+                      "TLS registers)");
+    }
+  }
+  return true;
+}
+
 bool parseRegisterSlotArray(const Object &Bag, StringRef Key,
                             std::vector<NativeRegisterSlotSpec> &Out,
                             StringRef Path, std::string &Error) {
@@ -365,7 +512,8 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
   if (!checkKeys(*Item,
                  {"caller", "callee", "block", "indirect", "occurrence",
                   "func_occurrence", "vararg_int_args", "vararg_float_args",
-                  "stack_arg_bytes", "params", "returns", "noreturn"},
+                  "stack_arg_bytes", "params", "returns", "preserves",
+                  "noreturn"},
                  Path, Error)) {
     return false;
   }
@@ -415,6 +563,18 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
       return false;
     }
     Out.Returns = std::move(Slots);
+  }
+  if (Item->get("preserves") != nullptr) {
+    std::vector<NativeRegisterSlotSpec> Slots;
+    std::string PreservesPath = joinPath(Path, "preserves");
+    if (!parseRegisterSlotArray(*Item, "preserves", Slots, PreservesPath,
+                                Error) ||
+        !validatePreservesRegisterSlots(Slots, PreservesPath, Error) ||
+        !checkPreservesRegisterConflicts(Out.Returns, Slots, PreservesPath,
+                                         Error)) {
+      return false;
+    }
+    Out.Preserves = std::move(Slots);
   }
   if (const Value *NoReturn = Item->get("noreturn")) {
     std::optional<bool> Parsed = NoReturn->getAsBoolean();
@@ -772,7 +932,7 @@ bool parseNoOptions(const Object &Options, StringRef Path,
 bool parseFunctionConfig(const Object &Item, StringRef Path,
                          NativeFunctionConfig &Function, std::string &Error) {
   if (!checkKeys(Item, {"select", "name", "pin", "attributes", "abi",
-                        "signature"},
+                        "signature", "preserves"},
                  Path, Error)) {
     return false;
   }
@@ -840,11 +1000,27 @@ bool parseFunctionConfig(const Object &Item, StringRef Path,
     }
     Function.Signature = std::move(Pin);
   }
+  if (Item.get("preserves") != nullptr) {
+    std::vector<NativeRegisterSlotSpec> Slots;
+    std::string PreservesPath = joinPath(Path, "preserves");
+    std::optional<std::vector<NativeRegisterSlotSpec>> SignatureReturns;
+    if (Function.Signature) {
+      SignatureReturns = Function.Signature->Returns;
+    }
+    if (!parseRegisterSlotArray(Item, "preserves", Slots, PreservesPath,
+                                Error) ||
+        !validatePreservesRegisterSlots(Slots, PreservesPath, Error) ||
+        !checkPreservesRegisterConflicts(
+            SignatureReturns, Slots, PreservesPath, Error)) {
+      return false;
+    }
+    Function.Preserves = std::move(Slots);
+  }
   if (!Function.Pin && Function.Attributes.empty() &&
       Function.AbiConvention == NativeFunctionConfig::Abi::Unset &&
-      !Function.Signature.has_value()) {
+      !Function.Signature.has_value() && !Function.Preserves.has_value()) {
     return fail(Error, Path,
-                "needs at least one of pin/attributes/abi/signature");
+                "needs at least one of pin/attributes/abi/signature/preserves");
   }
   return true;
 }
@@ -1476,6 +1652,9 @@ Object callsiteHintToJson(const NativeCallsiteHint &Hint) {
   if (Hint.Returns) {
     Out["returns"] = registerSlotsToJson(*Hint.Returns);
   }
+  if (Hint.Preserves) {
+    Out["preserves"] = registerSlotsToJson(*Hint.Preserves);
+  }
   if (Hint.NoReturn) {
     Out["noreturn"] = *Hint.NoReturn;
   }
@@ -1814,6 +1993,22 @@ void printNativeConfig(const NativeConfig &Config, llvm::raw_ostream &OS) {
                 Signature["returns"] = std::move(Returns);
               }
               J.attribute("signature", Value(std::move(Signature)));
+            }
+            if (Function.Preserves.has_value()) {
+              auto slotJson = [](const NativeRegisterSlotSpec &Spec) {
+                Object Slot;
+                Slot["register"] = Spec.Register;
+                if (Spec.Width != 0) {
+                  Slot["width"] = static_cast<int64_t>(Spec.Width);
+                }
+                return Slot;
+              };
+              Array Preserves;
+              for (const NativeRegisterSlotSpec &Spec :
+                   *Function.Preserves) {
+                Preserves.push_back(slotJson(Spec));
+              }
+              J.attribute("preserves", Value(std::move(Preserves)));
             }
             if (Function.AbiConvention != NativeFunctionConfig::Abi::Unset) {
               J.attribute("abi",

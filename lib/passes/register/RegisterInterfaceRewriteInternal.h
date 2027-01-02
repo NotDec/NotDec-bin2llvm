@@ -140,8 +140,13 @@ private:
   // callee->getName() 已经为空。因此在改名之前先把 CallBase* -> hint 缓存。
   std::map<const llvm::CallBase *, const NativeCallsiteHint *>
       CallsiteHintsByCall;
+  // 改写删除旧调用前按原 CallBase* 缓存的 preserved 位掩码（寄存器坐标）。
+  std::map<const llvm::CallBase *,
+           std::map<llvm::GlobalVariable *, llvm::APInt>>
+      CallsitePreservedMasks;
 
   void cacheCallsiteHints();
+  void cacheCallsitePreservedMasks();
 
   const RegisterUnit *unitForName(llvm::StringRef name) const;
 
@@ -374,7 +379,9 @@ private:
 
   void rewriteCallOuts(llvm::Function *callee, const SignatureShape &shape,
                        llvm::Instruction *newCall, bool externalCallee,
-                       llvm::ArrayRef<llvm::CallInst *> outs);
+                       llvm::ArrayRef<llvm::CallInst *> outs,
+                       const std::map<llvm::GlobalVariable *, llvm::APInt>
+                           *preservedMasks = nullptr);
 
   llvm::Value *extractSlotResult(llvm::IRBuilder<> &builder,
                                  const SignatureShape &shape,

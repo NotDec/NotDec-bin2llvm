@@ -41,6 +41,9 @@ struct NativeRegisterInterfaceRewriteOptions {
   std::set<std::string> ForcedInternalAbiFunctions;
   // 逐调用点语义覆盖（变参尾参个数 / 间接调用输入输出槽）。
   std::vector<NativeCallsiteHint> CallsiteHints;
+  // 声明级 preserved 寄存器槽（仅对声明 isDeclaration() 生效）。
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
   std::set<std::string> IgnoredRegisters;
   // 只推导/打印接口，不动 IR（调试用）。
   bool DryRun = false;

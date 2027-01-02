@@ -374,10 +374,17 @@ private:
       const std::vector<NativeRegisterCallInputSlot> &inputs,
       llvm::GlobalVariable *global) const;
   void collectIndirectCallReturnHints();
+  void collectCallPreservesHints();
   std::optional<llvm::APInt>
   indirectCallHintReturnMask(const llvm::CallBase *call,
                              llvm::GlobalVariable *global,
                              unsigned width) const;
+  llvm::APInt callPreservedMask(const llvm::CallBase *call,
+                                llvm::GlobalVariable *global,
+                                unsigned width) const;
+  llvm::APInt explicitCallReturnMask(const llvm::CallBase *call,
+                                     llvm::GlobalVariable *global,
+                                     unsigned width) const;
   void initializeObservations();
   void initializeAddressChain(llvm::Value *value, bool hard);
   void initializeAbiReturnLive(llvm::Function &function);
@@ -544,6 +551,11 @@ private:
       IndirectCallInputs;
   std::map<const llvm::CallBase *, IndirectCallReturnHint>
       IndirectCallReturnHints;
+  // 不透明调用点的 preserved 位掩码（寄存器坐标），预先合并 hints、
+  // FunctionPreserves 与 Phase 1 metadata，并扣除显式返回掩码。
+  std::map<const llvm::CallBase *,
+           std::map<llvm::GlobalVariable *, llvm::APInt>>
+      CallPreservesHints;
   // 内部 vararg 尾巴里暂时不能确认是否为固定形参的 call_in：等该函数该寄存器
   // 的 EntryDemanded 满足固定形参覆盖条件（bit 0，或经
   // entrySlotAllowsSparseHighBitParam 允许的稀疏高位）再唤醒。

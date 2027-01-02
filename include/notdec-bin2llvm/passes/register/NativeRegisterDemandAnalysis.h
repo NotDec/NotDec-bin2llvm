@@ -52,6 +52,9 @@ struct NativeRegisterDemandOptions {
   // Phase 2 也必须可见，否则 call_out 会被当成 ABI 返回值并给跳板注入
   // 无用的返回槽。
   std::vector<NativeCallsiteHint> CallsiteHints;
+  // 声明级 preserved 寄存器槽（仅对声明 isDeclaration() 生效）。
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
   // 强制内部函数按外部/内部调用约定解释接口。
   std::set<std::string> ForcedExternalAbiFunctions;
   std::set<std::string> ForcedInternalAbiFunctions;

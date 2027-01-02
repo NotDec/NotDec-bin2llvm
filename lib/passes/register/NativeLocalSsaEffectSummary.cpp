@@ -925,27 +925,37 @@ struct ReverseEvaluator {
       return;
     }
 
+    unsigned globalWidthBits = Solver.registerWidth(info.Global);
     std::string unitName = Solver.unitNameFor(info.Global);
-    if (unitName.empty() || Solver.Abi.Unaffected.count(unitName) == 0) {
-      def |= allOnes(width);
-      return;
+    llvm::APInt localUnaffected = zeroMask(width);
+    if (!unitName.empty() && globalWidthBits != 0 &&
+        Solver.Abi.Unaffected.count(unitName) != 0) {
+      llvm::APInt unaffected = allOnes(globalWidthBits);
+      auto unaffectedIt = Solver.Abi.UnaffectedMasks.find(unitName);
+      if (unaffectedIt != Solver.Abi.UnaffectedMasks.end() &&
+          unaffectedIt->second.getBitWidth() != 0) {
+        unaffected = normalizeMask(unaffectedIt->second, globalWidthBits);
+      }
+      localUnaffected =
+          extractSegment(unaffected, info.BitOffset, width, globalWidthBits);
     }
-    llvm::APInt unaffected = allOnes(Solver.registerWidth(info.Global));
-    auto unaffectedIt = Solver.Abi.UnaffectedMasks.find(unitName);
-    if (unaffectedIt != Solver.Abi.UnaffectedMasks.end() &&
-        unaffectedIt->second.getBitWidth() != 0) {
-      unaffected = normalizeMask(unaffectedIt->second,
-                                 Solver.registerWidth(info.Global));
+    llvm::APInt localHintPreserved = zeroMask(width);
+    if (owner != nullptr && globalWidthBits != 0) {
+      llvm::APInt preserved = resolveCallsitePreservedMask(
+          owner, info.Global, globalWidthBits, Solver.Units, Solver.Abi,
+          Solver.Options.CallsiteHints, Solver.Options.FunctionPreserves,
+          Solver.Module, Solver.Options.Prototypes,
+          &Solver.Options.PinnedSignatures);
+      localHintPreserved =
+          extractSegment(preserved, info.BitOffset, width, globalWidthBits);
     }
-    llvm::APInt localUnaffected =
-        extractSegment(unaffected, info.BitOffset, width,
-                       Solver.registerWidth(info.Global));
-    def |= normalizeMask((~localUnaffected), width);
-    if (maskNonZero(localUnaffected)) {
+    llvm::APInt effectiveThrough = localUnaffected | localHintPreserved;
+    def |= normalizeMask((~effectiveThrough), width);
+    if (maskNonZero(effectiveThrough)) {
       llvm::Value *pre = call.getArgOperand(2);
       EvalResult preResult = evalChild(pre, info.BitOffset);
-      def |= normalizeMask(preResult.Def, width) & localUnaffected;
-      entry |= normalizeMask(preResult.Entry, width) & localUnaffected;
+      def |= normalizeMask(preResult.Def, width) & effectiveThrough;
+      entry |= normalizeMask(preResult.Entry, width) & effectiveThrough;
     }
   }
 
@@ -1606,8 +1616,9 @@ struct ForwardState {
                                                 callWidth);
         through = normalizeMask((~localDef) | localEntry, width);
       } else {
+        llvm::APInt throughGlobal = zeroMask(callWidth);
         std::string unitName = Solver.unitNameFor(info.Global);
-        if (!unitName.empty() &&
+        if (!unitName.empty() && callWidth != 0 &&
             Solver.Abi.Unaffected.count(unitName) != 0) {
           llvm::APInt unaffected = allOnes(callWidth);
           auto unaffectedIt = Solver.Abi.UnaffectedMasks.find(unitName);
@@ -1615,9 +1626,17 @@ struct ForwardState {
               unaffectedIt->second.getBitWidth() != 0) {
             unaffected = normalizeMask(unaffectedIt->second, callWidth);
           }
-          through = extractSegment(unaffected, info.BitOffset, width,
-                                   callWidth);
+          throughGlobal |= unaffected;
         }
+        if (owner != nullptr && callWidth != 0) {
+          throughGlobal |= resolveCallsitePreservedMask(
+              owner, info.Global, callWidth, Solver.Units, Solver.Abi,
+              Solver.Options.CallsiteHints, Solver.Options.FunctionPreserves,
+              Solver.Module, Solver.Options.Prototypes,
+              &Solver.Options.PinnedSignatures);
+        }
+        through = extractSegment(throughGlobal, info.BitOffset, width,
+                                 callWidth);
       }
       if (maskNonZero(through)) {
         push(call, offset, mask & through);
@@ -2173,6 +2192,41 @@ bool externalPrototypeReturnsNonSecondaryInt(
   return false;
 }
 
+namespace {
+
+llvm::APInt prototypeSlotRangeMask(unsigned regWidth, unsigned offset,
+                                   unsigned sizeBits) {
+  if (regWidth == 0) {
+    return llvm::APInt();
+  }
+  if (sizeBits == 0 || offset >= regWidth) {
+    return llvm::APInt(regWidth, 0);
+  }
+  unsigned usable = std::min<unsigned>(sizeBits, regWidth - offset);
+  return llvm::APInt::getLowBitsSet(regWidth, usable)
+      .shl(offset)
+      .zextOrTrunc(regWidth);
+}
+
+bool isIntegerPrototypeReturnType(
+    NativeExternalPrototype::ValueType type) {
+  switch (type) {
+  case NativeExternalPrototype::ValueType::I8:
+  case NativeExternalPrototype::ValueType::I32:
+  case NativeExternalPrototype::ValueType::I64:
+  case NativeExternalPrototype::ValueType::PointerSized:
+    return true;
+  case NativeExternalPrototype::ValueType::Float:
+  case NativeExternalPrototype::ValueType::Double:
+  case NativeExternalPrototype::ValueType::LongDouble:
+  case NativeExternalPrototype::ValueType::Vector128:
+    return false;
+  }
+  return false;
+}
+
+} // namespace
+
 struct ExitOriginState {
   bool MayHaveRealNonAbiSource = false;
   bool MayHaveRealFloatSource = false;
@@ -2227,6 +2281,10 @@ struct ExitOriginSolver {
   const AbiFacts &Abi;
   const NativeExternalPrototypeMap *Prototypes;
   const std::set<std::string> &IgnoredRegisters;
+  llvm::ArrayRef<NativeCallsiteHint> CallsiteHints;
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
+  const std::map<std::string, NativeSignaturePin> *PinnedSignatures = nullptr;
   std::map<llvm::Function *, ExitOriginFunctionIndex> Indices;
   std::map<llvm::Function *, ExitOriginFunctionState> States;
   std::map<llvm::Function *,
@@ -2241,9 +2299,19 @@ struct ExitOriginSolver {
       const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
       const AbiFacts &abi,
       const NativeExternalPrototypeMap *prototypes,
-      const std::set<std::string> &ignoredRegisters)
+      const std::set<std::string> &ignoredRegisters,
+      llvm::ArrayRef<NativeCallsiteHint> callsiteHints = {},
+      const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+          *functionPreserves = nullptr,
+      const std::map<std::string, NativeSignaturePin> *pinnedSignatures =
+          nullptr)
       : Module(module), Facts(facts), Units(units), Abi(abi),
-        Prototypes(prototypes), IgnoredRegisters(ignoredRegisters) {}
+        Prototypes(prototypes), IgnoredRegisters(ignoredRegisters),
+        CallsiteHints(callsiteHints), PinnedSignatures(pinnedSignatures) {
+    if (functionPreserves != nullptr) {
+      FunctionPreserves = *functionPreserves;
+    }
+  }
 
   bool isNonAbiClobberRegister(const std::string &name) const {
     return Abi.InternalReturnRegisters.count(name) == 0 &&
@@ -2304,6 +2372,26 @@ struct ExitOriginSolver {
       return false;
     }
     return regIt->second.MayHaveRealSecondaryIntSource;
+  }
+
+  llvm::APInt preservedMaskForCall(const llvm::CallBase *call,
+                                   llvm::GlobalVariable *global,
+                                   unsigned width) const {
+    if (width == 0) {
+      return llvm::APInt();
+    }
+    llvm::APInt zero(width, 0);
+    if (call == nullptr || global == nullptr) {
+      return zero;
+    }
+    unsigned globalW = globalWidth(global, Units);
+    if (globalW == 0) {
+      return zero;
+    }
+    llvm::APInt preserved = resolveCallsitePreservedMask(
+        call, global, globalW, Units, Abi, CallsiteHints, FunctionPreserves,
+        Module, Prototypes, PinnedSignatures);
+    return normalizeMask(preserved, width);
   }
 
   static llvm::APInt hintSlotMask(unsigned width, uint64_t offset,
@@ -2589,6 +2677,19 @@ struct ExitOriginSolver {
       return true;
     }
     llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr || callee->isDeclaration()) {
+      llvm::APInt preserved = preservedMaskForCall(owner, global, width);
+      if (!preserved.isZero()) {
+        if (width == 0) {
+          return true;
+        }
+        if (preserved == llvm::APInt::getAllOnes(width)) {
+          return valueMayHaveRealNonAbiSource(boundary->Value, function,
+                                              global, width, visited);
+        }
+        return true;
+      }
+    }
     if (callee == nullptr) {
       if (width == 0) {
         return true;
@@ -2747,6 +2848,19 @@ struct ExitOriginSolver {
       return true;
     }
     llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr || callee->isDeclaration()) {
+      llvm::APInt preserved = preservedMaskForCall(owner, global, width);
+      if (!preserved.isZero()) {
+        if (width == 0) {
+          return true;
+        }
+        if (preserved == llvm::APInt::getAllOnes(width)) {
+          return valueMayHaveRealFloatSource(boundary->Value, function, global,
+                                             width, visited);
+        }
+        return true;
+      }
+    }
     if (callee == nullptr) {
       return true;
     }
@@ -2905,6 +3019,19 @@ struct ExitOriginSolver {
       return true;
     }
     llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr || callee->isDeclaration()) {
+      llvm::APInt preserved = preservedMaskForCall(owner, global, width);
+      if (!preserved.isZero()) {
+        if (width == 0) {
+          return true;
+        }
+        if (preserved == llvm::APInt::getAllOnes(width)) {
+          return valueMayHaveRealSecondaryIntSource(
+              boundary->Value, function, global, width, visited);
+        }
+        return true;
+      }
+    }
     if (callee == nullptr) {
       if (width == 0) {
         return true;
@@ -3284,15 +3411,108 @@ llvm::MDNode *registerSummaryNode(llvm::LLVMContext &context,
 
 } // namespace
 
+llvm::APInt explicitPrototypeReturnMask(
+    const NativeExternalPrototype &prototype,
+    llvm::GlobalVariable *global, unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, llvm::Module &module) {
+  if (regWidth == 0 || global == nullptr || prototype.NoReturn) {
+    return regWidth == 0 ? llvm::APInt() : llvm::APInt(regWidth, 0);
+  }
+  llvm::APInt mask(regWidth, 0);
+  if (!prototype.ReturnSlots.empty()) {
+    std::vector<std::string> integerOutputRegisters;
+    integerOutputRegisters.reserve(abi.IntegerOutputsInOrder.size());
+    for (const AbiFacts::RegisterSlot &output : abi.IntegerOutputsInOrder) {
+      integerOutputRegisters.push_back(output.UnitName);
+    }
+    for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+      NativeRegisterSlotSpec mapped = spec;
+      mapped.Register = mapLegacyX86ReturnRegisterForAbi(
+          spec.Register, integerOutputRegisters);
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(mapped, units, module);
+      if (!slot && mapped.Register != spec.Register) {
+        slot = explicitRegisterSlot(spec, units, module);
+      }
+      if (!slot || slot->Unit == nullptr || slot->Unit->Global != global) {
+        continue;
+      }
+      mask |= prototypeSlotRangeMask(regWidth, slot->OffsetBits,
+                                     slot->SizeBits);
+    }
+    return mask;
+  }
+  if (!prototype.TypedReturn.has_value()) {
+    return mask;
+  }
+  const NativeExternalPrototype::ValueType type = *prototype.TypedReturn;
+  const AbiFacts::RegisterSlot *returnSlot = nullptr;
+  if (isIntegerPrototypeReturnType(type)) {
+    if (!abi.IntegerOutputsInOrder.empty()) {
+      returnSlot = &abi.IntegerOutputsInOrder.front();
+    }
+  } else if (type == NativeExternalPrototype::ValueType::LongDouble) {
+    for (const AbiFacts::RegisterSlot &slot : abi.FloatOutputsInOrder) {
+      if (slot.UnitName == "ST0" &&
+          resolveRegisterUnitByName(units, slot.UnitName) != nullptr) {
+        returnSlot = &slot;
+        break;
+      }
+    }
+    // AArch64 AAPCS64 returns IEEE binary128 long double in q0/z0[0:128).
+    // Mirror typedReturnSlot: without ST0, use the 128-bit float output slot
+    // instead of dropping the return mask and treating z0 as preserved.
+    if (returnSlot == nullptr && !abi.FloatOutputsInOrder.empty() &&
+        abi.FloatOutputsInOrder.front().SizeBits == 128) {
+      returnSlot = &abi.FloatOutputsInOrder.front();
+    }
+  } else if (!abi.FloatOutputsInOrder.empty()) {
+    returnSlot = &abi.FloatOutputsInOrder.front();
+  }
+  if (returnSlot == nullptr || returnSlot->UnitName.empty()) {
+    return mask;
+  }
+  const RegisterUnit *unit =
+      resolveRegisterUnitByName(units, returnSlot->UnitName);
+  if (unit == nullptr || unit->Global != global) {
+    return mask;
+  }
+  unsigned offset = returnSlot->OffsetBits;
+  if (offset >= regWidth) {
+    return mask;
+  }
+  unsigned typeWidth =
+      static_cast<unsigned>(llvmTypeForKnownValue(module, type)
+                                ->getScalarSizeInBits());
+  if (type == NativeExternalPrototype::ValueType::LongDouble &&
+      returnSlot->UnitName != "ST0") {
+    // AArch64 q0/z0[0:128) fallback: long double is binary128, not x86_fp80.
+    typeWidth = 128;
+  }
+  unsigned width = typeWidth;
+  if (isIntegerPrototypeReturnType(type) && returnSlot->SizeBits != 0) {
+    width = returnSlot->SizeBits;
+  }
+  return prototypeSlotRangeMask(regWidth, offset,
+                                std::min<unsigned>(
+                                    width, regWidth - offset));
+}
+
 void populateLocalSsaExitOriginFacts(
     llvm::Module &module,
     std::map<llvm::Function *, FunctionSummaryFacts> &facts,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
     const NativeExternalPrototypeMap *prototypes,
-    const std::set<std::string> &ignoredRegisters) {
+    const std::set<std::string> &ignoredRegisters,
+    llvm::ArrayRef<NativeCallsiteHint> callsiteHints,
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        *functionPreserves,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures) {
   ExitOriginSolver solver(module, facts, units, abi, prototypes,
-                          ignoredRegisters);
+                          ignoredRegisters, callsiteHints, functionPreserves,
+                          pinnedSignatures);
   solver.solve();
   solver.applyToFacts();
 }
@@ -3351,7 +3571,10 @@ computeLocalSsaEffectSummary(
   if (!options.AbiInputsOnly && options.TargetFunctions == nullptr) {
     populateLocalSsaExitOriginFacts(module, result, units, abi,
                                     options.Prototypes,
-                                    options.IgnoredRegisters);
+                                    options.IgnoredRegisters,
+                                    options.CallsiteHints,
+                                    &options.FunctionPreserves,
+                                    &options.PinnedSignatures);
   }
   return result;
 }

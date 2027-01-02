@@ -1156,7 +1156,8 @@ void InterfaceRewriter::rewriteInternalCalls() {
       if (callee == nullptr ||
           (NewFunctions.count(callee) == 0 &&
            ExternalShapes.count(callee) == 0 &&
-           ActiveShapes.count(callee) == 0)) {
+           ActiveShapes.count(callee) == 0 &&
+           CallsitePreservedMasks.count(call) == 0)) {
         continue;
       }
       calls.push_back(call);
@@ -2306,7 +2307,30 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
       shape = activeIt->second;
     }
   }
+  // Copy the preserved masks keyed by the old CallBase* before any rewrite
+  // path erases the call; rewriteCallOuts must never receive a dangling key.
+  std::map<llvm::GlobalVariable *, llvm::APInt> preservedMasks;
+  auto preservedIt = CallsitePreservedMasks.find(&call);
+  if (preservedIt != CallsitePreservedMasks.end()) {
+    preservedMasks = preservedIt->second;
+  }
   if (shape == nullptr) {
+    // 0 参/空 shape 的声明调用（如 declare void @asm_nop()）没有可重写的
+    // 签名槽，但 preserves 掩码非空时 call_out 仍必须走 throughMask 直通，
+    // 不能留给 rewriteBody 落成 clobber_read；保留原 call 与声明签名。
+    if (callee == nullptr || !callee->isDeclaration() ||
+        preservedMasks.empty()) {
+      return;
+    }
+    std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
+    std::vector<llvm::CallInst *> callOuts = callOutsAfter(&call);
+    for (llvm::CallInst *node : callIns) {
+      node->eraseFromParent();
+    }
+    SignatureShape emptyShape;
+    rewriteCallOuts(callee, emptyShape, &call, /*externalCallee=*/true,
+                    callOuts, &preservedMasks);
+    ++Summary.CallsRewritten;
     return;
   }
   std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
@@ -2335,7 +2359,7 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
       }
       if (!callOuts.empty()) {
         rewriteCallOuts(callee, *shape, &call, /*externalCallee=*/false,
-                        callOuts);
+                        callOuts, &preservedMasks);
       }
       ++Summary.CallsRewritten;
       return;
@@ -2346,7 +2370,8 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
     for (llvm::CallInst *node : callIns) {
       node->eraseFromParent();
     }
-    rewriteCallOuts(callee, *shape, &call, externalCallee, callOuts);
+    rewriteCallOuts(callee, *shape, &call, externalCallee, callOuts,
+                    &preservedMasks);
     ++Summary.CallsRewritten;
     return;
   }
@@ -2397,7 +2422,8 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
   }
   call.eraseFromParent();
   ++Summary.CallsRewritten;
-  rewriteCallOuts(newCallee, *shape, callPointer, externalCallee, callOuts);
+  rewriteCallOuts(newCallee, *shape, callPointer, externalCallee, callOuts,
+                  &preservedMasks);
   // 新调用已提交并替换旧调用：此时才允许按 100% sound 护栏清理被尾调用
   // 栈实参消费的入口栈槽 store。同一 store 可能被多个子槽共享，按 store
   // 聚合所有被消费字节区间，只有并集完整覆盖整条 store 才允许删除。
@@ -2460,6 +2486,11 @@ void InterfaceRewriter::rewriteIndirectCall(llvm::CallBase &call) {
     return;
   }
   const SignatureShape &shape = shapeIt->second;
+  std::map<llvm::GlobalVariable *, llvm::APInt> preservedMasks;
+  auto preservedIt = CallsitePreservedMasks.find(&call);
+  if (preservedIt != CallsitePreservedMasks.end()) {
+    preservedMasks = preservedIt->second;
+  }
   std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
   std::vector<llvm::CallInst *> callOuts = callOutsAfter(&call);
   llvm::IRBuilder<> builder(&call);
@@ -2506,12 +2537,15 @@ void InterfaceRewriter::rewriteIndirectCall(llvm::CallBase &call) {
   ++Summary.CallsRewritten;
   // 间接 callee 的寄存器状态不可知，按外部 callee 处理：调用后未由返回槽
   // 覆盖的位才落 clobber_read。
-  rewriteCallOuts(nullptr, shape, newCall, /*externalCallee=*/true, callOuts);
+  rewriteCallOuts(nullptr, shape, newCall, /*externalCallee=*/true, callOuts,
+                  &preservedMasks);
 }
 
 void InterfaceRewriter::rewriteCallOuts(llvm::Function *callee, const SignatureShape &shape,
                      llvm::Instruction *newCall, bool externalCallee,
-                     llvm::ArrayRef<llvm::CallInst *> outs) {
+                     llvm::ArrayRef<llvm::CallInst *> outs,
+                     const std::map<llvm::GlobalVariable *, llvm::APInt>
+                         *preservedMasks) {
   if (outs.empty()) {
     return;
   }
@@ -2557,7 +2591,29 @@ void InterfaceRewriter::rewriteCallOuts(llvm::Function *callee, const SignatureS
     llvm::APInt defined(regWidth, 0);
     if (externalCallee) {
       // 外部 callee 的寄存器状态不可知：保守认为全部被改写。
-      defined = llvm::APInt::getAllOnes(regWidth);
+      llvm::APInt preserved(regWidth, 0);
+      if (preservedMasks != nullptr) {
+        auto maskIt = preservedMasks->find(info->Global);
+        if (maskIt != preservedMasks->end()) {
+          preserved = maskIt->second.zextOrTrunc(regWidth);
+        }
+      }
+      defined = llvm::APInt::getAllOnes(regWidth) & ~preserved;
+      // 返回槽位永远按返回提取，绝不被 throughMask 覆盖。
+      llvm::APInt explicitReturnSlotMask(regWidth, 0);
+      for (const NativeSignatureSlot &slot : shape.Returns) {
+        if (slot.Unit == nullptr || slot.Unit->Global != info->Global ||
+            slot.SizeBits == 0 || slot.OffsetBits >= regWidth) {
+          continue;
+        }
+        unsigned usable = std::min<unsigned>(
+            slot.SizeBits, regWidth - slot.OffsetBits);
+        explicitReturnSlotMask |=
+            llvm::APInt::getLowBitsSet(regWidth, usable)
+                .shl(slot.OffsetBits)
+                .zextOrTrunc(regWidth);
+      }
+      defined |= explicitReturnSlotMask;
     } else if (facts != nullptr) {
       auto regIt = facts->find(unitName(info->Global));
       if (regIt != facts->end()) {
@@ -2637,6 +2693,28 @@ void InterfaceRewriter::rewriteCallOuts(llvm::Function *callee, const SignatureS
       if (!(uncovered & callOutObservedMask(node, width)).isZero()) {
         fallback = registerRead(builder, info->Global, offset, width,
                                 unitName(info->Global) + ".clobber_read");
+        if (fallback != nullptr) {
+          // 全宽 masked-pre part 会被 assembleBits 记成覆盖整宽，单靠
+          // fallback 参数会被跳过；这里显式按未覆盖位掩码并成独立 part，
+          // 保证部分位 preserved、部分位 clobbered 时绝不用 0 冒充当
+          // clobber 位。
+          llvm::Value *fallbackBits = bitsOf(builder, fallback, width);
+          if (fallbackBits != nullptr) {
+            llvm::Value *maskedFallback = builder.CreateAnd(
+                fallbackBits,
+                llvm::ConstantInt::get(
+                    llvm::IntegerType::get(Module.getContext(), width),
+                    uncovered),
+                unitName(info->Global) + ".clobber_read.mask");
+            parts.emplace_back(maskedFallback, 0, width);
+            for (unsigned bit = 0; bit < width; ++bit) {
+              if (uncovered[bit]) {
+                coveredBits.insert(bit);
+              }
+            }
+            fallback = nullptr;
+          }
+        }
       }
     }
     llvm::Value *assembled =

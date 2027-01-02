@@ -32,6 +32,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <algorithm>
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -1647,6 +1648,355 @@ readCallsiteIndirectReturnHintMetadata(const llvm::CallBase &call) {
   return specs;
 }
 
+namespace {
+
+bool isOpaquePreservesCall(const llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee != nullptr) {
+    return callee->isDeclaration();
+  }
+  return !call.isInlineAsm();
+}
+
+bool isDefinedInternalPreservesCallee(const llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  return callee != nullptr && !callee->isDeclaration();
+}
+
+llvm::APInt preservedSlotRangeMask(unsigned regWidth, uint64_t offset,
+                                   unsigned sizeBits) {
+  if (regWidth == 0) {
+    return llvm::APInt();
+  }
+  if (sizeBits == 0 || offset >= regWidth) {
+    return llvm::APInt(regWidth, 0);
+  }
+  unsigned usable =
+      std::min<unsigned>(sizeBits, regWidth - static_cast<unsigned>(offset));
+  if (usable == 0) {
+    return llvm::APInt(regWidth, 0);
+  }
+  return llvm::APInt::getLowBitsSet(regWidth, usable)
+      .shl(static_cast<unsigned>(offset))
+      .zextOrTrunc(regWidth);
+}
+
+llvm::APInt masksForRegisterSlots(
+    llvm::ArrayRef<NativeRegisterSlotSpec> specs,
+    llvm::GlobalVariable *global, unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    llvm::Module &module, bool skipForbidden) {
+  llvm::APInt mask =
+      regWidth == 0 ? llvm::APInt() : llvm::APInt(regWidth, 0);
+  if (regWidth == 0 || global == nullptr) {
+    return mask;
+  }
+  for (const NativeRegisterSlotSpec &spec : specs) {
+    if (skipForbidden && isForbiddenPreservesRegisterName(spec.Register)) {
+      continue;
+    }
+    std::optional<NativeSignatureSlot> slot =
+        explicitRegisterSlot(spec, units, module);
+    if (!slot || slot->Unit == nullptr || slot->Unit->Global != global) {
+      continue;
+    }
+    if (skipForbidden &&
+        isForbiddenPreservesRegisterName(slot->Unit->Name)) {
+      continue;
+    }
+    mask |= preservedSlotRangeMask(regWidth, slot->OffsetBits,
+                                   slot->SizeBits);
+  }
+  return mask;
+}
+
+struct PreservesHintEntry {
+  std::string Register;
+  unsigned Width = 0;
+  unsigned Offset = 0;
+};
+
+std::optional<std::vector<PreservesHintEntry>>
+readCallsitePreservesHintEntries(const llvm::CallBase &call) {
+  llvm::MDNode *node = call.getMetadata("notdec.callsite_preserves_hint");
+  if (node == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<PreservesHintEntry> entries;
+  entries.reserve(node->getNumOperands());
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *nodeEntry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (nodeEntry == nullptr ||
+        (nodeEntry->getNumOperands() != 2 &&
+         nodeEntry->getNumOperands() != 3)) {
+      return std::nullopt;
+    }
+    auto *name = llvm::dyn_cast_or_null<llvm::MDString>(
+        nodeEntry->getOperand(0).get());
+    auto *widthValue = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        nodeEntry->getOperand(1).get());
+    if (name == nullptr || name->getString().empty() ||
+        widthValue == nullptr) {
+      return std::nullopt;
+    }
+    auto *widthConstant =
+        llvm::dyn_cast_or_null<llvm::ConstantInt>(widthValue->getValue());
+    if (widthConstant == nullptr ||
+        widthConstant->getValue().getActiveBits() > 32) {
+      return std::nullopt;
+    }
+    PreservesHintEntry entry;
+    entry.Register = name->getString().str();
+    entry.Width = static_cast<unsigned>(widthConstant->getZExtValue());
+    if (nodeEntry->getNumOperands() == 3) {
+      auto *offsetValue = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+          nodeEntry->getOperand(2).get());
+      if (offsetValue == nullptr) {
+        return std::nullopt;
+      }
+      auto *offsetConstant =
+          llvm::dyn_cast_or_null<llvm::ConstantInt>(offsetValue->getValue());
+      if (offsetConstant == nullptr ||
+          offsetConstant->getValue().getActiveBits() > 32) {
+        return std::nullopt;
+      }
+      entry.Offset = static_cast<unsigned>(offsetConstant->getZExtValue());
+    }
+    entries.push_back(std::move(entry));
+  }
+  return entries;
+}
+
+llvm::APInt masksForPreservesHintEntries(
+    llvm::ArrayRef<PreservesHintEntry> entries,
+    llvm::GlobalVariable *global, unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    llvm::Module &module) {
+  llvm::APInt mask(regWidth, 0);
+  if (regWidth == 0 || global == nullptr) {
+    return mask;
+  }
+  for (const PreservesHintEntry &entry : entries) {
+    if (isForbiddenPreservesRegisterName(entry.Register)) {
+      continue;
+    }
+    NativeRegisterSlotSpec spec;
+    spec.Register = entry.Register;
+    spec.Width = entry.Width;
+    std::optional<NativeSignatureSlot> slot =
+        explicitRegisterSlot(spec, units, module);
+    if (!slot || slot->Unit == nullptr || slot->Unit->Global != global) {
+      continue;
+    }
+    if (isForbiddenPreservesRegisterName(slot->Unit->Name)) {
+      continue;
+    }
+    unsigned width = entry.Width != 0 ? entry.Width : slot->SizeBits;
+    mask |= preservedSlotRangeMask(regWidth, entry.Offset, width);
+  }
+  return mask;
+}
+
+} // namespace
+
+void attachCallsitePreservesHintMetadata(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints,
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        &functionPreserves,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures,
+    const NativeExternalPrototypeMap *prototypes) {
+  llvm::LLVMContext &context = module.getContext();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      // Clear stale snapshot metadata unconditionally before recomputing from
+      // the current configuration (including when there are no hints at all).
+      call->setMetadata("notdec.callsite_preserves_hint", nullptr);
+      const NativeCallsiteHint *hint =
+          hints.empty() ? nullptr : findNativeCallsiteHint(*call, hints);
+      bool wantsMetadata = false;
+      if (hint != nullptr && hint->Preserves.has_value()) {
+        if (isDefinedInternalPreservesCallee(*call)) {
+          llvm::errs()
+              << "warning: ignoring callsite preserves hint on defined "
+                 "internal callee '"
+              << call->getCalledFunction()->getName() << "' in '"
+              << function.getName() << "'\n";
+        } else if (isOpaquePreservesCall(*call)) {
+          wantsMetadata = true;
+        }
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && callee->isDeclaration()) {
+        auto it = functionPreserves.find(callee->getName().str());
+        if (it != functionPreserves.end()) {
+          wantsMetadata = true;
+        }
+      }
+      if (!wantsMetadata || !isOpaquePreservesCall(*call)) {
+        continue;
+      }
+      std::vector<llvm::Metadata *> entries;
+      for (const RegisterUnit *unitPtr : unitsInNameOrder(units)) {
+        llvm::GlobalVariable *global = unitPtr->Global;
+        unsigned regWidth = registerBitWidth(*unitPtr);
+        if (regWidth == 0 || global == nullptr) {
+          continue;
+        }
+        llvm::APInt effective = resolveCallsitePreservedMask(
+            call, global, regWidth, units, abi, hints, functionPreserves,
+            module, prototypes, pinnedSignatures);
+        if (effective.isZero()) {
+          continue;
+        }
+        unsigned bit = 0;
+        while (bit < regWidth) {
+          if (!effective[bit]) {
+            ++bit;
+            continue;
+          }
+          unsigned start = bit;
+          while (bit < regWidth && effective[bit]) {
+            ++bit;
+          }
+          unsigned runWidth = bit - start;
+          llvm::SmallVector<llvm::Metadata *, 3> fields;
+          fields.push_back(llvm::MDString::get(context, unitPtr->Name));
+          fields.push_back(llvm::ConstantAsMetadata::get(
+              llvm::ConstantInt::get(llvm::Type::getInt32Ty(context),
+                                     runWidth)));
+          if (start != 0) {
+            fields.push_back(llvm::ConstantAsMetadata::get(
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(context),
+                                       start)));
+          }
+          entries.push_back(llvm::MDNode::get(context, fields));
+        }
+      }
+      if (!entries.empty()) {
+        call->setMetadata("notdec.callsite_preserves_hint",
+                          llvm::MDNode::get(context, entries));
+      }
+    }
+  }
+}
+
+std::optional<std::vector<NativeRegisterSlotSpec>>
+readCallsitePreservesHintMetadata(const llvm::CallBase &call) {
+  std::optional<std::vector<PreservesHintEntry>> entries =
+      readCallsitePreservesHintEntries(call);
+  if (!entries) {
+    return std::nullopt;
+  }
+  std::vector<NativeRegisterSlotSpec> specs;
+  specs.reserve(entries->size());
+  for (const PreservesHintEntry &entry : *entries) {
+    if (entry.Offset != 0) {
+      return std::nullopt;
+    }
+    NativeRegisterSlotSpec spec;
+    spec.Register = entry.Register;
+    spec.Width = entry.Width;
+    specs.push_back(std::move(spec));
+  }
+  return specs;
+}
+
+llvm::APInt resolveCallsitePreservedMask(
+    const llvm::CallBase *owner, llvm::GlobalVariable *global,
+    unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, llvm::ArrayRef<NativeCallsiteHint> callsiteHints,
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        &functionPreserves,
+    llvm::Module &module,
+    const NativeExternalPrototypeMap *prototypes,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures) {
+  if (regWidth == 0) {
+    return llvm::APInt();
+  }
+  llvm::APInt zero(regWidth, 0);
+  if (owner == nullptr || global == nullptr ||
+      !isOpaquePreservesCall(*owner)) {
+    return zero;
+  }
+  auto unitIt = units.find(global);
+  const std::string unitName =
+      unitIt != units.end() ? unitIt->second.Name : global->getName().str();
+  if (!abi.StackPointer.empty() && unitName == abi.StackPointer) {
+    return zero;
+  }
+  if (isForbiddenPreservesRegisterName(unitName) ||
+      isForbiddenPreservesRegisterName(global->getName())) {
+    return zero;
+  }
+  llvm::Function *callee = owner->getCalledFunction();
+  const NativeCallsiteHint *matchedHint =
+      callsiteHints.empty() ? nullptr
+                            : findNativeCallsiteHint(*owner, callsiteHints);
+  llvm::APInt preserved(regWidth, 0);
+  if (matchedHint != nullptr && matchedHint->Preserves.has_value()) {
+    preserved |=
+        masksForRegisterSlots(*matchedHint->Preserves, global, regWidth,
+                              units, module, /*skipForbidden=*/true);
+  }
+  if (callee != nullptr) {
+    auto functionIt = functionPreserves.find(callee->getName().str());
+    if (functionIt != functionPreserves.end()) {
+      preserved |=
+          masksForRegisterSlots(functionIt->second, global, regWidth,
+                                units, module, /*skipForbidden=*/true);
+    }
+  }
+  if (std::optional<std::vector<PreservesHintEntry>> metadataEntries =
+          readCallsitePreservesHintEntries(*owner)) {
+    preserved |= masksForPreservesHintEntries(
+        *metadataEntries, global, regWidth, units, module);
+  }
+  if (preserved.isZero()) {
+    return preserved;
+  }
+  llvm::APInt explicitReturnMask(regWidth, 0);
+  if (matchedHint != nullptr && matchedHint->Returns.has_value()) {
+    explicitReturnMask |=
+        masksForRegisterSlots(*matchedHint->Returns, global, regWidth,
+                              units, module, /*skipForbidden=*/false);
+  }
+  if (std::optional<std::vector<NativeRegisterSlotSpec>> metadataReturns =
+          readCallsiteIndirectReturnHintMetadata(*owner)) {
+    explicitReturnMask |=
+        masksForRegisterSlots(*metadataReturns, global, regWidth, units,
+                              module, /*skipForbidden=*/false);
+  }
+  if (callee != nullptr && pinnedSignatures != nullptr) {
+    auto pinIt = pinnedSignatures->find(callee->getName().str());
+    if (pinIt != pinnedSignatures->end()) {
+      explicitReturnMask |=
+          masksForRegisterSlots(pinIt->second.Returns, global, regWidth,
+                                units, module, /*skipForbidden=*/false);
+    }
+  }
+  if (callee != nullptr && prototypes != nullptr) {
+    if (const NativeExternalPrototype *prototype =
+            lookupNativeExternalPrototype(*prototypes,
+                                          callee->getName())) {
+      explicitReturnMask |=
+          explicitPrototypeReturnMask(*prototype, global, regWidth, units,
+                                      abi, module);
+    }
+  }
+  preserved &= ~explicitReturnMask;
+  return preserved;
+}
+
 
 namespace {
 
@@ -2571,7 +2921,7 @@ void finalizeExternalAndIndirectCallShapes(
   warnUnmatchedNativeCallsiteHints(
       module, callsiteHints, [](const NativeCallsiteHint &hint) {
         return hint.Params.has_value() || hint.Returns.has_value() ||
-               hint.NoReturn.has_value();
+               hint.Preserves.has_value() || hint.NoReturn.has_value();
       });
   attachNativeIndirectInputMetadata(module, indirectInputs);
 }
@@ -2888,6 +3238,12 @@ runNativeLocalRegisterSSA(llvm::Module &module,
         call->setMetadata("notdec.vararg_tail_inputs", nullptr);
       }
     }
+    // 不透明调用点的 preserves 提示在符号边界构建完成后固化成临时
+    // metadata，供只读 Phase 2/3（含仅凭快照起跑）按同一掩码语义消费。
+    attachCallsitePreservesHintMetadata(module, options.CallsiteHints,
+                                        options.FunctionPreserves, units, abi,
+                                        &options.PinnedSignatures,
+                                        &externalPrototypes);
 
     // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
     // quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
@@ -2933,6 +3289,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       LocalSsaEffectSummaryOptions effectOptions;
       effectOptions.IgnoredRegisters = builderOptions.IgnoredRegisters;
       effectOptions.Prototypes = &externalPrototypes;
+      effectOptions.CallsiteHints = options.CallsiteHints;
+      effectOptions.FunctionPreserves = options.FunctionPreserves;
+      effectOptions.PinnedSignatures = options.PinnedSignatures;
       effectOptions.TargetFunctions = &varArgTargets;
       effectOptions.IgnoreInternalVarArgCallIns = true;
       effectOptions.AbiInputsOnly = true;
@@ -3081,6 +3440,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     LocalSsaEffectSummaryOptions effectOptions;
     effectOptions.IgnoredRegisters = builderOptions.IgnoredRegisters;
     effectOptions.Prototypes = &externalPrototypes;
+    effectOptions.CallsiteHints = options.CallsiteHints;
+    effectOptions.FunctionPreserves = options.FunctionPreserves;
+    effectOptions.PinnedSignatures = options.PinnedSignatures;
     std::map<llvm::Function *, FunctionSummaryFacts> ssaFacts =
         computeLocalSsaEffectSummary(module, units, abi, effectOptions);
     attachLocalSsaEffectSummaryMetadata(

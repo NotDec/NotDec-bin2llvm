@@ -1,5 +1,7 @@
 #include "notdec-bin2llvm/core/NativePipeline.h"
 
+#include "passes/register/RegisterEliminationInternal.h"
+
 #include <cstdlib>
 
 #include "notdec-bin2llvm/core/NativeIROverride.h"
@@ -38,6 +40,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 
 #include <filesystem>
+#include <algorithm>
 #include <system_error>
 #include <utility>
 
@@ -128,6 +131,205 @@ bool moduleHasRegister(const llvm::Module &Module, llvm::StringRef Name) {
   return false;
 }
 
+llvm::GlobalVariable *findLiftedRegisterGlobal(llvm::Module &Module,
+                                               llvm::StringRef Name) {
+  auto isLifted = [](const llvm::GlobalVariable *Global) {
+    return Global != nullptr &&
+           Global->getMetadata("notdec.register") != nullptr;
+  };
+  if (llvm::GlobalVariable *Exact = Module.getNamedGlobal(Name)) {
+    if (isLifted(Exact) || Exact->getName() == Name) {
+      return Exact;
+    }
+  }
+  // lifting 只保留最宽的寄存器 global（XMM0 -> ZMM0）。
+  for (llvm::StringRef Prefix : {llvm::StringRef("XMM"),
+                                 llvm::StringRef("YMM")}) {
+    if (!Name.starts_with(Prefix)) {
+      continue;
+    }
+    llvm::StringRef Rest = Name.drop_front(Prefix.size());
+    size_t Digits = 0;
+    while (Digits < Rest.size() && Rest[Digits] >= '0' &&
+           Rest[Digits] <= '9') {
+      ++Digits;
+    }
+    if (Digits == 0) {
+      continue;
+    }
+    std::string Candidate = ("ZMM" + Rest.take_front(Digits)).str();
+    if (llvm::GlobalVariable *Wide = Module.getNamedGlobal(Candidate)) {
+      return Wide;
+    }
+  }
+  return nullptr;
+}
+
+unsigned liftedRegisterWidth(const llvm::GlobalVariable *Global) {
+  if (Global == nullptr) {
+    return 0;
+  }
+  if (auto *Integer =
+          llvm::dyn_cast<llvm::IntegerType>(Global->getValueType())) {
+    return Integer->getBitWidth();
+  }
+  return static_cast<unsigned>(Global->getValueType()->getScalarSizeInBits());
+}
+
+unsigned defaultPreservesSlotWidth(llvm::StringRef Name,
+                                   unsigned RegisterWidth) {
+  if (Name.starts_with("XMM")) {
+    return std::min(128u, RegisterWidth);
+  }
+  if (Name.starts_with("YMM")) {
+    return std::min(256u, RegisterWidth);
+  }
+  if (Name.starts_with("ZMM")) {
+    return std::min(512u, RegisterWidth);
+  }
+  return RegisterWidth;
+}
+
+llvm::APInt preservesSlotMask(llvm::GlobalVariable *Global,
+                              const NativeRegisterSlotSpec &Spec) {
+  unsigned RegisterWidth = liftedRegisterWidth(Global);
+  if (RegisterWidth == 0) {
+    return llvm::APInt();
+  }
+  unsigned Width = Spec.Width != 0
+                       ? Spec.Width
+                       : defaultPreservesSlotWidth(Spec.Register,
+                                                   RegisterWidth);
+  Width = std::min(Width, RegisterWidth);
+  if (Width == 0) {
+    return llvm::APInt(RegisterWidth, 0);
+  }
+  return llvm::APInt::getLowBitsSet(RegisterWidth, Width);
+}
+
+bool validatePreservesSlots(
+    llvm::Module &Module,
+    const std::vector<NativeRegisterSlotSpec> &Specs, llvm::StringRef Path,
+    std::string &Error) {
+  for (const NativeRegisterSlotSpec &Spec : Specs) {
+    if (isForbiddenPreservesRegisterName(Spec.Register)) {
+      Error = (Path + ": forbidden register '" + Spec.Register +
+               "' (preserves cannot declare stack pointer, flags, or TLS "
+               "registers)")
+                  .str();
+      return false;
+    }
+    llvm::GlobalVariable *Global =
+        findLiftedRegisterGlobal(Module, Spec.Register);
+    if (Global == nullptr ||
+        Global->getMetadata("notdec.register") == nullptr) {
+      Error = (Path + ": register '" + Spec.Register +
+               "' is not a lifted register global")
+                  .str();
+      return false;
+    }
+    unsigned RegisterWidth = liftedRegisterWidth(Global);
+    if (RegisterWidth == 0) {
+      Error = (Path + ": register '" + Spec.Register +
+               "' has unknown bit width")
+                  .str();
+      return false;
+    }
+    if (Spec.Width != 0) {
+      if (Spec.Width % 8 != 0) {
+        Error = (Path + ": register '" + Spec.Register +
+                 "' width must be a multiple of 8 bits")
+                    .str();
+        return false;
+      }
+      if (Spec.Width > RegisterWidth) {
+        Error = (Path + ": register '" + Spec.Register + "' width " +
+                 llvm::Twine(Spec.Width) + " exceeds register width " +
+                 llvm::Twine(RegisterWidth))
+                    .str();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool checkPreservesReturnConflicts(
+    llvm::Module &Module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &Units,
+    const std::vector<NativeRegisterSlotSpec> &Preserves,
+    const std::vector<NativeRegisterSlotSpec> &Returns, llvm::StringRef Path,
+    std::string &Error) {
+  auto resolveGlobal = [&](const NativeRegisterSlotSpec &Spec) {
+    if (const RegisterUnit *Unit =
+            resolveRegisterUnitByName(Units, Spec.Register)) {
+      return Unit->Global;
+    }
+    return findLiftedRegisterGlobal(Module, Spec.Register);
+  };
+  for (const NativeRegisterSlotSpec &Preserved : Preserves) {
+    llvm::GlobalVariable *PreservedGlobal = resolveGlobal(Preserved);
+    if (PreservedGlobal == nullptr) {
+      continue;
+    }
+    llvm::APInt PreservedMask =
+        preservesSlotMask(PreservedGlobal, Preserved);
+    for (const NativeRegisterSlotSpec &Returned : Returns) {
+      llvm::GlobalVariable *ReturnedGlobal = resolveGlobal(Returned);
+      if (ReturnedGlobal == nullptr ||
+          ReturnedGlobal != PreservedGlobal) {
+        continue;
+      }
+      llvm::APInt ReturnedMask =
+          preservesSlotMask(ReturnedGlobal, Returned);
+      if (!(PreservedMask & ReturnedMask).isZero()) {
+        Error = (Path + ": conflicts with returns on register '" +
+                 Preserved.Register + "'")
+                    .str();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool checkPreservesPrototypeConflicts(
+    llvm::Module &Module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &Units,
+    const AbiFacts &Abi,
+    const std::vector<NativeRegisterSlotSpec> &Preserves,
+    const NativeExternalPrototype &Prototype, llvm::StringRef Path,
+    std::string &Error) {
+  for (const NativeRegisterSlotSpec &Preserved : Preserves) {
+    llvm::GlobalVariable *PreservedGlobal = nullptr;
+    if (const RegisterUnit *Unit =
+            resolveRegisterUnitByName(Units, Preserved.Register)) {
+      PreservedGlobal = Unit->Global;
+    } else {
+      PreservedGlobal =
+          findLiftedRegisterGlobal(Module, Preserved.Register);
+    }
+    if (PreservedGlobal == nullptr) {
+      continue;
+    }
+    unsigned RegisterWidth = liftedRegisterWidth(PreservedGlobal);
+    if (RegisterWidth == 0) {
+      continue;
+    }
+    llvm::APInt PreservedMask =
+        preservesSlotMask(PreservedGlobal, Preserved);
+    llvm::APInt ReturnMask = explicitPrototypeReturnMask(
+        Prototype, PreservedGlobal, RegisterWidth, Units, Abi, Module);
+    if (!(PreservedMask & ReturnMask).isZero()) {
+      Error = (Path + ": conflicts with returns on register '" +
+               Preserved.Register + "'")
+                  .str();
+      return false;
+    }
+  }
+  return true;
+}
+
 bool validateSignaturePin(const llvm::Module &Module,
                           const NativeSignaturePin &Pin,
                           llvm::StringRef Path, std::string &Error) {
@@ -151,6 +353,59 @@ bool validateSignaturePin(const llvm::Module &Module,
 }
 
 bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
+  NativeExternalPrototypeMap EffectivePrototypes =
+      defaultNativeExternalPrototypes();
+  // Stage-level external_prototypes files participate in prototype validation
+  // in appearance order (deduplicated by resolved path); explicit inline
+  // prototypes layer last.
+  std::set<std::string> LoadedStagePrototypeFiles;
+  for (size_t I = 0; I < Context.Config.Pipeline.size(); ++I) {
+    const NativeStageConfig &Stage = Context.Config.Pipeline[I];
+    std::string StagePrototypePath;
+    switch (Stage.Kind) {
+    case NativeStageKind::LocalRegisterSSA:
+      StagePrototypePath = Stage.LocalRegisterSSA.ResolvedExternalPrototypes;
+      break;
+    case NativeStageKind::RegisterDemandAnalysis:
+      StagePrototypePath = Stage.RegisterDemand.ResolvedExternalPrototypes;
+      break;
+    case NativeStageKind::RegisterInterfaceRewrite:
+      StagePrototypePath =
+          Stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes;
+      break;
+    default:
+      break;
+    }
+    if (StagePrototypePath.empty() ||
+        !LoadedStagePrototypeFiles.insert(StagePrototypePath).second) {
+      continue;
+    }
+    std::string PrototypeError;
+    std::optional<NativeExternalPrototypeMap> Loaded =
+        loadNativeExternalPrototypesFileJson(StagePrototypePath,
+                                             PrototypeError);
+    if (!Loaded) {
+      Error = "pipeline[" + std::to_string(I) +
+              "].options.external_prototypes: " + PrototypeError;
+      return false;
+    }
+    for (auto &[Name, Prototype] : *Loaded) {
+      EffectivePrototypes[Name] = std::move(Prototype);
+    }
+  }
+  for (const auto &[Name, Prototype] : Context.ExternalPrototypes) {
+    EffectivePrototypes[Name] = Prototype;
+  }
+  std::map<llvm::GlobalVariable *, RegisterUnit> RegisterUnits;
+  AbiFacts Abi;
+  bool RegisterModelReady = false;
+  auto ensureRegisterModel = [&]() {
+    if (!RegisterModelReady) {
+      RegisterUnits = collectRegisterUnits(Context.Module);
+      Abi = collectAbiFacts(Context.Module, RegisterUnits);
+      RegisterModelReady = true;
+    }
+  };
   for (size_t I = 0; I < Context.Config.Functions.size(); ++I) {
     const NativeFunctionConfig &Claim = Context.Config.Functions[I];
     std::string Path =
@@ -178,7 +433,61 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
                 "functions[" + std::to_string(I) + "].signature", Error)) {
           return false;
         }
+        auto ExistingPreserves = Context.FunctionPreserves.find(Name);
+        if (ExistingPreserves != Context.FunctionPreserves.end()) {
+          ensureRegisterModel();
+          if (!checkPreservesReturnConflicts(
+                  Context.Module, RegisterUnits, ExistingPreserves->second,
+                  Claim.Signature->Returns,
+                  "functions[" + std::to_string(I) + "].signature", Error)) {
+            return false;
+          }
+        }
         Context.PinnedSignatures[Name] = *Claim.Signature;
+      }
+      if (Claim.Preserves.has_value()) {
+        std::string PreservesPath =
+            "functions[" + std::to_string(I) + "].preserves";
+        if (!Function->isDeclaration()) {
+          Error = PreservesPath +
+                  ": only supported on declarations (defined internal "
+                  "functions are analyzed from IR)";
+          return false;
+        }
+        if (!validatePreservesSlots(Context.Module, *Claim.Preserves,
+                                    PreservesPath, Error)) {
+          return false;
+        }
+        if (Claim.Signature.has_value()) {
+          ensureRegisterModel();
+          if (!checkPreservesReturnConflicts(
+                  Context.Module, RegisterUnits, *Claim.Preserves,
+                  Claim.Signature->Returns, PreservesPath, Error)) {
+            return false;
+          }
+        }
+        auto PinnedIt = Context.PinnedSignatures.find(Name);
+        if (PinnedIt != Context.PinnedSignatures.end()) {
+          ensureRegisterModel();
+          if (!checkPreservesReturnConflicts(
+                  Context.Module, RegisterUnits, *Claim.Preserves,
+                  PinnedIt->second.Returns, PreservesPath, Error)) {
+            return false;
+          }
+        }
+        if (const NativeExternalPrototype *Prototype =
+                lookupNativeExternalPrototype(EffectivePrototypes, Name)) {
+          ensureRegisterModel();
+          if (!checkPreservesPrototypeConflicts(
+                  Context.Module, RegisterUnits, Abi, *Claim.Preserves,
+                  *Prototype, PreservesPath, Error)) {
+            return false;
+          }
+        }
+        std::vector<NativeRegisterSlotSpec> &Destination =
+            Context.FunctionPreserves[Name];
+        Destination.insert(Destination.end(), Claim.Preserves->begin(),
+                           Claim.Preserves->end());
       }
       if (Claim.AbiConvention == NativeFunctionConfig::Abi::External) {
         Context.ForcedExternalAbiFunctions.insert(Name);
@@ -186,6 +495,36 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
       } else if (Claim.AbiConvention == NativeFunctionConfig::Abi::Internal) {
         Context.ForcedInternalAbiFunctions.insert(Name);
         Context.ForcedExternalAbiFunctions.erase(Name);
+      }
+    }
+  }
+  // 直接 callsite 的 preserves 必须与目标函数的有效返回槽（Pinned
+  // signature 或生效外部原型的显式/TypedReturn 返回槽）位级互斥。
+  for (size_t I = 0; I < Context.CallsiteHints.size(); ++I) {
+    const NativeCallsiteHint &Hint = Context.CallsiteHints[I];
+    if (!Hint.Preserves.has_value() || Hint.Indirect ||
+        Hint.Callee.empty()) {
+      continue;
+    }
+    std::string PreservesPath =
+        "callsites[" + std::to_string(I) + "].preserves";
+    auto PinnedIt = Context.PinnedSignatures.find(Hint.Callee);
+    if (PinnedIt != Context.PinnedSignatures.end()) {
+      ensureRegisterModel();
+      if (!checkPreservesReturnConflicts(
+              Context.Module, RegisterUnits, *Hint.Preserves,
+              PinnedIt->second.Returns, PreservesPath, Error)) {
+        return false;
+      }
+    }
+    if (const NativeExternalPrototype *Prototype =
+            lookupNativeExternalPrototype(EffectivePrototypes,
+                                          Hint.Callee)) {
+      ensureRegisterModel();
+      if (!checkPreservesPrototypeConflicts(
+              Context.Module, RegisterUnits, Abi, *Hint.Preserves,
+              *Prototype, PreservesPath, Error)) {
+        return false;
       }
     }
   }
@@ -341,6 +680,8 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
           : Config.ResolvedExternalPrototypes;
   Options.ExternalPrototypes = Context.ExternalPrototypes;
   Options.CallsiteHints = Context.CallsiteHints;
+  Options.FunctionPreserves = Context.FunctionPreserves;
+  Options.PinnedSignatures = Context.PinnedSignatures;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }
@@ -368,6 +709,7 @@ bool runRegisterDemandAnalysisStage(const NativeStageConfig &Stage,
   Options.ExternalPrototypes = Context.ExternalPrototypes;
   Options.PinnedSignatures = Context.PinnedSignatures;
   Options.CallsiteHints = Context.CallsiteHints;
+  Options.FunctionPreserves = Context.FunctionPreserves;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
   for (const std::string &Register : Config.IgnoredRegisters) {
@@ -402,6 +744,7 @@ bool runRegisterInterfaceRewriteStage(const NativeStageConfig &Stage,
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
   Options.CallsiteHints = Context.CallsiteHints;
+  Options.FunctionPreserves = Context.FunctionPreserves;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }

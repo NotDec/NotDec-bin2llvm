@@ -36,6 +36,7 @@ NativeRegisterInterfaceRewriteSummary InterfaceRewriter::run() {
   gatherIndirectCallsiteShapes();
   warnUnmatchedCallsiteHints(Module, Options.CallsiteHints);
   cacheCallsiteHints();
+  cacheCallsitePreservedMasks();
   refineInternalStackParams();
   if (Options.DryRun) {
     reportShapes();
@@ -67,6 +68,41 @@ void InterfaceRewriter::cacheCallsiteHints() {
       if (const NativeCallsiteHint *hint =
               findCallsiteHint(*call, Options.CallsiteHints)) {
         CallsiteHintsByCall[call] = hint;
+      }
+    }
+  }
+}
+
+void InterfaceRewriter::cacheCallsitePreservedMasks() {
+  CallsitePreservedMasks.clear();
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      const bool opaque =
+          callee != nullptr ? callee->isDeclaration() : !call->isInlineAsm();
+      if (!opaque) {
+        continue;
+      }
+      for (const auto &[global, unit] : Units) {
+        (void)unit;
+        auto widthIt = Widths.find(global);
+        if (widthIt == Widths.end() || widthIt->second == 0) {
+          continue;
+        }
+        llvm::APInt mask = resolveCallsitePreservedMask(
+            call, global, widthIt->second, Units, Abi,
+            Options.CallsiteHints, Options.FunctionPreserves, Module,
+            &Prototypes, &Options.PinnedSignatures);
+        if (!mask.isZero()) {
+          CallsitePreservedMasks[call][global] = std::move(mask);
+        }
       }
     }
   }
@@ -659,6 +695,7 @@ void InterfaceRewriter::gatherDemandAndShapes() {
   demandOptions.ExternalPrototypes = Options.ExternalPrototypes;
   demandOptions.PinnedSignatures = Options.PinnedSignatures;
   demandOptions.CallsiteHints = Options.CallsiteHints;
+  demandOptions.FunctionPreserves = Options.FunctionPreserves;
   demandOptions.ForcedExternalAbiFunctions =
       Options.ForcedExternalAbiFunctions;
   demandOptions.ForcedInternalAbiFunctions =

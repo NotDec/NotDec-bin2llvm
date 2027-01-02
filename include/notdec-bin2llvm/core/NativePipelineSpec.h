@@ -74,6 +74,8 @@ struct NativeFunctionConfig {
   Abi AbiConvention = Abi::Unset;
   // 可选：直接钉死输入/输出寄存器，跳过寄存器 SSA 的形状推断。
   std::optional<NativeSignaturePin> Signature;
+  // 可选：声明级 preserved 寄存器槽（仅允许声明 isDeclaration()）。
+  std::optional<std::vector<NativeRegisterSlotSpec>> Preserves;
 };
 
 // --- 各 stage 的 options ----------------------------------------------------

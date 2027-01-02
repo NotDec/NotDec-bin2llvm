@@ -748,6 +748,19 @@ std::string mapLegacyX86ReturnRegisterForAbi(
     llvm::StringRef registerName,
     const std::vector<std::string> &integerOutputRegisters);
 
+// Explicit prototype return-slot bit mask for `global` (register coordinates).
+// ReturnSlots take precedence and are mapped through
+// mapLegacyX86ReturnRegisterForAbi before resolving; otherwise an explicit
+// TypedReturn maps to the active ABI's primary integer/float return slot (or
+// ST0 for long double).  Prototypes without explicit ReturnSlots/TypedReturn
+// (only arity/MaxReturnRegisters) yield zero: an unspecified default return is
+// not an explicit conflict.
+llvm::APInt explicitPrototypeReturnMask(
+    const NativeExternalPrototype &prototype,
+    llvm::GlobalVariable *global, unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, llvm::Module &module);
+
 const AbiFacts::RegisterSlot *floatAbiInputSlotForUnit(const AbiFacts &abi,
                                                        llvm::StringRef name);
 
@@ -937,6 +950,39 @@ void attachCallsiteIndirectReturnHintMetadata(
 
 std::optional<std::vector<NativeRegisterSlotSpec>>
 readCallsiteIndirectReturnHintMetadata(const llvm::CallBase &call);
+
+// 局部 SSA -> Phase 2/3 的不透明调用点 preserved 寄存器交接。仅对间接调用
+// 或声明调用（callee == nullptr || callee->isDeclaration()）附加；若 callsite
+// hint 指向已定义内部函数则 warning 并忽略。metadata 格式：
+//   !notdec.callsite_preserves_hint = !{!{!"R10", i32 64}, ...}
+void attachCallsitePreservesHintMetadata(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints,
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        &functionPreserves,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures =
+        nullptr,
+    const NativeExternalPrototypeMap *prototypes = nullptr);
+
+std::optional<std::vector<NativeRegisterSlotSpec>>
+readCallsitePreservesHintMetadata(const llvm::CallBase &call);
+
+// 解析不透明调用点对某个寄存器 global 的 preserved 位掩码（寄存器坐标）。
+// 合并 CallsiteHints、FunctionPreserves 与 Phase 1 固化的 metadata fallback，
+// 跳过 SP/标志/TLS 寄存器，并扣除该调用点的显式返回掩码（绝不让同一位
+// 既返回又直通）。
+llvm::APInt resolveCallsitePreservedMask(
+    const llvm::CallBase *owner, llvm::GlobalVariable *global,
+    unsigned regWidth,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, llvm::ArrayRef<NativeCallsiteHint> callsiteHints,
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        &functionPreserves,
+    llvm::Module &module,
+    const NativeExternalPrototypeMap *prototypes = nullptr,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures =
+        nullptr);
 
 void inferIndirectCallInputs(
     const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
@@ -1502,6 +1548,12 @@ struct LocalSsaEffectSummaryOptions {
   // 为 true 时只求解 Abi.Inputs 里的寄存器（跳过 flags、callee-saved、
   // RAX、ZMM8..ZMM15），用于只需固定 ABI 输入前缀的 vararg 事实。
   bool AbiInputsOnly = false;
+  // 以下字段统一追加在结构体末尾，保持原有字段相对顺序不变（测试镜像
+  // 结构体必须保持同一布局）。
+  std::vector<NativeCallsiteHint> CallsiteHints;
+  std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+      FunctionPreserves;
+  std::map<std::string, NativeSignaturePin> PinnedSignatures;
 };
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeLocalSsaEffectSummary(
@@ -1528,7 +1580,12 @@ void populateLocalSsaExitOriginFacts(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
     const NativeExternalPrototypeMap *prototypes,
-    const std::set<std::string> &ignoredRegisters);
+    const std::set<std::string> &ignoredRegisters,
+    llvm::ArrayRef<NativeCallsiteHint> callsiteHints = {},
+    const std::map<std::string, std::vector<NativeRegisterSlotSpec>>
+        *functionPreserves = nullptr,
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures =
+        nullptr);
 
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeQuickRegisterPreScan(
