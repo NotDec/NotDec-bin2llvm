@@ -69,18 +69,7 @@ struct CanaryConditionMatch {
 
 bool accessMatchesRegister(const llvm::MDNode *access,
                            llvm::StringRef registerName) {
-  if (access == nullptr) {
-    return false;
-  }
-  if (auto name = mdField(access, "name")) {
-    if (*name == registerName) {
-      return true;
-    }
-  }
-  if (auto base = mdField(access, "base")) {
-    return *base == registerName;
-  }
-  return false;
+  return nativeMetadataMatchesRegister(access, registerName);
 }
 
 std::string registerName(const llvm::GlobalVariable &global) {
@@ -1458,10 +1447,7 @@ bool storeIsFailCallSetup(llvm::StoreInst &store, llvm::BasicBlock &block) {
   }
   // The fail block is followed by a noreturn __stack_chk_fail call, so writing
   // a lifted register global before it has no observable memory side effect.
-  if (auto *registerGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
-          store.getPointerOperand()->stripPointerCasts());
-      registerGlobal != nullptr &&
-      registerGlobal->getMetadata("notdec.register") != nullptr) {
+  if (nativeRegisterGlobalFromPointer(store.getPointerOperand()) != nullptr) {
     return true;
   }
   // Never allow a store through a pointer that reaches a non-register global:

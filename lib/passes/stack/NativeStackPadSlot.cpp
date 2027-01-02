@@ -3115,10 +3115,19 @@ private:
 
   static bool overlapsRange(int64_t offset, uint64_t size, int64_t low,
                             int64_t high) {
-    __int128 low128 = static_cast<__int128>(offset);
-    __int128 high128 = low128 + static_cast<__int128>(size);
-    return low128 < static_cast<__int128>(high) &&
-           high128 > static_cast<__int128>(low);
+    if (size == 0 || high <= low) {
+      return false;
+    }
+    const __int128 width =
+        static_cast<__int128>(high) - static_cast<__int128>(low);
+    if (width <= static_cast<__int128>(UINT64_MAX)) {
+      return nativeByteRangesOverlap(offset, size, low,
+                                     static_cast<uint64_t>(width));
+    }
+    const __int128 start = static_cast<__int128>(offset);
+    const __int128 end = start + static_cast<__int128>(size);
+    return start < static_cast<__int128>(high) &&
+           end > static_cast<__int128>(low);
   }
 
   static bool isLongDoubleStoreValue(const llvm::StoreInst &store) {

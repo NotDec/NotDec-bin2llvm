@@ -14,6 +14,7 @@ class CallBase;
 class DataLayout;
 class Function;
 class GlobalVariable;
+class MDNode;
 class Value;
 } // namespace llvm
 
@@ -56,6 +57,17 @@ llvm::GlobalVariable *nativeRegisterGlobalFromPointer(llvm::Value *value);
 // Prefer the `name=` field in `!notdec.register`; fall back to the global's
 // IR name when the metadata or field is missing/empty.
 std::string nativeRegisterName(const llvm::GlobalVariable &global);
+// True when `access` metadata names `registerName` via its `name=` or `base=`
+// fields.  A null node never matches.
+bool nativeMetadataMatchesRegister(const llvm::MDNode *access,
+                                   llvm::StringRef registerName);
+
+// Affine integer decomposition: peel up to `maxDepth` layers of add/sub with
+// one constant operand (add either side, sub right side only; constant width
+// <= 64, overflow checked), returning {root, offset} with value = root +
+// offset.  A null value yields {nullptr, 0}.
+std::pair<llvm::Value *, int64_t>
+nativeDecomposeAffineInt(llvm::Value *value, unsigned maxDepth = 16);
 
 // Phase 1-3 shared callsite stack-argument offset mapping.
 // Read the Phase 1 frozen `!notdec.callsite_sp_offset` metadata (relative to

@@ -283,8 +283,6 @@ private:
                                         int64_t frameOffset, uint64_t size,
                                         uint64_t *outRelativeBytes = nullptr);
 
-  std::pair<llvm::Value *, int64_t> decomposeAffineInt(llvm::Value *value);
-
   std::optional<int64_t> resolveDynamicSpAddress(
       llvm::Value *pointer, llvm::Value *spRoot, int64_t spConst,
       const llvm::DataLayout &layout);

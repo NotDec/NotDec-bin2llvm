@@ -322,7 +322,6 @@ private:
   callerFrameOffsetForStackSlot(llvm::CallBase &call,
                                 const NativeSignatureSlot &slot);
   llvm::ArrayRef<NativeSignatureSlot> outgoingStackSlots(llvm::CallBase &call);
-  std::pair<llvm::Value *, int64_t> decomposeAffineInt(llvm::Value *value);
   std::optional<int64_t>
   resolveDynamicSpAddress(llvm::Value *pointer, llvm::Value *spRoot,
                           int64_t spConst, const llvm::DataLayout &layout);

@@ -11,6 +11,8 @@
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/ValueHandle.h"
 
+#include <limits>
+
 namespace notdec::bin2llvm {
 // 单测通过 PromoteSlots=false 在提升前直接检查拆出 alloca 的对齐。
 void splitNonEscapingNativeStackSlotsForTest(
@@ -12267,6 +12269,168 @@ bool testCanaryEpilogueDummyPopInstAfterTailCallKept() {
                   "module failed verifier after after-tailcall pop test");
 }
 
+bool testNativeMetadataMatchesRegister() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  bool ok = true;
+  auto makeMetadata = [&](std::initializer_list<llvm::StringRef> fields) {
+    llvm::SmallVector<llvm::Metadata *, 4> operands;
+    for (llvm::StringRef field : fields) {
+      operands.push_back(llvm::MDString::get(context, field));
+    }
+    return llvm::MDNode::get(context, operands);
+  };
+
+  llvm::MDNode *named = makeMetadata({"base=RDI", "name=RAX"});
+  ok &= expect(nativeMetadataMatchesRegister(named, "RAX"),
+               "nativeMetadataMatchesRegister did not match name field");
+  ok &= expect(nativeMetadataMatchesRegister(named, "RDI"),
+               "nativeMetadataMatchesRegister did not match base field");
+  ok &= expect(!nativeMetadataMatchesRegister(named, "RBX"),
+               "nativeMetadataMatchesRegister matched a different register");
+
+  llvm::MDNode *baseOnly = makeMetadata({"base=RSI"});
+  ok &= expect(nativeMetadataMatchesRegister(baseOnly, "RSI"),
+               "nativeMetadataMatchesRegister did not match base-only field");
+  ok &= expect(!nativeMetadataMatchesRegister(baseOnly, "RAX"),
+               "nativeMetadataMatchesRegister matched wrong base-only field");
+
+  llvm::MDNode *nameOnly = makeMetadata({"name=RCX"});
+  ok &= expect(nativeMetadataMatchesRegister(nameOnly, "RCX"),
+               "nativeMetadataMatchesRegister did not match name-only field");
+  ok &= expect(!nativeMetadataMatchesRegister(nameOnly, "RDI"),
+               "nativeMetadataMatchesRegister matched wrong name-only field");
+
+  llvm::MDNode *unrelated = makeMetadata({"space=register", "offset=0"});
+  ok &= expect(!nativeMetadataMatchesRegister(unrelated, "RAX"),
+               "nativeMetadataMatchesRegister matched metadata without "
+               "name/base");
+  ok &= expect(!nativeMetadataMatchesRegister(nullptr, "RAX"),
+               "nativeMetadataMatchesRegister accepted null metadata");
+  return ok;
+}
+
+bool testNativeDecomposeAffineInt() {
+  using namespace notdec::bin2llvm;
+  llvm::LLVMContext context;
+  llvm::Module module("native-decompose-affine-int", context);
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i128Type = llvm::Type::getInt128Ty(context);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {i64Type, i64Type, i128Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "affine_probe", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *x = function->getArg(0);
+  llvm::Value *y = function->getArg(1);
+  llvm::Value *wide = function->getArg(2);
+  auto i64 = [&](int64_t value) {
+    return llvm::ConstantInt::getSigned(i64Type, value);
+  };
+  bool ok = true;
+
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(nullptr);
+    ok &= expect(root == nullptr && offset == 0,
+                 "nativeDecomposeAffineInt did not handle null safely");
+  }
+
+  llvm::Value *nested = builder.CreateAdd(x, i64(5), "nested.add");
+  nested = builder.CreateSub(nested, i64(3), "nested.sub");
+  nested = builder.CreateAdd(nested, i64(10), "nested.add2");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(nested);
+    ok &= expect(root == x && offset == 12,
+                 "nativeDecomposeAffineInt did not fold nested add/sub");
+  }
+
+  llvm::Value *leftAdd = builder.CreateAdd(i64(9), x, "left.add");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(leftAdd);
+    ok &= expect(root == x && offset == 9,
+                 "nativeDecomposeAffineInt did not fold left constant add");
+  }
+
+  llvm::Value *leftSub = builder.CreateSub(i64(9), x, "left.sub");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(leftSub);
+    ok &= expect(root == leftSub && offset == 0,
+                 "nativeDecomposeAffineInt folded left constant sub");
+  }
+
+  llvm::Value *mixed = builder.CreateAdd(x, y, "mixed.add");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(mixed);
+    ok &= expect(root == mixed && offset == 0,
+                 "nativeDecomposeAffineInt folded non-constant add");
+  }
+
+  llvm::Value *wideAdd = builder.CreateAdd(
+      wide, llvm::ConstantInt::getSigned(i128Type, 5), "wide.add");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(wideAdd);
+    ok &= expect(root == wideAdd && offset == 0,
+                 "nativeDecomposeAffineInt folded >64-bit constant");
+  }
+
+  llvm::Value *chain = x;
+  for (int i = 0; i < 5; ++i) {
+    chain = builder.CreateAdd(chain, i64(1), "depth.add");
+  }
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(chain, 0);
+    ok &= expect(root == chain && offset == 0,
+                 "nativeDecomposeAffineInt maxDepth=0 folded a layer");
+  }
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(chain, 3);
+    ok &= expect(root != nullptr && root != chain && offset == 3,
+                 "nativeDecomposeAffineInt did not stop at maxDepth");
+    auto [restRoot, restOffset] = nativeDecomposeAffineInt(root);
+    ok &= expect(restRoot == x && restOffset == 2,
+                 "nativeDecomposeAffineInt maxDepth truncation lost remaining "
+                 "layers");
+  }
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(chain);
+    ok &= expect(root == x && offset == 5,
+                 "nativeDecomposeAffineInt did not fold full chain");
+  }
+
+  llvm::Value *maxInner = builder.CreateAdd(
+      x, i64(std::numeric_limits<int64_t>::max()), "overflow.add.inner");
+  llvm::Value *maxOuter = builder.CreateAdd(maxInner, i64(1), "overflow.add");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(maxOuter);
+    ok &= expect(root == maxInner && offset == 1,
+                 "nativeDecomposeAffineInt ignored positive add overflow");
+  }
+
+  llvm::Value *minInner = builder.CreateAdd(
+      x, i64(std::numeric_limits<int64_t>::min()), "overflow.neg.inner");
+  llvm::Value *minOuter =
+      builder.CreateSub(minInner, i64(1), "overflow.neg.outer");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(minOuter);
+    ok &= expect(root == minInner && offset == -1,
+                 "nativeDecomposeAffineInt ignored negative add overflow");
+  }
+
+  llvm::Value *subMin = builder.CreateSub(
+      x, i64(std::numeric_limits<int64_t>::min()), "overflow.sub.min");
+  {
+    auto [root, offset] = nativeDecomposeAffineInt(subMin);
+    ok &= expect(root == subMin && offset == 0,
+                 "nativeDecomposeAffineInt ignored sub overflow");
+  }
+
+  builder.CreateRetVoid();
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -12427,5 +12591,7 @@ int main() {
   ok &= testCanaryEpilogueDummyPopMaskedCompareKept();
   ok &= testCanaryEpilogueDummyPopRemovedFrameAllocaSafe();
   ok &= testCanaryEpilogueDummyPopInstAfterTailCallKept();
+  ok &= testNativeMetadataMatchesRegister();
+  ok &= testNativeDecomposeAffineInt();
   return ok ? 0 : 1;
 }

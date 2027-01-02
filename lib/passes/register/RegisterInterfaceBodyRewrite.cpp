@@ -666,67 +666,6 @@ llvm::StoreInst *InterfaceRewriter::findStackStoreBefore(llvm::CallBase &call,
   return reaching.front().first;
 }
 
-// 仿射整数分解：剥离带常量操作数的 add/sub（最多 16 层，带溢出检查），
-// 返回 {基底值, 常量偏移}，使 base = root + constOffset。
-std::pair<llvm::Value *, int64_t> InterfaceRewriter::decomposeAffineInt(llvm::Value *value) {
-  llvm::Value *root = value;
-  int64_t offset = 0;
-  for (unsigned depth = 0; depth < 16; ++depth) {
-    auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(root);
-    if (binary == nullptr) {
-      break;
-    }
-    auto signedConstant = [](llvm::Value *operand, int64_t &result) -> bool {
-      auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
-      if (constant == nullptr || constant->getBitWidth() > 64) {
-        return false;
-      }
-      result = constant->getSExtValue();
-      return true;
-    };
-    int64_t constant = 0;
-    if (binary->getOpcode() == llvm::Instruction::Add) {
-      if (signedConstant(binary->getOperand(1), constant)) {
-        if ((constant > 0 &&
-             offset > std::numeric_limits<int64_t>::max() - constant) ||
-            (constant < 0 &&
-             offset < std::numeric_limits<int64_t>::min() - constant)) {
-          break;
-        }
-        offset += constant;
-        root = binary->getOperand(0);
-        continue;
-      }
-      if (signedConstant(binary->getOperand(0), constant)) {
-        if ((constant > 0 &&
-             offset > std::numeric_limits<int64_t>::max() - constant) ||
-            (constant < 0 &&
-             offset < std::numeric_limits<int64_t>::min() - constant)) {
-          break;
-        }
-        offset += constant;
-        root = binary->getOperand(1);
-        continue;
-      }
-      break;
-    }
-    if (binary->getOpcode() == llvm::Instruction::Sub &&
-        signedConstant(binary->getOperand(1), constant)) {
-      if ((constant > 0 &&
-           offset < std::numeric_limits<int64_t>::min() + constant) ||
-          (constant < 0 &&
-           offset > std::numeric_limits<int64_t>::max() + constant)) {
-        break;
-      }
-      offset -= constant;
-      root = binary->getOperand(0);
-      continue;
-    }
-    break;
-  }
-  return {root, offset};
-}
-
 // 把指针解析为相对动态 SP（spRoot + spConst）的字节偏移：穿透 pointer
 // casts、GEP 常量字节偏移与 inttoptr，整数基底经仿射分解后必须与
 // spRoot 是同一 SSA 值。
@@ -763,7 +702,7 @@ std::optional<int64_t> InterfaceRewriter::resolveDynamicSpAddress(
     }
     return std::nullopt;
   }
-  auto [root, constOffset] = decomposeAffineInt(current);
+  auto [root, constOffset] = nativeDecomposeAffineInt(current);
   if (root == spRoot) {
     __int128 total =
         static_cast<__int128>(gepOffset) + constOffset - spConst;
@@ -851,7 +790,7 @@ llvm::StoreInst *InterfaceRewriter::findDynamicStackStoreBefore(llvm::CallBase &
     return nullptr;
   }
   const llvm::DataLayout &layout = Module.getDataLayout();
-  auto [spRoot, spConst] = decomposeAffineInt(spValue);
+  auto [spRoot, spConst] = nativeDecomposeAffineInt(spValue);
   const int64_t wantedEnd = delta + static_cast<int64_t>(size);
   NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
   llvm::GlobalVariable *stackPointer =
@@ -1019,7 +958,7 @@ bool InterfaceRewriter::canLoadDynamicStackSlotBefore(llvm::CallBase &call,
     return false;
   }
   const llvm::DataLayout &layout = Module.getDataLayout();
-  auto [spRoot, spConst] = decomposeAffineInt(spValue);
+  auto [spRoot, spConst] = nativeDecomposeAffineInt(spValue);
   const int64_t wantedEnd = delta + static_cast<int64_t>(size);
   NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
   llvm::GlobalVariable *stackPointer =

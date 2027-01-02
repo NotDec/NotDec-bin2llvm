@@ -51,27 +51,11 @@ struct StackFrameAddressValue {
 
 bool accessMatchesRegister(const llvm::MDNode *access,
                            llvm::StringRef registerName) {
-  if (access == nullptr) {
-    return false;
-  }
-  if (auto name = mdField(access, "name")) {
-    if (*name == registerName) {
-      return true;
-    }
-  }
-  if (auto base = mdField(access, "base")) {
-    return *base == registerName;
-  }
-  return false;
+  return nativeMetadataMatchesRegister(access, registerName);
 }
 
 std::string registerName(const llvm::GlobalVariable &global) {
-  if (auto name = mdField(global.getMetadata("notdec.register"), "name")) {
-    if (!name->empty()) {
-      return *name;
-    }
-  }
-  return global.getName().str();
+  return nativeRegisterName(global);
 }
 
 bool isRegisterAccess(const llvm::Instruction &inst,

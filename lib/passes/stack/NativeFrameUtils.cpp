@@ -501,6 +501,77 @@ std::string nativeRegisterName(const llvm::GlobalVariable &global) {
   return global.getName().str();
 }
 
+bool nativeMetadataMatchesRegister(const llvm::MDNode *access,
+                                   llvm::StringRef registerName) {
+  if (access == nullptr) {
+    return false;
+  }
+  if (auto name = mdField(access, "name")) {
+    if (*name == registerName) {
+      return true;
+    }
+  }
+  if (auto base = mdField(access, "base")) {
+    return *base == registerName;
+  }
+  return false;
+}
+
+std::pair<llvm::Value *, int64_t>
+nativeDecomposeAffineInt(llvm::Value *value, unsigned maxDepth) {
+  llvm::Value *root = value;
+  int64_t offset = 0;
+  for (unsigned depth = 0; depth < maxDepth; ++depth) {
+    auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(root);
+    if (binary == nullptr) {
+      break;
+    }
+    auto signedConstant = [](llvm::Value *operand,
+                             int64_t &result) -> bool {
+      auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+      if (constant == nullptr || constant->getBitWidth() > 64) {
+        return false;
+      }
+      result = constant->getSExtValue();
+      return true;
+    };
+    int64_t constant = 0;
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      if (signedConstant(binary->getOperand(1), constant)) {
+        int64_t next = 0;
+        if (__builtin_add_overflow(offset, constant, &next)) {
+          break;
+        }
+        offset = next;
+        root = binary->getOperand(0);
+        continue;
+      }
+      if (signedConstant(binary->getOperand(0), constant)) {
+        int64_t next = 0;
+        if (__builtin_add_overflow(offset, constant, &next)) {
+          break;
+        }
+        offset = next;
+        root = binary->getOperand(1);
+        continue;
+      }
+      break;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Sub &&
+        signedConstant(binary->getOperand(1), constant)) {
+      int64_t next = 0;
+      if (__builtin_sub_overflow(offset, constant, &next)) {
+        break;
+      }
+      offset = next;
+      root = binary->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return {root, offset};
+}
+
 std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {
   llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
   if (node == nullptr || node->getNumOperands() != 1) {
