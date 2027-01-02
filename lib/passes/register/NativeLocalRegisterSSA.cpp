@@ -2814,6 +2814,7 @@ parseVarArgTailInputsMetadata(const llvm::CallBase &call) {
 // 汇总外部声明形状与间接调用输入槽，并把结果挂到模块 metadata 上。
 void finalizeExternalAndIndirectCallShapes(
     llvm::Module &module,
+    const AbiFacts &abi,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     const std::set<std::string> &inferredExternalCallees,
@@ -2893,6 +2894,10 @@ void finalizeExternalAndIndirectCallShapes(
                            std::vector<NativeRegisterCallInputSlot>{});
   }
   // 用户显式给出的间接调用输入槽覆盖静态推断：空列表同样合法（0 参）。
+  // 未给 Params 但给了 StackArgBytes 时，按 ABI 栈实参窗口
+  // [baseOffset, baseOffset + stack_arg_bytes) 裁剪推断出的栈输入槽：
+  // baseOffset 取 StackInputsInOrder 中同栈空间条目的最小 Offset，统一
+  // 覆盖 SysV（8）、Win64（40）和尾调用；窗口外的补位/对齐槽不属于实参。
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
@@ -2904,18 +2909,30 @@ void finalizeExternalAndIndirectCallShapes(
       }
       const NativeCallsiteHint *hint =
           findNativeCallsiteHint(*call, callsiteHints);
-      if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
+      if (hint == nullptr || !hint->Indirect) {
         continue;
       }
-      std::vector<NativeRegisterCallInputSlot> slots;
-      for (const NativeRegisterSlotSpec &spec : *hint->Params) {
-        std::optional<NativeRegisterCallInputSlot> slot =
-            callInputSlotForHintParam(spec, units, module);
-        if (slot) {
-          slots.push_back(std::move(*slot));
+      if (hint->Params.has_value()) {
+        std::vector<NativeRegisterCallInputSlot> slots;
+        for (const NativeRegisterSlotSpec &spec : *hint->Params) {
+          std::optional<NativeRegisterCallInputSlot> slot =
+              callInputSlotForHintParam(spec, units, module);
+          if (slot) {
+            slots.push_back(std::move(*slot));
+          }
         }
+        indirectInputs[call] = std::move(slots);
+        continue;
       }
-      indirectInputs[call] = std::move(slots);
+      if (!hint->StackArgBytes.has_value()) {
+        continue;
+      }
+      auto inputsIt = indirectInputs.find(call);
+      if (inputsIt == indirectInputs.end()) {
+        continue;
+      }
+      filterIndirectStackSlotsByStackArgBytes(inputsIt->second,
+                                              *hint->StackArgBytes, abi);
     }
   }
   warnUnmatchedNativeCallsiteHints(
@@ -2927,6 +2944,49 @@ void finalizeExternalAndIndirectCallShapes(
 }
 
 } // namespace
+
+void filterIndirectStackSlotsByStackArgBytes(
+    std::vector<NativeRegisterCallInputSlot> &slots, uint64_t stackArgBytes,
+    const AbiFacts &abi) {
+  // 非 8 字节倍数说明调用点栈实参区契约不完整：保守不裁。
+  if (stackArgBytes % 8 != 0) {
+    return;
+  }
+  slots.erase(
+      std::remove_if(
+          slots.begin(), slots.end(),
+          [&](const NativeRegisterCallInputSlot &slot) {
+            if (slot.Kind != NativeRegisterCallInputSlotKind::Stack) {
+              return false;
+            }
+            // 每个栈空间的实参区起点以 ABI 栈 pentry 的最小偏移为准
+            // （SysV 8、Win64 40），不能用 StackShift 代替；找不到匹配空间
+            // 时保守保留该槽。
+            std::optional<uint64_t> baseOffset;
+            for (const AbiFacts::StackSlot &entry : abi.StackInputsInOrder) {
+              if (entry.Space != slot.StackSpace) {
+                continue;
+              }
+              if (!baseOffset || entry.Offset < *baseOffset) {
+                baseOffset = entry.Offset;
+              }
+            }
+            if (!baseOffset) {
+              return false;
+            }
+            if (slot.StackOffset < *baseOffset) {
+              return true;
+            }
+            const uint64_t relative = slot.StackOffset - *baseOffset;
+            const uint64_t slotBytes =
+                slot.StackSize != 0
+                    ? static_cast<uint64_t>(slot.StackSize)
+                    : (static_cast<uint64_t>(slot.SizeBits) + 7) / 8;
+            return slotBytes == 0 || relative > stackArgBytes ||
+                   slotBytes > stackArgBytes - relative;
+          }),
+      slots.end());
+}
 
 NativeLocalRegisterSSASummary
 runNativeLocalRegisterSSA(llvm::Module &module,
@@ -3188,7 +3248,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
              std::vector<NativeRegisterCallInputSlot>>
         indirectInputs;
     finalizeExternalAndIndirectCallShapes(
-        module, units, callsites, inferredExternalCallees,
+        module, abi, units, callsites, inferredExternalCallees,
         externalShapes, externalCallsiteShapes, options.CallsiteHints,
         inferredDeclarationShapes, indirectInputs);
 

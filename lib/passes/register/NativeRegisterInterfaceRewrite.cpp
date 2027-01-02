@@ -1,4 +1,5 @@
 #include "RegisterInterfaceRewriteInternal.h"
+#include "notdec-bin2llvm/core/NativePipelineSpec.h"
 
 namespace notdec::bin2llvm {
 
@@ -565,8 +566,17 @@ void InterfaceRewriter::gatherIndirectCallsiteShapes() {
         call->getCalledFunction() != nullptr) {
       continue;
     }
+    std::vector<NativeRegisterCallInputSlot> filteredInputs = inputs;
+    if (const NativeCallsiteHint *hint =
+            findNativeCallsiteHint(*call, Options.CallsiteHints)) {
+      if (hint->Indirect && !hint->Params.has_value() &&
+          hint->StackArgBytes.has_value()) {
+        filterIndirectStackSlotsByStackArgBytes(
+            filteredInputs, *hint->StackArgBytes, Abi);
+      }
+    }
     SignatureShape shape;
-    for (const NativeRegisterCallInputSlot &input : inputs) {
+    for (const NativeRegisterCallInputSlot &input : filteredInputs) {
       std::optional<NativeSignatureSlot> slot =
           makeSignatureSlotForCallInput(input, Units, Module.getContext());
       if (slot) {

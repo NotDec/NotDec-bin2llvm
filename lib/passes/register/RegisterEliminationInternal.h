@@ -943,6 +943,15 @@ readNativeIndirectInputMetadata(llvm::Module &module);
 
 void removeNativeIndirectInputMetadata(llvm::Module &module);
 
+// 按调用点 stack_arg_bytes 精确裁剪间接调用输入槽：只裁 Stack 槽，保留
+// ABI 栈实参窗口 [baseOffset, baseOffset + stackArgBytes) 内的槽。baseOffset
+// 取 abi.StackInputsInOrder 中同 StackSpace 条目的最小 Offset（SysV 8、
+// Win64 40），找不匹配空间时保守保留；stackArgBytes 非 8 字节倍数时保守
+// 不裁。Register 槽无条件保留。
+void filterIndirectStackSlotsByStackArgBytes(
+    std::vector<NativeRegisterCallInputSlot> &slots, uint64_t stackArgBytes,
+    const AbiFacts &abi);
+
 // 局部 SSA -> Phase 2/3 的间接调用返回槽提示交接。metadata 存在即表示用户
 // 显式写了 `returns`；空槽列表表示 `returns: []`（void 返回）。
 void attachCallsiteIndirectReturnHintMetadata(

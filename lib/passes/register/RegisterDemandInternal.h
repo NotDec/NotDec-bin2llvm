@@ -583,6 +583,10 @@ private:
       ProvenPreservedCalleeSavedGlobalCache;
   std::map<llvm::Function *, std::vector<NativeSignatureSlot>>
       CalleeStackParams;
+  // 间接调用保留下来的有效栈实参槽缓存；与 CalleeStackParams 一样按调用点
+  // 首次查询时构造并复用。
+  std::map<const llvm::CallBase *, std::vector<NativeSignatureSlot>>
+      IndirectCallStackParams;
   std::map<llvm::GlobalVariable *, RegisterUnit> Units;
   AbiFacts Abi;
   std::map<llvm::Function *, FunctionSummaryFacts> Facts;

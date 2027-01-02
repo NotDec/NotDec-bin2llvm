@@ -1285,7 +1285,39 @@ llvm::ArrayRef<NativeSignatureSlot>
 DemandAnalyzer::outgoingStackSlots(llvm::CallBase &call) {
   llvm::Function *callee = call.getCalledFunction();
   if (callee == nullptr) {
-    return {};
+    const llvm::CallBase *key = &call;
+    auto cached = IndirectCallStackParams.find(key);
+    if (cached != IndirectCallStackParams.end()) {
+      return cached->second;
+    }
+    std::vector<NativeSignatureSlot> stackSlots;
+    auto inputsIt = IndirectCallInputs.find(key);
+    if (inputsIt != IndirectCallInputs.end()) {
+      std::vector<NativeRegisterCallInputSlot> inputs = inputsIt->second;
+      if (!Options.CallsiteHints.empty()) {
+        if (const NativeCallsiteHint *hint =
+                findCallsiteHint(call, Options.CallsiteHints)) {
+          if (hint->Indirect && !hint->Params.has_value() &&
+              hint->StackArgBytes.has_value()) {
+            filterIndirectStackSlotsByStackArgBytes(
+                inputs, *hint->StackArgBytes, Abi);
+          }
+        }
+      }
+      for (const NativeRegisterCallInputSlot &input : inputs) {
+        if (input.Kind != NativeRegisterCallInputSlotKind::Stack) {
+          continue;
+        }
+        std::optional<NativeSignatureSlot> slot =
+            makeSignatureSlotForCallInput(input, Units, Module.getContext());
+        if (slot) {
+          stackSlots.push_back(std::move(*slot));
+        }
+      }
+    }
+    auto inserted =
+        IndirectCallStackParams.emplace(key, std::move(stackSlots)).first;
+    return inserted->second;
   }
   auto cached = CalleeStackParams.find(callee);
   if (cached == CalleeStackParams.end()) {

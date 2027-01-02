@@ -19488,6 +19488,748 @@ bool testUnsafeStackSlotLoadAfterUserOpCallNotReplaced() {
                    "test");
 }
 
+// 间接调用栈实参槽裁剪测试专用 ABI：RDI 是唯一寄存器输入，栈 pentry 从
+// stackOffset 起按 8 字节步进展开，StackShift=8。
+void attachIndirectStackArgBytesTestAbi(llvm::Module &module,
+                                        uint64_t stackOffset) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__summary_ssa_indirect_stack_arg_bytes_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  abi.Inputs.push_back(input);
+  addStackInput(abi, "stack", stackOffset, 8, 32);
+
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+
+  for (llvm::StringRef name : {"RBX", "RBP"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+struct IndirectStackArgBytesFixture {
+  llvm::Function *Caller = nullptr;
+  llvm::GlobalVariable *Rdx = nullptr;
+  llvm::GlobalVariable *Rsi = nullptr;
+};
+
+std::string indirectInputsMetadataText(const llvm::CallBase *call) {
+  if (call == nullptr) {
+    return {};
+  }
+  llvm::MDNode *node = call->getMetadata("notdec.indirect_inputs");
+  if (node == nullptr) {
+    return {};
+  }
+  const std::string prefix = "inputs=";
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text != nullptr && text->getString().starts_with(prefix)) {
+      return text->getString().drop_front(prefix.size()).str();
+    }
+  }
+  return {};
+}
+
+size_t encodedIndirectSlotCount(const std::string &text) {
+  if (text.empty()) {
+    return 0;
+  }
+  return 1 + static_cast<size_t>(std::count(text.begin(), text.end(), ';'));
+}
+
+// 构造间接调用点：推断槽集合为 RDI + stack+8（有效 8B 实参）+
+// stack+16（承载外部调用后 clobbered RDX 的补位槽）。
+IndirectStackArgBytesFixture createIndirectStackPadFixture(
+    llvm::Module &module, const char *callerName,
+    bool stackArgFromEntryRsi = false) {
+  llvm::LLVMContext &context = module.getContext();
+  attachIndirectStackArgBytesTestAbi(module, 8);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_stack_arg_bytes_fp");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(voidType, {ptrType}, false));
+  llvm::Function *clobber = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "indirect_stack_arg_bytes_clobber", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Value *entryRsi = stackArgFromEntryRsi
+                              ? loadRegister(builder, rsi, "RSI", "RSI.entry")
+                              : nullptr;
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *adjustedRsp = builder.CreateSub(
+      entryRsp, llvm::ConstantInt::get(i64Type, 16), "RSP.adjust");
+  storeRegister(builder, rsp, adjustedRsp, "RSP");
+  builder.CreateCall(clobber);
+  llvm::Value *rdxValue =
+      loadRegister(builder, rdx, "RDX", "RDX.clobber");
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1111), "RDI");
+  llvm::Value *validSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 16),
+      "outgoing.stack8.slot");
+  builder.CreateStore(
+      stackArgFromEntryRsi
+          ? entryRsi
+          : llvm::ConstantInt::get(i64Type, 0x2222333344445555ULL),
+      validSlot);
+  llvm::Value *padSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 24),
+      "outgoing.stack16.slot");
+  builder.CreateStore(rdxValue, padSlot);
+  builder.CreateCall(llvm::FunctionType::get(voidType, {}, false),
+                     functionPointer, {});
+  builder.CreateRetVoid();
+  return IndirectStackArgBytesFixture{caller, rdx, rsi};
+}
+
+notdec::bin2llvm::NativeCallsiteHint makeIndirectStackArgBytesHint(
+    llvm::StringRef callerName, uint64_t stackArgBytes) {
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = callerName.str();
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.StackArgBytes = stackArgBytes;
+  return hint;
+}
+
+// 正例 1：stack_arg_bytes=8 裁剪掉 stack+16 的补位槽（承载 clobbered RDX），
+// 不残留 RDX 读，同时 stack+8 的 8B 实参完整传入。
+bool testIndirectCallsiteStackArgBytesTrimsPadSlotEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-pad", context);
+  module.setDataLayout("e-p:64:64");
+  IndirectStackArgBytesFixture fixture = createIndirectStackPadFixture(
+      module, "indirect_stack_bytes_pad_caller");
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_stack_bytes_pad_caller", 8);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "indirect stack_arg_bytes=8 left boundary nodes");
+  llvm::Function *caller =
+      module.getFunction("indirect_stack_bytes_pad_caller");
+  ok &= expect(caller != nullptr,
+               "indirect stack_arg_bytes=8 caller is missing");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr, "indirect stack_arg_bytes call is missing");
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "stack_arg_bytes=8 did not trim the stack+16 pad slot");
+  if (call != nullptr && call->arg_size() == 2) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    const auto *stackArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "stack_arg_bytes=8 dropped the RDI register argument");
+    ok &= expect(stackArg != nullptr &&
+                     stackArg->getZExtValue() == 0x2222333344445555ULL,
+                 "stack_arg_bytes=8 did not pass the valid stack+8 argument");
+  }
+  ok &= expect(caller != nullptr &&
+                   !hasRegisterReadInstruction(*caller, fixture.Rdx),
+               "trimmed stack+16 pad slot left an RDX read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect stack_arg_bytes=8");
+}
+
+// 正例 1b：保留的 stack+8 实参来自 caller 入口 %RSI（不是常量）。M1 修复前
+// Phase 2 对间接调用直接返回空栈槽集合，%RSI 入口值不会被观察成形参，调用点
+// 也无法把入口参数传进间接调用；被裁掉的 stack+16 补位槽（RDX）不得被观察或
+// 残留寄存器读。
+bool testIndirectCallsiteStackArgBytesObservesEntryRegisterStackArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-entry-rsi", context);
+  module.setDataLayout("e-p:64:64");
+  IndirectStackArgBytesFixture fixture = createIndirectStackPadFixture(
+      module, "indirect_stack_bytes_entry_rsi_caller",
+      /*stackArgFromEntryRsi=*/true);
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_stack_bytes_entry_rsi_caller", 8);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  llvm::Function *phase1Caller =
+      module.getFunction("indirect_stack_bytes_entry_rsi_caller");
+  const llvm::CallBase *phase1Call =
+      phase1Caller != nullptr ? findIndirectCall(*phase1Caller) : nullptr;
+  const std::string phase1Inputs =
+      indirectInputsMetadataText(phase1Call);
+  bool ok = expect(phase1Call != nullptr,
+                   "entry RSI stack_arg_bytes call is missing after Phase 1");
+  ok &= expect(phase1Inputs.find("R,RDI,") != std::string::npos &&
+                   phase1Inputs.find("S,,stack,8,") != std::string::npos,
+               "Phase 1 metadata lost RDI or the valid stack+8 slot");
+  ok &= expect(phase1Inputs.find("S,,stack,16,") == std::string::npos,
+               "Phase 1 metadata kept the trimmed stack+16 pad slot");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module,
+                                                        demandOptions);
+  ok &= expect(demand.IrUnchanged,
+               "entry RSI stack_arg_bytes demand analysis modified module");
+  bool rsiEntryDemanded = false;
+  bool rdxEntryDemanded = false;
+  for (const auto &functionFacts : demand.Functions) {
+    if (functionFacts.FunctionName !=
+        "indirect_stack_bytes_entry_rsi_caller") {
+      continue;
+    }
+    if (auto it = functionFacts.Registers.find("RSI");
+        it != functionFacts.Registers.end()) {
+      rsiEntryDemanded = !it->second.EntryDemanded.isZero();
+    }
+    if (auto it = functionFacts.Registers.find("RDX");
+        it != functionFacts.Registers.end()) {
+      rdxEntryDemanded = !it->second.EntryDemanded.isZero();
+    }
+  }
+  ok &= expect(rsiEntryDemanded,
+               "Phase 2 did not observe entry RSI on the valid stack+8 slot");
+  ok &= expect(!rdxEntryDemanded,
+               "Phase 2 observed RDX through the trimmed stack+16 pad slot");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "entry RSI stack_arg_bytes left boundary nodes");
+  llvm::Function *caller =
+      module.getFunction("indirect_stack_bytes_entry_rsi_caller");
+  ok &= expect(caller != nullptr && caller->arg_size() == 1 &&
+                   caller->getArg(0)->getType()->isIntegerTy(64),
+               "caller did not expose the entry RSI stack argument parameter");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "entry RSI stack call did not keep RDI and stack+8 arguments");
+  if (call != nullptr && call->arg_size() == 2 && caller != nullptr &&
+      caller->arg_size() == 1) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "entry RSI stack call dropped the RDI register argument");
+    ok &= expect(call->getArgOperand(1) == caller->getArg(0),
+                 "entry RSI stack call did not forward the caller parameter");
+  }
+  ok &= expect(caller != nullptr &&
+                   !hasRegisterReadInstruction(*caller, fixture.Rsi) &&
+                   !hasRegisterReadInstruction(*caller, fixture.Rdx),
+               "entry RSI stack call kept an RSI or RDX register read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after entry RSI stack_arg_bytes");
+}
+
+// 正例 2：stack_arg_bytes=0 裁剪全部栈实参槽，寄存器实参槽保留。
+bool testIndirectCallsiteStackArgBytesZeroTrimsAllStackSlots() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-zero", context);
+  module.setDataLayout("e-p:64:64");
+  (void)createIndirectStackPadFixture(module,
+                                      "indirect_stack_bytes_zero_caller");
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_stack_bytes_zero_caller", 0);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "indirect stack_arg_bytes=0 left boundary nodes");
+  llvm::Function *caller =
+      module.getFunction("indirect_stack_bytes_zero_caller");
+  ok &= expect(caller != nullptr,
+               "indirect stack_arg_bytes=0 caller is missing");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr && call->arg_size() == 1,
+               "stack_arg_bytes=0 did not trim all stack argument slots");
+  if (call != nullptr && call->arg_size() == 1) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "stack_arg_bytes=0 dropped the RDI register argument");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect stack_arg_bytes=0");
+}
+
+// 正例 3：同时提供 Params 与 StackArgBytes 时，显式 Params 优先。
+bool testIndirectCallsiteParamsOverrideStackArgBytes() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-params", context);
+  module.setDataLayout("e-p:64:64");
+  (void)createIndirectStackPadFixture(
+      module, "indirect_stack_bytes_params_caller");
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_stack_bytes_params_caller", 0);
+  hint.Params = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RDI", 64}, {"RSI", 64}};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  llvm::Function *phase1Caller =
+      module.getFunction("indirect_stack_bytes_params_caller");
+  const llvm::CallBase *phase1Call =
+      phase1Caller != nullptr ? findIndirectCall(*phase1Caller) : nullptr;
+  const std::string phase1Inputs =
+      indirectInputsMetadataText(phase1Call);
+  bool ok = expect(phase1Call != nullptr &&
+                       phase1Call->getMetadata("notdec.indirect_inputs") !=
+                           nullptr,
+                   "Phase 1 did not attach indirect_inputs metadata");
+  ok &= expect(encodedIndirectSlotCount(phase1Inputs) == 2 &&
+                   phase1Inputs.find("R,RDI,") != std::string::npos &&
+                   phase1Inputs.find("R,RSI,") != std::string::npos &&
+                   phase1Inputs.find("S,") == std::string::npos,
+               "Phase 1 indirect_inputs metadata was not overridden by Params");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "indirect Params+StackArgBytes left boundary nodes");
+  llvm::Function *caller =
+      module.getFunction("indirect_stack_bytes_params_caller");
+  ok &= expect(caller != nullptr,
+               "indirect Params+StackArgBytes caller is missing");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "explicit Params did not take priority over StackArgBytes");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect Params+StackArgBytes");
+}
+
+// 负例 4：非 8 字节对齐的 StackArgBytes 被保守忽略，不误裁有效栈槽。
+bool testIndirectCallsiteUnalignedStackArgBytesIgnored() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-unaligned", context);
+  module.setDataLayout("e-p:64:64");
+  (void)createIndirectStackPadFixture(
+      module, "indirect_stack_bytes_unaligned_caller");
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_stack_bytes_unaligned_caller", 5);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "unaligned stack_arg_bytes left boundary nodes");
+  llvm::Function *caller =
+      module.getFunction("indirect_stack_bytes_unaligned_caller");
+  ok &= expect(caller != nullptr,
+               "unaligned stack_arg_bytes caller is missing");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "unaligned stack_arg_bytes=5 trimmed a valid stack slot");
+  if (call != nullptr && call->arg_size() == 3) {
+    bool sawValidStackArg = false;
+    for (const llvm::Use &arg : call->args()) {
+      const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(arg.get());
+      if (constant != nullptr &&
+          constant->getZExtValue() == 0x2222333344445555ULL) {
+        sawValidStackArg = true;
+      }
+    }
+    ok &= expect(sawValidStackArg,
+                 "unaligned stack_arg_bytes=5 lost the valid stack+8 arg");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unaligned stack_arg_bytes");
+}
+
+// 正例 5：标准 x86-64 ABI 下间接尾调用的栈实参基准仍是 stack+8：
+// stack_arg_bytes=8 保留 [entrySP+8] 的 8B 真实栈实参，裁剪 [entrySP+16]
+// 的补位槽。
+bool testIndirectTailCallsiteStackArgBytesUsesNoStackShift() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-tail-stack-arg-bytes", context);
+  module.setDataLayout("e-p:64:64");
+  attachIndirectStackArgBytesTestAbi(module, 8);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_tail_stack_arg_bytes_fp");
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "indirect_tail_stack_arg_bytes_caller", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  storeRegister(builder, rsp, entryRsp, "RSP");
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1111), "RDI");
+  llvm::Value *slot8 = builder.CreateIntToPtr(
+      builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 8),
+                        "outgoing.stack8.address"),
+      ptrType, "outgoing.stack8.ptr");
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0xaaaaaaaabbbbbbbbULL), slot8);
+  llvm::Value *slot16 = builder.CreateIntToPtr(
+      builder.CreateAdd(entryRsp, llvm::ConstantInt::get(i64Type, 16),
+                        "outgoing.stack16.address"),
+      ptrType, "outgoing.stack16.ptr");
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0xccccccccddddddddULL), slot16);
+  llvm::CallInst *tailCall = builder.CreateCall(
+      llvm::FunctionType::get(voidType, {}, false), functionPointer, {});
+  tailCall->setTailCall(true);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_tail_stack_arg_bytes_caller", 8);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "indirect tail stack_arg_bytes left boundary nodes");
+  caller = module.getFunction("indirect_tail_stack_arg_bytes_caller");
+  ok &= expect(caller != nullptr,
+               "indirect tail stack_arg_bytes caller is missing");
+  const llvm::CallBase *call =
+      caller != nullptr ? findIndirectCall(*caller) : nullptr;
+  ok &= expect(call != nullptr, "indirect tail stack_arg_bytes call missing");
+  ok &= expect(call != nullptr &&
+                   llvm::isa<llvm::CallInst>(call) &&
+                   llvm::cast<llvm::CallInst>(call)->isTailCall(),
+               "indirect tail call lost its tail marker");
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "tail stack_arg_bytes=8 did not keep stack+8 and trim stack+16");
+  if (call != nullptr && call->arg_size() == 2) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    const auto *stackArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "tail stack_arg_bytes lost the RDI register argument");
+    ok &= expect(stackArg != nullptr &&
+                     stackArg->getZExtValue() == 0xaaaaaaaabbbbbbbbULL,
+                 "tail stack_arg_bytes did not keep the stack+8 argument");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect tail stack_arg_bytes");
+}
+
+// 正例 6：Win64 风格 ABI 基准（stack pentry 从 stackOffset=40 起，
+// StackShift=8）：stack_arg_bytes=8 保留 stack+40、裁掉 stack+48。
+bool testIndirectCallsiteStackArgBytesWin64BaseOffset() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-stack-arg-bytes-win64", context);
+  module.setDataLayout("e-p:64:64");
+  attachIndirectStackArgBytesTestAbi(module, 40);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_win64_base_fp");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(voidType, {ptrType}, false));
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "indirect_win64_base_caller", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *adjustedRsp = builder.CreateSub(
+      entryRsp, llvm::ConstantInt::get(i64Type, 48), "RSP.adjust");
+  storeRegister(builder, rsp, adjustedRsp, "RSP");
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1111), "RDI");
+  llvm::Value *validSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 48),
+      "outgoing.stack40.slot");
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x2222333344445555ULL), validSlot);
+  llvm::Value *padSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 56),
+      "outgoing.stack48.slot");
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x6666777788889999ULL), padSlot);
+  builder.CreateCall(llvm::FunctionType::get(voidType, {}, false),
+                     functionPointer, {});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_win64_base_caller", 8);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "indirect Win64 stack_arg_bytes left boundary nodes");
+  llvm::Function *callerAfter = module.getFunction("indirect_win64_base_caller");
+  ok &= expect(callerAfter != nullptr,
+               "indirect Win64 stack_arg_bytes caller is missing");
+  const llvm::CallBase *call =
+      callerAfter != nullptr ? findIndirectCall(*callerAfter) : nullptr;
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "Win64 stack_arg_bytes=8 did not keep stack+40 and trim stack+48");
+  if (call != nullptr && call->arg_size() == 2) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    const auto *stackArg =
+        llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "Win64 stack_arg_bytes=8 dropped the RDI register argument");
+    ok &= expect(stackArg != nullptr &&
+                     stackArg->getZExtValue() == 0x2222333344445555ULL,
+                 "Win64 stack_arg_bytes=8 did not keep the stack+40 argument");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after Win64 stack_arg_bytes");
+}
+
+// 正例 7：同一 caller 中的直接调用不会被 Indirect=true 的 stack_arg_bytes
+// hint 误伤：间接调用按 hint 裁掉栈槽，直接调用仍保留自己的 stack+8 实参。
+bool testIndirectHintDoesNotTrimDirectCallStackArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-hint-direct-call", context);
+  module.setDataLayout("e-p:64:64");
+  attachIndirectStackArgBytesTestAbi(module, 8);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_hint_direct_sink");
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_hint_direct_fp");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(voidType, {ptrType}, false));
+
+  llvm::Function *directCallee = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "indirect_hint_direct_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", directCallee));
+    llvm::Value *calleeRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *address = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+    llvm::Value *pointer = builder.CreateIntToPtr(address, ptrType);
+    llvm::Value *argument =
+        builder.CreateLoad(i64Type, pointer, "stack.arg.load");
+    builder.CreateStore(argument, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "indirect_hint_direct_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *entryRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *adjustedRsp = builder.CreateSub(
+        entryRsp, llvm::ConstantInt::get(i64Type, 16), "RSP.adjust");
+    storeRegister(builder, rsp, adjustedRsp, "RSP");
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1111), "RDI");
+    llvm::Value *stack8Slot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 16),
+        "outgoing.stack8.slot");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x3333444455556666ULL), stack8Slot);
+    llvm::Value *stack16Slot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 24),
+        "outgoing.stack16.slot");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0x777788889999aaaaULL), stack16Slot);
+    builder.CreateCall(llvm::FunctionType::get(voidType, {}, false),
+                       functionPointer, {});
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x2222), "RDI");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0xbbbbccccddddeeeeULL), stack8Slot);
+    builder.CreateCall(directCallee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeCallsiteHint hint = makeIndirectStackArgBytesHint(
+      "indirect_hint_direct_caller", 0);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  llvm::Function *phase1Caller =
+      module.getFunction("indirect_hint_direct_caller");
+  const llvm::CallBase *phase1Direct =
+      phase1Caller != nullptr
+          ? findCallTo(*phase1Caller, "indirect_hint_direct_callee")
+          : nullptr;
+  bool ok = expect(phase1Direct != nullptr &&
+                       phase1Direct->getMetadata("notdec.indirect_inputs") ==
+                           nullptr,
+                   "Indirect=true hint attached indirect_inputs to direct call");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "indirect hint direct-call test left boundary nodes");
+  llvm::Function *callerAfter =
+      module.getFunction("indirect_hint_direct_caller");
+  directCallee = module.getFunction("indirect_hint_direct_callee");
+  ok &= expect(callerAfter != nullptr && directCallee != nullptr,
+               "indirect hint direct-call functions are missing");
+  if (callerAfter == nullptr || directCallee == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*callerAfter);
+  ok &= expect(indirectCall != nullptr && indirectCall->arg_size() == 1,
+               "Indirect hint did not trim the indirect call stack slots");
+  if (indirectCall != nullptr && indirectCall->arg_size() == 1) {
+    const auto *registerArg =
+        llvm::dyn_cast<llvm::ConstantInt>(indirectCall->getArgOperand(0));
+    ok &= expect(registerArg != nullptr &&
+                     registerArg->getZExtValue() == 0x1111ULL,
+                 "indirect hint call lost the RDI register argument");
+  }
+  const llvm::CallBase *directCall =
+      findCallTo(*callerAfter, "indirect_hint_direct_callee");
+  ok &= expect(directCall != nullptr &&
+                   directCall->getCalledFunction() == directCallee,
+               "direct call was damaged by the Indirect=true hint");
+  ok &= expect(directCallee->arg_size() == 1 &&
+                   directCallee->getArg(0)->getType()->isIntegerTy(64) &&
+                   directCallee->getArg(0)->getName() == "stack+8.arg",
+               "direct callee stack argument shape was damaged");
+  ok &= expect(directCall != nullptr && directCall->arg_size() == 1,
+               "Indirect=true hint trimmed the direct call stack argument");
+  if (directCall != nullptr && directCall->arg_size() == 1) {
+    const auto *stackArg =
+        llvm::dyn_cast<llvm::ConstantInt>(directCall->getArgOperand(0));
+    ok &= expect(stackArg != nullptr &&
+                     stackArg->getZExtValue() == 0xbbbbccccddddeeeeULL,
+                 "direct call stack argument was not the stack+8 value");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect hint direct-call test");
+}
+
 } // namespace
 
 int main() {
@@ -19676,5 +20418,13 @@ int main() {
   ok &= testUnsafeStackSlotLoadAfterShadowStoreNotReplaced();
   ok &= testUnsafeStackSlotLoadAfterOutOfBoundsNativeStoreNotReplaced();
   ok &= testUnsafeStackSlotLoadAfterUserOpCallNotReplaced();
+  ok &= testIndirectCallsiteStackArgBytesTrimsPadSlotEndToEnd();
+  ok &= testIndirectCallsiteStackArgBytesObservesEntryRegisterStackArg();
+  ok &= testIndirectCallsiteStackArgBytesZeroTrimsAllStackSlots();
+  ok &= testIndirectCallsiteParamsOverrideStackArgBytes();
+  ok &= testIndirectCallsiteUnalignedStackArgBytesIgnored();
+  ok &= testIndirectTailCallsiteStackArgBytesUsesNoStackShift();
+  ok &= testIndirectCallsiteStackArgBytesWin64BaseOffset();
+  ok &= testIndirectHintDoesNotTrimDirectCallStackArg();
   return ok ? 0 : 1;
 }
