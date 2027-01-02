@@ -93,8 +93,13 @@ parseNativeRegisterPartialWrite(const llvm::CallBase &call) {
   info.Value = call.getArgOperand(1);
   info.FullWidth = widths->first;
   info.WriteWidth = widths->second;
+  if (offset->getValue().isNegative() ||
+      offset->getValue().getActiveBits() > 64) {
+    return std::nullopt;
+  }
   info.BitOffset = offset->getZExtValue();
-  if (info.BitOffset + info.WriteWidth > info.FullWidth) {
+  if (info.BitOffset > info.FullWidth ||
+      info.WriteWidth > info.FullWidth - info.BitOffset) {
     return std::nullopt;
   }
   return info;

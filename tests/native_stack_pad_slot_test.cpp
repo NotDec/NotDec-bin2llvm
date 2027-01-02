@@ -22,6 +22,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -8373,6 +8374,1857 @@ void testLoopBackedgeSameSlotLoadKeepsPad() {
         "loop-backedge same-slot-load module verifies after the pass");
 }
 
+// ---------------------------------------------------------------------------
+// 跨二次 0 栈参调用延迟回收 + NoReadBeforeOverwrite 跨函数摘要
+// ---------------------------------------------------------------------------
+
+llvm::Function *buildDynamicIncompleteCallee(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rdi, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *index = builder.CreateLoad(i64, rdi);
+  llvm::Value *scaled = builder.CreateShl(index, builder.getInt64(3));
+  llvm::Value *address =
+      builder.CreateAdd(builder.CreateAdd(sp, builder.getInt64(8)), scaled);
+  (void)builder.CreateLoad(i64, builder.CreateIntToPtr(address, pointerType));
+  builder.CreateRetVoid();
+  return callee;
+}
+
+// 动态 SP（no-sp）+ 补位 push %r10 + 真栈参 push $0 +
+// calleeD8 (D=8) → secondCallee → pop %r11; pop %rbx; 本地全宽覆写 %rbx。
+llvm::Function *buildDeferredReclaimCaller(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r10,
+    llvm::GlobalVariable *r11, llvm::GlobalVariable *rbx,
+    llvm::Function *calleeD8, llvm::Function *secondCallee,
+    llvm::StringRef name,
+    std::optional<int64_t> readSlotOffsetBetweenCalls = std::nullopt,
+    bool branchWithoutOverwrite = false) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+
+  subtractDynamicStackPointer(builder, rsp, rax);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(calleeD8);
+  if (readSlotOffsetBetweenCalls) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *address = builder.CreateAdd(
+        sp, builder.getInt64(*readSlotOffsetBetweenCalls));
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, builder.CreateIntToPtr(address, pointerType));
+    auto *sink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64, 0), name + "_slot_sink");
+    builder.CreateStore(loaded, sink);
+  }
+  builder.CreateCall(secondCallee);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  if (branchWithoutOverwrite) {
+    llvm::BasicBlock *overwrite =
+        llvm::BasicBlock::Create(context, "overwrite", caller);
+    llvm::BasicBlock *retBlock =
+        llvm::BasicBlock::Create(context, "ret_bb", caller);
+    builder.CreateCondBr(builder.getInt1(false), overwrite, retBlock);
+    builder.SetInsertPoint(overwrite);
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(retBlock);
+    builder.CreateRetVoid();
+  } else {
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+  }
+  return caller;
+}
+
+// 正例 1：内部 D=8 调用 → 内部 D=0 调用 → pop %r11; pop %rbx（本地覆写），
+// 动态 SP 无 hint，补位 push %r10 与两条回收 pop 应成对消除。
+void testClobberedPadDeferredReclaimAcrossZeroArgCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-deferred-reclaim", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *calleeD8 =
+      buildCalleeWithStackBytes(module, rsp, "deferred_callee_d8", 8);
+  llvm::Function *calleeD0 =
+      buildCalleeWithStackBytes(module, rsp, "deferred_callee_d0", 0);
+  llvm::Function *caller = buildDeferredReclaimCaller(
+      module, rsp, rax, r10, r11, rbx, calleeD8, calleeD0,
+      "deferred_reclaim_caller");
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred-reclaim module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesFound == 1,
+        "deferred reclaim finds one clobbered pad push without hint");
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "deferred reclaim rewrites pad push across zero-arg internal call");
+  check(countLoadsOf(*caller, r10) == 0,
+        "deferred reclaim pad push %r10 register read removed");
+  check(countStoresTo(*caller, r11) == 0,
+        "deferred reclaim pop %r11 register write removed");
+  check(countStoresTo(*caller, rbx) == 1,
+        "deferred reclaim pop %rbx removed while local overwrite kept");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "deferred reclaim @RSP updates preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred-reclaim module verifies after the pass");
+}
+
+// 正例 1b：两次调用之间读取更高 caller 帧槽 [SP+32]（不在 outgoing 回收
+// 区间 [0,16) 内），readRanges 护栏不得误伤。
+void testClobberedPadDeferredReclaimAllowsHigherFrameRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-deferred-reclaim-frame-read", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *calleeD8 =
+      buildCalleeWithStackBytes(module, rsp, "frame_read_callee_d8", 8);
+  llvm::Function *calleeD0 =
+      buildCalleeWithStackBytes(module, rsp, "frame_read_callee_d0", 0);
+  llvm::Function *caller = buildDeferredReclaimCaller(
+      module, rsp, rax, r10, r11, rbx, calleeD8, calleeD0,
+      "deferred_reclaim_frame_read_caller",
+      /*readSlotOffsetBetweenCalls=*/int64_t{32});
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred frame-read module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "higher-frame [SP+32] read does not block deferred reclaim");
+  check(countLoadsOf(*caller, r10) == 0,
+        "higher-frame read deferred pad register read removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred frame-read module verifies after the pass");
+}
+
+// 负例 1：第二个调用 D>0 或 Incomplete/逃逸，保守拒绝延迟回收。
+void testClobberedPadDeferredReclaimRejectsSecondCallee() {
+  auto runCase = [](llvm::StringRef label, bool incompleteCallee) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-deferred-reclaim-reject",
+                        context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *calleeD8 =
+        buildCalleeWithStackBytes(module, rsp, "reject_callee_d8", 8);
+    llvm::Function *second =
+        incompleteCallee
+            ? buildDynamicIncompleteCallee(module, rsp, rdi,
+                                           "reject_callee_incomplete")
+            : buildCalleeWithStackBytes(module, rsp, "reject_callee_d8_two",
+                                        8);
+    llvm::Function *caller = buildDeferredReclaimCaller(
+        module, rsp, rax, r10, r11, rbx, calleeD8, second,
+        "deferred_reject_caller");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == 0,
+          label.str() + ": non-zero/incomplete second call rejects reclaim");
+    check(countLoadsOf(*caller, r10) == 1,
+          label.str() + ": pad push %r10 register read kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  runCase("second call D=8", false);
+  runCase("second call incomplete dynamic stack read", true);
+}
+
+// 负例 2：pop %rbx 后存在未本地覆写直接返回的路径，callee-saved 回收
+// 必须保守拒绝。
+void testClobberedPadDeferredReclaimRejectsLiveCalleeSavedPath() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-deferred-reclaim-callee-saved-live",
+                      context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *calleeD8 =
+      buildCalleeWithStackBytes(module, rsp, "live_callee_d8", 8);
+  llvm::Function *calleeD0 =
+      buildCalleeWithStackBytes(module, rsp, "live_callee_d0", 0);
+  llvm::Function *caller = buildDeferredReclaimCaller(
+      module, rsp, rax, r10, r11, rbx, calleeD8, calleeD0,
+      "deferred_live_callee_saved_caller", std::nullopt,
+      /*branchWithoutOverwrite=*/true);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred callee-saved-live module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "callee-saved pop with a non-overwritten return path rejects reclaim");
+  check(countLoadsOf(*caller, r10) == 1,
+        "live callee-saved path keeps pad push %r10 register read");
+  check(countStoresTo(*caller, rbx) >= 1,
+        "live callee-saved path keeps pop %rbx write");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred callee-saved-live module verifies after the pass");
+}
+
+// 负例 3：两次调用之间读取 outgoing 区的 [SP+8]，readRanges 护栏拒绝。
+void testClobberedPadDeferredReclaimRejectsOutgoingSlotRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-deferred-reclaim-slot-read", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *calleeD8 =
+      buildCalleeWithStackBytes(module, rsp, "slot_read_callee_d8", 8);
+  llvm::Function *calleeD0 =
+      buildCalleeWithStackBytes(module, rsp, "slot_read_callee_d0", 0);
+  llvm::Function *caller = buildDeferredReclaimCaller(
+      module, rsp, rax, r10, r11, rbx, calleeD8, calleeD0,
+      "deferred_reclaim_slot_read_caller",
+      /*readSlotOffsetBetweenCalls=*/int64_t{8});
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred slot-read module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "outgoing [SP+8] read between calls rejects deferred reclaim");
+  check(countLoadsOf(*caller, r10) == 1,
+        "outgoing-slot-read keeps pad push %r10 register read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "deferred slot-read module verifies after the pass");
+}
+
+// 用户 --external-prototypes 提供的 0 栈参外部函数必须被 isZeroStackArgCall
+// 识别（同时验证 FixedArgs<=6、GP/XMM 溢出与 LongDouble 反例）。
+void testClobberedPadDeferredReclaimUserZeroArgExternalPrototype() {
+  auto runCase = [](llvm::StringRef label,
+                    const std::optional<
+                        notdec::bin2llvm::NativeExternalPrototype> &prototype,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-deferred-user-proto", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *sprintfChk = declareExternalVoid(module, "__sprintf_chk");
+    llvm::Function *customZero = declareExternalVoid(module, "custom_zero");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage,
+        "deferred_user_proto_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    subtractDynamicStackPointer(builder, rsp, rax);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    builder.CreateCall(customZero);
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, rbx);
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    if (prototype) {
+      options.ExternalPrototypes["custom_zero"] = *prototype;
+    }
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 register read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  notdec::bin2llvm::NativeExternalPrototype inRegs;
+  inRegs.FixedArgs = 2;
+  inRegs.TypedParams = {ValueType::PointerSized, ValueType::Double};
+  runCase("user typed zero-stack-arg prototype", inRegs, true);
+
+  notdec::bin2llvm::NativeExternalPrototype tooManyUntyped;
+  tooManyUntyped.FixedArgs = 7;
+  runCase("user untyped FixedArgs=7 prototype", tooManyUntyped, false);
+
+  notdec::bin2llvm::NativeExternalPrototype untypedThree;
+  untypedThree.FixedArgs = 3;
+  runCase("user untyped FixedArgs=3 prototype rejected", untypedThree,
+          false);
+
+  notdec::bin2llvm::NativeExternalPrototype xmmOverflow;
+  xmmOverflow.FixedArgs = 9;
+  xmmOverflow.TypedParams.assign(9, ValueType::Double);
+  runCase("user typed XMM overflow prototype", xmmOverflow, false);
+
+  notdec::bin2llvm::NativeExternalPrototype longDoubleParam;
+  longDoubleParam.FixedArgs = 1;
+  longDoubleParam.TypedParams = {ValueType::LongDouble};
+  runCase("user typed LongDouble stack param prototype", longDoubleParam,
+          false);
+}
+
+enum class NoReadCalleeMode {
+  MemsetClobber,
+  ReadR8,
+  UnknownExternal,
+  IndirectCall,
+};
+
+// sp_clear_like：早退 if (!rdi) return; 另一分支调 memset（或读 @R8 /
+// 未知外部 / 间接调用），从不读 @R8 的模式应得到 NoReadBeforeOverwrite。
+llvm::Function *buildNoReadSummaryCallee(
+    llvm::Module &module, llvm::GlobalVariable *rdi,
+    llvm::GlobalVariable *r8, llvm::StringRef name,
+    NoReadCalleeMode mode) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *earlyRet =
+      llvm::BasicBlock::Create(context, "early_ret", function);
+  llvm::BasicBlock *work = llvm::BasicBlock::Create(context, "work", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *condition = builder.CreateLoad(i64, rdi);
+  builder.CreateCondBr(builder.CreateICmpEQ(condition, builder.getInt64(0)),
+                       earlyRet, work);
+  builder.SetInsertPoint(earlyRet);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(work);
+  switch (mode) {
+  case NoReadCalleeMode::MemsetClobber:
+    builder.CreateCall(getOrDeclareExternalVoid(module, "memset"));
+    break;
+  case NoReadCalleeMode::ReadR8: {
+    llvm::Value *loaded = builder.CreateLoad(i64, r8);
+    auto *sink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64, 0), name + "_r8_sink");
+    builder.CreateStore(loaded, sink);
+    break;
+  }
+  case NoReadCalleeMode::UnknownExternal:
+    builder.CreateCall(
+        getOrDeclareExternalVoid(module, "unknown_side_effect"));
+    break;
+  case NoReadCalleeMode::IndirectCall: {
+    llvm::PointerType *fnPtrType = llvm::PointerType::get(context, 0);
+    auto *fpGlobal = new llvm::GlobalVariable(
+        module, fnPtrType, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantPointerNull::get(fnPtrType), name + "_indirect_fp");
+    llvm::Value *fp = builder.CreateLoad(fnPtrType, fpGlobal);
+    builder.CreateCall(type, fp);
+    break;
+  }
+  }
+  builder.CreateRetVoid();
+  return function;
+}
+
+// 回收上下文：ext_setup → push %r11(补位) + push %rax(真栈参) →
+// __sprintf_chk → pop %rax + pop popReg(补位槽) → after:
+// call sp_clear_like → [caller 侧读/覆写或直接 ret]。
+llvm::Function *buildNoReadReclaimCaller(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r11,
+    llvm::GlobalVariable *popReg, llvm::Function *callee,
+    llvm::StringRef name, bool overwriteAfterCall, bool readAfterCall) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Function *extSetup = getOrDeclareExternalVoid(module, "ext_setup");
+  llvm::Function *sprintfChk = getOrDeclareExternalVoid(module, "__sprintf_chk");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after =
+      llvm::BasicBlock::Create(context, "after_call", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  builder.CreateCall(extSetup);
+  pushRegister(builder, rsp, r11);
+  pushRegister(builder, rsp, rax);
+  builder.CreateCall(sprintfChk);
+  popRegister(builder, rsp, rax);
+  popRegister(builder, rsp, popReg);
+  builder.CreateBr(after);
+
+  builder.SetInsertPoint(after);
+  builder.CreateCall(callee);
+  if (readAfterCall) {
+    llvm::Value *loaded = builder.CreateLoad(i64, popReg);
+    auto *sink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64, 0), name + "_after_sink");
+    builder.CreateStore(loaded, sink);
+  }
+  if (overwriteAfterCall) {
+    builder.CreateStore(builder.getInt64(1), popReg);
+  }
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// 正例 2：pop %r8 后调用 sp_clear_like（早退 + memset 分支，从不读 @R8），
+// 返回后 @R8 本地覆写或直接 ret，均应判定 dead 并消除补位 push %r11。
+void testNoReadBeforeOverwriteCalleeElidesPad() {
+  auto runCase = [](llvm::StringRef label, bool overwriteAfterCall) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-no-read-elide", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee = buildNoReadSummaryCallee(
+        module, rdi, r8, "sp_clear_like", NoReadCalleeMode::MemsetClobber);
+    llvm::Function *caller = buildNoReadReclaimCaller(
+        module, rsp, rax, r11, r8, callee, "no_read_elide_caller",
+        overwriteAfterCall, /*readAfterCall=*/false);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    size_t rspStoresBefore = countStoresTo(*caller, rsp);
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == 1,
+          label.str() + ": NoReadBeforeOverwrite callee elides pad push");
+    check(countLoadsOf(*caller, r11) == 0,
+          label.str() + ": pad push %r11 register read removed");
+    check(countStoresTo(*caller, r8) == (overwriteAfterCall ? 1 : 0),
+          label.str() + ": pop %r8 write and overwrite counts");
+    check(countStoresTo(*caller, rsp) == rspStoresBefore,
+          label.str() + ": @RSP updates preserved");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  runCase("NoRead callee + post-call overwrite", true);
+  runCase("NoRead callee + direct ret", false);
+}
+
+// 负例 4：内部 callee 在某分支读 @R8，或调未知外部/间接调用，均不满足
+// NoReadBeforeOverwrite，pop %r8 保守保留、补位 push 不消除。
+void testNoReadBeforeOverwriteRejectsReadOrUnknownCallee() {
+  auto runCase = [](llvm::StringRef label, NoReadCalleeMode mode) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-no-read-reject-callee", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee = buildNoReadSummaryCallee(
+        module, rdi, r8, "sp_clear_bad", mode);
+    llvm::Function *caller = buildNoReadReclaimCaller(
+        module, rsp, rax, r11, r8, callee, "no_read_reject_caller",
+        /*overwriteAfterCall=*/true, /*readAfterCall=*/false);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == 0,
+          label.str() + ": bad NoRead callee rejects pad push elimination");
+    check(countLoadsOf(*caller, r11) == 1,
+          label.str() + ": pad push %r11 register read kept");
+    check(countStoresTo(*caller, r8) >= 1,
+          label.str() + ": pop %r8 write kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  runCase("callee reads R8 on branch", NoReadCalleeMode::ReadR8);
+  runCase("callee calls unknown external", NoReadCalleeMode::UnknownExternal);
+  runCase("callee performs indirect call", NoReadCalleeMode::IndirectCall);
+}
+
+// 负例 5：callee 满足 NoReadBeforeOverwrite(R8)，但返回后 caller 读了
+// @R8；调用点必须 continue 而非 terminatedPath，仍判定 live 保守拒绝。
+void testNoReadBeforeOverwriteRejectsCallerReadAfterCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-no-read-caller-read", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *callee = buildNoReadSummaryCallee(
+      module, rdi, r8, "sp_clear_like_read_after",
+      NoReadCalleeMode::MemsetClobber);
+  llvm::Function *caller = buildNoReadReclaimCaller(
+      module, rsp, rax, r11, r8, callee, "no_read_caller_read_caller",
+      /*overwriteAfterCall=*/false, /*readAfterCall=*/true);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "no-read caller-read module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "caller read @R8 after NoRead callee keeps pad push");
+  check(countLoadsOf(*caller, r11) == 1,
+        "caller read @R8 keeps pad push %r11 register read");
+  check(countStoresTo(*caller, r8) >= 1,
+        "caller read @R8 keeps pop %r8 write");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "no-read caller-read module verifies after the pass");
+}
+
+// 负例 6：callee-saved pop %rbx（RequireLocalOverwriteOnly）即使调用了
+// 不读 @RBX 的内部函数，未本地覆写仍必须保守拒绝。
+void testNoReadBeforeOverwriteCalleeSavedPopStillRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-no-read-callee-saved", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *callee = buildNoReadSummaryCallee(
+      module, rdi, r8, "sp_clear_like_callee_saved",
+      NoReadCalleeMode::MemsetClobber);
+  llvm::Function *caller = buildNoReadReclaimCaller(
+      module, rsp, rax, r11, rbx, callee,
+      "no_read_callee_saved_caller", /*overwriteAfterCall=*/false,
+      /*readAfterCall=*/false);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "no-read callee-saved module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "callee-saved pop is not relaxed by NoReadBeforeOverwrite");
+  check(countLoadsOf(*caller, r11) == 1,
+        "callee-saved NoRead path keeps pad push %r11 register read");
+  check(countStoresTo(*caller, rbx) == 1,
+        "callee-saved pop %rbx write kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "no-read callee-saved module verifies after the pass");
+}
+
+// B1：用户 Options.ExternalPrototypes 覆盖内置 memset（vararg / param_slots）
+// 后，NoReadBeforeOverwrite 不得再凭内置表把 callee 判成不读 @R8。
+void testExternalPrototypeOverrideBlocksNoReadSummary() {
+  auto runCase = [](llvm::StringRef label,
+                    const notdec::bin2llvm::NativeExternalPrototype &overrideProto,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b1-external-override", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee = buildNoReadSummaryCallee(
+        module, rdi, r8, "memset_override_callee",
+        NoReadCalleeMode::MemsetClobber);
+    llvm::Function *caller = buildNoReadReclaimCaller(
+        module, rsp, rax, r11, r8, callee, "memset_override_caller",
+        /*overwriteAfterCall=*/false, /*readAfterCall=*/false);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    options.ExternalPrototypes["memset"] = overrideProto;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r11) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r11 read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  notdec::bin2llvm::NativeExternalPrototype varargMemset;
+  varargMemset.FixedArgs = 3;
+  varargMemset.VarArg = true;
+  varargMemset.TypedParams = {ValueType::PointerSized, ValueType::I8,
+                              ValueType::PointerSized};
+  runCase("memset override vararg=true", varargMemset, false);
+
+  notdec::bin2llvm::NativeExternalPrototype slotMemset;
+  slotMemset.FixedArgs = 3;
+  slotMemset.TypedParams = {ValueType::PointerSized, ValueType::I8,
+                            ValueType::PointerSized};
+  slotMemset.ParamSlots.push_back({"R8", 0});
+  runCase("memset override param_slots R8", slotMemset, false);
+
+  notdec::bin2llvm::NativeExternalPrototype sysvMemset;
+  sysvMemset.FixedArgs = 3;
+  sysvMemset.TypedParams = {ValueType::PointerSized, ValueType::I8,
+                            ValueType::PointerSized};
+  sysvMemset.CallingConvention = "sysv";
+  runCase("memset override sysv typed control", sysvMemset, true);
+}
+
+// B2：外部调用 R10/R11 clobber-without-reading 先过原型/ABI 校验；
+// param_slots、win64 原型、win64 声明、vararg 原型都必须保守拒绝。
+void testExternalClobberWithoutReadingHonorsPrototypeAbi() {
+  auto runCase = [](llvm::StringRef label, bool useR11,
+                    const std::optional<
+                        notdec::bin2llvm::NativeExternalPrototype> &prototype,
+                    bool win64Declaration, bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b2-clobber-abi", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *clobberCall = declareExternalVoid(module, "free");
+    llvm::Function *probe = nullptr;
+    if (win64Declaration) {
+      probe = declareExternalVoid(module, "strlen");
+      probe->setCallingConv(llvm::CallingConv::Win64);
+    } else {
+      probe = declareExternalVoid(module, "custom_probe");
+    }
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "b2_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r8);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(clobberCall);
+    popRegister(builder, rsp, rdx);
+    popRegister(builder, rsp, useR11 ? r11 : r10);
+    builder.CreateCall(probe);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    if (prototype) {
+      options.ExternalPrototypes["custom_probe"] = *prototype;
+    }
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r8) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r8 read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  notdec::bin2llvm::NativeExternalPrototype typedSysv;
+  typedSysv.FixedArgs = 1;
+  typedSysv.TypedParams = {ValueType::PointerSized};
+  runCase("sysv typed R10 positive control", false, typedSysv, false, true);
+  runCase("sysv typed R11 positive control", true, typedSysv, false, true);
+
+  notdec::bin2llvm::NativeExternalPrototype paramSlots = typedSysv;
+  paramSlots.ParamSlots.push_back({"R8", 0});
+  runCase("param_slots R10 kept", false, paramSlots, false, false);
+
+  notdec::bin2llvm::NativeExternalPrototype win64Proto = typedSysv;
+  win64Proto.CallingConvention = "win64";
+  runCase("win64 prototype R11 kept", true, win64Proto, false, false);
+
+  notdec::bin2llvm::NativeExternalPrototype varargProto = typedSysv;
+  varargProto.VarArg = true;
+  // SysV x86-64 ABI 下变参函数不通过 R10/R11 传参，R10/R11 仍按
+  // clobber-without-reading 放行；只有 ParamSlots / 非 SysV 约定才拒绝。
+  runCase("sysv vararg prototype R10 allowed", false, varargProto, false,
+          true);
+
+  runCase("win64 LLVM declaration strlen R10 kept", false, std::nullopt,
+          true, false);
+}
+
+// B3：isZeroStackArgCall 对 TypedParams.empty() 的外部原型也必须拒绝
+// win64/fastcall/stdcall 等非 SysV/cdecl 调用约定。
+void testZeroStackArgCallRejectsNonSysVConventions() {
+  auto runCase = [](llvm::StringRef label,
+                    const std::string &convention, bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b3-conventions", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *sprintfChk =
+        declareExternalVoid(module, "__sprintf_chk");
+    llvm::Function *customZero =
+        declareExternalVoid(module, "custom_zero");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "b3_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    subtractDynamicStackPointer(builder, rsp, rax);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    builder.CreateCall(customZero);
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, rbx);
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    notdec::bin2llvm::NativeExternalPrototype prototype;
+    prototype.FixedArgs = 0;
+    prototype.CallingConvention = convention;
+    options.ExternalPrototypes["custom_zero"] = prototype;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("untyped empty-convention sysv control", "", true);
+  runCase("untyped win64 rejected", "win64", false);
+  runCase("untyped fastcall rejected", "fastcall", false);
+  runCase("untyped stdcall rejected", "stdcall", false);
+}
+
+// B4：动态 SP 下 pop %r11; pop %rbx 回收完成后，再从 [%rsp - 8] 读旧
+// outgoing 槽（补位槽）必须保守拒绝；无该读的正例仍可消除。
+void testClobberedPadDynamicReclaimRejectsPostReclaimSlotRead() {
+  auto runCase = [](llvm::StringRef label, bool postRead,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b4-post-reclaim-read", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *sprintfChk =
+        declareExternalVoid(module, "__sprintf_chk");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "b4_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    subtractDynamicStackPointer(builder, rsp, rax);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, rbx);
+    if (postRead) {
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *address = builder.CreateAdd(sp, builder.getInt64(-8));
+      llvm::Value *loaded = builder.CreateLoad(
+          i64, builder.CreateIntToPtr(address, pointerType));
+      auto *sink = new llvm::GlobalVariable(
+          module, i64, false, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(i64, 0), "b4_post_reclaim_sink");
+      builder.CreateStore(loaded, sink);
+    }
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("post-reclaim [rsp-8] slot read rejects", true, false);
+  runCase("no post-reclaim slot read control elides", false, true);
+}
+
+llvm::Function *buildDeferredReclaimEscapeCaller(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r10,
+    llvm::GlobalVariable *r11, llvm::GlobalVariable *rbx,
+    llvm::GlobalVariable *rdi, llvm::Function *calleeD8,
+    llvm::Function *calleeD0, llvm::StringRef name, bool escapeToRdi) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  subtractDynamicStackPointer(builder, rsp, rax);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(calleeD8);
+  if (escapeToRdi) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *pad = builder.CreateAdd(sp, builder.getInt64(8));
+    builder.CreateStore(pad, rdi);
+  }
+  builder.CreateCall(calleeD0);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  builder.CreateStore(builder.getInt64(1), rbx);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// B5：跨 otherCall 之前把 %pad = add %sp, 8 存入 @RDI 传给 0 栈参调用，
+// outgoing 地址逃逸必须保守拒绝延迟回收。
+void testClobberedPadDeferredReclaimRejectsOutgoingAddressEscape() {
+  auto runCase = [](llvm::StringRef label, bool escape,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b5-outgoing-escape", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *calleeD8 = buildCalleeWithStackBytes(
+        module, rsp, "b5_callee_d8", 8);
+    llvm::Function *calleeD0 = buildCalleeWithStackBytes(
+        module, rsp, "b5_callee_d0", 0);
+    llvm::Function *caller = buildDeferredReclaimEscapeCaller(
+        module, rsp, rax, r10, r11, rbx, rdi, calleeD8, calleeD0,
+        "b5_caller", escape);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 read result");
+    check(countStoresTo(*caller, rdi) == (escape ? 1 : 0),
+          label.str() + ": outgoing escape store kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("outgoing pad address escape to RDI rejects", true, false);
+  runCase("no outgoing escape control elides", false, true);
+}
+
+// M1：scalable vector store 不得触发 unsized getFixedValue 崩溃，且不能被
+// 当作寄存器全宽覆写（callee-saved pop %rbx 必须因缺少本地覆写而保留）。
+void testScalableVectorStoreSafeAndNotOverwrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-m1-scalable-store", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *sprintfChk = declareExternalVoid(module, "__sprintf_chk");
+  auto *vectorType = llvm::VectorType::get(
+      llvm::Type::getInt64Ty(context), llvm::ElementCount::getScalable(2));
+  llvm::Constant *zeroVector = llvm::Constant::getNullValue(vectorType);
+
+  // 驱动 computeCalleeClobberInfo 的 NoRead/MustOverwrite 前向检查。
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *scalableLeaf = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scalable_leaf",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", scalableLeaf);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(zeroVector, r8);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scalable_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, rbx);
+    builder.CreateStore(zeroVector, rbx);
+    builder.CreateRetVoid();
+  }
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "scalable-vector module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "scalable store does not fake callee-saved overwrite");
+  check(countLoadsOf(*caller, r10) == 1,
+        "scalable store keeps pad push %r10 register read");
+  check(countStoresTo(*caller, rbx) >= 2,
+        "pop %rbx write and scalable store both kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "scalable-vector module verifies after the pass");
+}
+
+// M2：partial_write 的 BitOffset = UINT64_MAX 溢出解析（BitOffset+Width
+// 回绕）不得被当作合法覆写，必须保守拒绝 NoReadBeforeOverwrite。
+void testOverflowPartialWriteBitOffsetRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-m2-partial-overflow", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  attachAbi(module);
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *badCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "overflow_partial_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", badCallee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    llvm::Function *wideWrite =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+            module, pointerType, i64, 64, 64);
+    builder.CreateCall(
+        wideWrite,
+        {r8, builder.getInt64(0),
+         llvm::ConstantInt::get(i64, std::numeric_limits<uint64_t>::max())});
+    llvm::Function *highBitWrite =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+            module, pointerType, builder.getInt1Ty(), 64, 1);
+    builder.CreateCall(
+        highBitWrite,
+        {r8, builder.getInt1(false), builder.getInt64(63)});
+    // 若溢出覆写被误判为已全宽覆写，这条读 @R8 会被覆盖掩码跳过。
+    (void)builder.CreateLoad(i64, r8);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = buildNoReadReclaimCaller(
+      module, rsp, rax, r11, r8, badCallee, "overflow_partial_caller",
+      /*overwriteAfterCall=*/false, /*readAfterCall=*/false);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "overflow partial_write module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "overflow partial_write rejects NoRead summary");
+  check(countLoadsOf(*caller, r11) == 1,
+        "overflow partial_write keeps pad push %r11 read");
+  check(countStoresTo(*caller, r8) >= 1,
+        "overflow partial_write keeps pop %r8 write");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "overflow partial_write module verifies after the pass");
+}
+
+enum class RegisterTouchKind {
+  ControlRet,
+  AtomicRmw,
+  AtomicCmpXchg,
+  Memcpy,
+};
+
+// M3：指向 @reg 的 AtomicRMW/AtomicCmpXchg 与把 @reg 作为操作数的
+// llvm.memcpy 都必须识别为寄存器读并 fail-closed 拒绝回收。
+void testRegisterReadsAtomicAndHelperTouchesReject() {
+  auto runCase = [](llvm::StringRef label, RegisterTouchKind kind,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-m3-register-read", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *sprintfChk =
+        declareExternalVoid(module, "__sprintf_chk");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "m3_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, r8);
+    switch (kind) {
+    case RegisterTouchKind::ControlRet:
+      break;
+    case RegisterTouchKind::AtomicRmw:
+      builder.CreateAtomicRMW(
+          llvm::AtomicRMWInst::Add, r8, builder.getInt64(1),
+          llvm::MaybeAlign(8), llvm::AtomicOrdering::SequentiallyConsistent);
+      break;
+    case RegisterTouchKind::AtomicCmpXchg:
+      (void)builder.CreateAtomicCmpXchg(
+          r8, builder.getInt64(0), builder.getInt64(1), llvm::MaybeAlign(8),
+          llvm::AtomicOrdering::SequentiallyConsistent,
+          llvm::AtomicOrdering::SequentiallyConsistent);
+      break;
+    case RegisterTouchKind::Memcpy: {
+      auto *destination = new llvm::GlobalVariable(
+          module, i64, false, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(i64, 0), "m3_memcpy_dst");
+      llvm::FunctionCallee memcpyFn = module.getOrInsertFunction(
+          "llvm.memcpy.p0.p0.i64",
+          llvm::FunctionType::get(
+              builder.getVoidTy(),
+              {llvm::PointerType::get(context, 0),
+               llvm::PointerType::get(context, 0), i64,
+               builder.getInt1Ty()},
+              false));
+      builder.CreateCall(
+          memcpyFn,
+          {destination, r8, builder.getInt64(8), builder.getInt1(false)});
+      break;
+    }
+    }
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("direct ret control elides", RegisterTouchKind::ControlRet, true);
+  runCase("atomicrmw ptr @R8 read rejects",
+          RegisterTouchKind::AtomicRmw, false);
+  runCase("cmpxchg ptr @R8 read rejects",
+          RegisterTouchKind::AtomicCmpXchg, false);
+  runCase("llvm.memcpy arg @R8 read rejects",
+          RegisterTouchKind::Memcpy, false);
+}
+
+// B5 内部函数收尾：内部 ExactUpperBound && Bytes%16==8 调用后紧跟普通
+// 尾声 pop %rbx; ret，必须保守保留 pop 与补位 push。
+void testInternalExactUpperBoundEpiloguePopKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-internal-exact-epilogue", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *callee = buildCalleeWithStackBytes(
+      module, rsp, "epilogue_exact_callee", 8);
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "epilogue_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  // 普通函数序言保存 %rbx，调用内部 ExactUpperBound && Bytes%16==8 的
+  // callee 后紧跟普通尾声 pop %rbx; ret。
+  pushRegister(builder, rsp, rbx);
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "internal exact epilogue module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0 &&
+            summary.PadPushesRewritten == 0,
+        "ordinary epilogue pop %rbx keeps pad push");
+  check(countStoresTo(*caller, rbx) == 1,
+        "ordinary epilogue keeps pop %rbx write");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "ordinary epilogue keeps pop %rbx reclaim load");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "internal exact epilogue module verifies after the pass");
+}
+
+enum class PostReclaimProbe {
+  None,
+  Sub32AliasRead,
+  GepOldSlotRead,
+  MultiBlockLoopLocalArg,
+};
+
+llvm::Function *buildPostReclaimArgCallee(llvm::Module &module,
+                                          llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context),
+      {llvm::Type::getInt64Ty(context)}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateRetVoid();
+  return callee;
+}
+
+llvm::Function *buildPostReclaimProbeCaller(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r10,
+    llvm::GlobalVariable *r11, llvm::GlobalVariable *rbx,
+    llvm::GlobalVariable *rdi, llvm::Function *calleeD8,
+    llvm::Function *calleeD0, llvm::Function *argCallee,
+    llvm::StringRef name, PostReclaimProbe probe) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  subtractDynamicStackPointer(builder, rsp, rax);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(calleeD8);
+  builder.CreateCall(calleeD0);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  if (probe == PostReclaimProbe::MultiBlockLoopLocalArg) {
+    builder.CreateStore(builder.getInt64(1), rbx);
+    llvm::BasicBlock *first =
+        llvm::BasicBlock::Create(context, "loop_0", caller);
+    builder.CreateBr(first);
+    llvm::BasicBlock *current = first;
+    for (int index = 0; index < 6; ++index) {
+      builder.SetInsertPoint(current);
+      llvm::Value *value = builder.CreateLoad(i64, rdi);
+      llvm::Value *nextValue =
+          builder.CreateAdd(value, builder.getInt64(index + 1));
+      builder.CreateStore(nextValue, rdi);
+      if (index + 1 < 6) {
+        llvm::BasicBlock *next = llvm::BasicBlock::Create(
+            context, "loop_" + std::to_string(index + 1), caller);
+        builder.CreateBr(next);
+        current = next;
+      }
+    }
+    llvm::BasicBlock *dispatch =
+        llvm::BasicBlock::Create(context, "loop_dispatch", caller);
+    llvm::BasicBlock *exitCall =
+        llvm::BasicBlock::Create(context, "local_arg_exit", caller);
+    llvm::BasicBlock *exitRet =
+        llvm::BasicBlock::Create(context, "ret_exit", caller);
+    builder.CreateCondBr(builder.getInt1(false), first, dispatch);
+    builder.SetInsertPoint(dispatch);
+    builder.CreateCondBr(builder.getInt1(false), exitCall, exitRet);
+    builder.SetInsertPoint(exitCall);
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *local = builder.CreateAdd(sp, builder.getInt64(-64));
+    builder.CreateCall(argCallee, {local});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(exitRet);
+    builder.CreateRetVoid();
+    return caller;
+  }
+  if (probe == PostReclaimProbe::Sub32AliasRead) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *newSp = builder.CreateAdd(sp, builder.getInt64(-32));
+    builder.CreateStore(newSp, rsp);
+    llvm::Value *address = builder.CreateAdd(newSp, builder.getInt64(24));
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, builder.CreateIntToPtr(address, pointerType));
+    auto *sink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64, 0), name + "_sub32_sink");
+    builder.CreateStore(loaded, sink);
+  } else if (probe == PostReclaimProbe::GepOldSlotRead) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *base = builder.CreateIntToPtr(sp, pointerType);
+    llvm::Value *slotPtr = builder.CreateGEP(
+        builder.getInt8Ty(), base, builder.getInt64(-8));
+    llvm::Value *loaded = builder.CreateLoad(i64, slotPtr);
+    auto *sink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64, 0), name + "_gep_sink");
+    builder.CreateStore(loaded, sink);
+  }
+  builder.CreateStore(builder.getInt64(1), rbx);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// B4：动态 SP 回收完成后的旧 outgoing 槽读护栏。sub $32,%rsp 后
+// [new_sp+24] 别名命中 [-8,0) 与 gep(inttoptr %sp,-8) 都必须拒绝；
+// 6 块纯寄存器循环 + 新帧局部 [-64] 传参属于旧区间外，不得误拒。
+void testClobberedPadPostReclaimAliasAndMultiBlockLoop() {
+  auto runCase = [](llvm::StringRef label, PostReclaimProbe probe,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-post-reclaim-probe", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *calleeD8 =
+        buildCalleeWithStackBytes(module, rsp, "probe_callee_d8", 8);
+    llvm::Function *calleeD0 =
+        buildCalleeWithStackBytes(module, rsp, "probe_callee_d0", 0);
+    llvm::Function *argCallee =
+        buildPostReclaimArgCallee(module, "probe_arg_callee");
+    llvm::Function *caller = buildPostReclaimProbeCaller(
+        module, rsp, rax, r10, r11, rbx, rdi, calleeD8, calleeD0,
+        argCallee, "post_reclaim_probe_caller", probe);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 register read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  runCase("no post-reclaim probe control elides", PostReclaimProbe::None,
+          true);
+  runCase("sub $32 + [new_sp+24] alias slot read rejects",
+          PostReclaimProbe::Sub32AliasRead, false);
+  runCase("gep(inttoptr %sp, -8) slot read rejects",
+          PostReclaimProbe::GepOldSlotRead, false);
+  runCase("6-block register loop + local [-64] arg elides",
+          PostReclaimProbe::MultiBlockLoopLocalArg, true);
+}
+
+// M2/M3：partial_write/read 解析器对 BitOffset=UINT64_MAX 必须返回
+// nullopt（防止 BitOffset+Width 回绕），且畸形 notdec.partial_read
+// 必须让 mustOverwriteBeforeRead 保守拒绝。
+void testPartialIntrinsicParserOverflowAndMalformedMustOverwrite() {
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-partial-parser-overflow", context);
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *probe = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "partial_parser_probe",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", probe);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *writeFn =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+            module, pointerType, i64, 64, 64);
+    llvm::CallInst *validWrite = builder.CreateCall(
+        writeFn, {r8, builder.getInt64(0), builder.getInt64(0)});
+    llvm::CallInst *overflowWrite = builder.CreateCall(
+        writeFn,
+        {r8, builder.getInt64(0),
+         llvm::ConstantInt::get(
+             i64, std::numeric_limits<uint64_t>::max())});
+    check(notdec::bin2llvm::parseNativeRegisterPartialWrite(*validWrite)
+              .has_value(),
+          "partial_write parser accepts valid offset");
+    check(!notdec::bin2llvm::parseNativeRegisterPartialWrite(*overflowWrite)
+               .has_value(),
+          "partial_write parser rejects BitOffset=UINT64_MAX");
+    llvm::Function *readFn =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, pointerType, i64, 64, 64);
+    llvm::CallInst *validRead = builder.CreateCall(
+        readFn, {r8, builder.getInt64(0)});
+    llvm::CallInst *overflowRead = builder.CreateCall(
+        readFn,
+        {r8, llvm::ConstantInt::get(
+                 i64, std::numeric_limits<uint64_t>::max())});
+    check(notdec::bin2llvm::parseNativeRegisterPartialRead(*validRead)
+              .has_value(),
+          "partial_read parser accepts valid offset");
+    check(!notdec::bin2llvm::parseNativeRegisterPartialRead(*overflowRead)
+               .has_value(),
+          "partial_read parser rejects BitOffset=UINT64_MAX");
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-malformed-partial-read", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    attachAbi(module);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *badCallee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        "malformed_partial_read_callee", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", badCallee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *badRead =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, pointerType, i64, 64, 64);
+    (void)builder.CreateCall(
+        badRead,
+        {r8, llvm::ConstantInt::get(
+                 i64, std::numeric_limits<uint64_t>::max())});
+    // 畸形 partial_read 之后的全宽覆写不得掩盖前面的读：旧的
+    // MustOverwriteBeforeRead 若不识别畸形 read 会错误认为已覆写。
+    builder.CreateStore(builder.getInt64(1), r8);
+    builder.CreateRetVoid();
+
+    llvm::Function *caller = buildNoReadReclaimCaller(
+        module, rsp, rax, r11, r8, badCallee,
+        "malformed_partial_read_caller", /*overwriteAfterCall=*/false,
+        /*readAfterCall=*/true);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "malformed partial_read module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == 0,
+          "malformed partial_read rejects MustOverwrite summary");
+    check(countLoadsOf(*caller, r11) == 1,
+          "malformed partial_read keeps pad push %r11 read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "malformed partial_read module verifies after the pass");
+  }
+}
+
+// B1：用户 ReturnSlots 明确声明 RDX 为返回槽时，标准外部调用不得再把
+// RDX 当作纯 clobber 消除 push %rdx 补位。
+void testReturnSlotsRdxBlocksExternalClobber() {
+  auto runCase = [](llvm::StringRef label,
+                    const std::optional<
+                        notdec::bin2llvm::NativeExternalPrototype> &prototype,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-b1-return-slots-rdx", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+    llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+    attachAbi(module);
+    llvm::Function *strtofFn = declareExternalVoid(module, "strtof");
+    llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "return_slots_rdx_caller",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(strtofFn);
+    pushRegister(builder, rsp, rdx);
+    pushRegister(builder, rsp, r13);
+    builder.CreateCall(snprintf);
+    addStackPointer(builder, rsp, 16);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    if (prototype) {
+      options.ExternalPrototypes["strtof"] = *prototype;
+    }
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, rdx) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %rdx register read result");
+    check(countLoadsOf(*caller, r13) == 1,
+          label.str() + ": real callee-saved push %r13 kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  notdec::bin2llvm::NativeExternalPrototype returnsRdx;
+  returnsRdx.FixedArgs = 1;
+  returnsRdx.TypedParams = {ValueType::PointerSized};
+  returnsRdx.ReturnSlots.push_back({"RDX", 0});
+  runCase("default strtof prototype clobbers RDX", std::nullopt, true);
+  runCase("user ReturnSlots [RDX] keeps push %rdx", returnsRdx, false);
+}
+
+// B1：用户显式覆写 error 原型 NoReturn=false 时，必须阻断 error 的
+// 硬编码非零 status noreturn 判定。
+void testUserNoReturnFalseOverrideBlocksErrorNoreturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-b1-error-noreturn-override", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "error");
+  llvm::Function *caller =
+      buildFp80DoublePushBeforeError(module, rsp, rdi, /*status=*/1);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "error NoReturn=false override module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  notdec::bin2llvm::NativeExternalPrototype overrideProto;
+  overrideProto.NoReturn = false;
+  options.ExternalPrototypes["error"] = overrideProto;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary =
+      notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "user error NoReturn=false blocks hardcoded noreturn");
+  check(countLoadsOf(*caller, rdi) == 2,
+        "user error NoReturn=false keeps fp80 double push reads");
+  check(countI80Stores(*caller) == 1,
+        "user error NoReturn=false keeps fp80 i80 store");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "error NoReturn=false override module verifies after the pass");
+}
+
+llvm::Function *buildUnbalancedZeroStackCallee(llvm::Module &module,
+                                               llvm::GlobalVariable *rsp,
+                                               llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(-8));
+  builder.CreateStore(next, rsp);
+  builder.CreateRetVoid();
+  return callee;
+}
+
+// B5：内部 D=0 但返回时 SP 未回到入口值的 callee 不得作为零栈参调用
+// 被跨过，延迟回收必须保守拒绝。
+void testUnbalancedZeroStackInternalCalleeRejectsDeferredReclaim() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-unbalanced-zero-arg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  attachAbi(module);
+  llvm::Function *calleeD8 =
+      buildCalleeWithStackBytes(module, rsp, "unbalanced_callee_d8", 8);
+  llvm::Function *unbalanced = buildUnbalancedZeroStackCallee(
+      module, rsp, "unbalanced_zero_stack_callee");
+  llvm::Function *caller = buildDeferredReclaimCaller(
+      module, rsp, rax, r10, r11, rbx, calleeD8, unbalanced,
+      "unbalanced_zero_stack_caller");
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "unbalanced zero-stack module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary =
+      notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "unbalanced zero-stack callee rejects deferred reclaim");
+  check(countLoadsOf(*caller, r10) == 1,
+        "unbalanced zero-stack callee keeps pad push %r10 read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "unbalanced zero-stack module verifies after the pass");
+}
+
+llvm::Function *buildDeferredReclaimGepEscapeCaller(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r10,
+    llvm::GlobalVariable *r11, llvm::GlobalVariable *rbx,
+    llvm::GlobalVariable *rdi, llvm::Function *calleeD8,
+    llvm::Function *calleeD0, llvm::StringRef name, bool escape) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  subtractDynamicStackPointer(builder, rsp, rax);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(calleeD8);
+  if (escape) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *base = builder.CreateIntToPtr(sp, pointerType);
+    llvm::Value *escaped = builder.CreateGEP(
+        builder.getInt8Ty(), base, builder.getInt64(8));
+    builder.CreateStore(escaped, rdi);
+  }
+  builder.CreateCall(calleeD0);
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, rbx);
+  builder.CreateStore(builder.getInt64(1), rbx);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// B5：verifyReclaim 必须追踪 IntToPtr/常量 GEP 指针偏移，经
+// gep(inttoptr %sp, 8) 把 outgoing 区地址存到 @RDI 逃逸必须拒绝。
+void testVerifyReclaimRejectsGepWrappedOutgoingEscape() {
+  auto runCase = [](llvm::StringRef label, bool escape,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-verify-reclaim-gep-escape", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *calleeD8 = buildCalleeWithStackBytes(
+        module, rsp, "gep_escape_callee_d8", 8);
+    llvm::Function *calleeD0 = buildCalleeWithStackBytes(
+        module, rsp, "gep_escape_callee_d0", 0);
+    llvm::Function *caller = buildDeferredReclaimGepEscapeCaller(
+        module, rsp, rax, r10, r11, rbx, rdi, calleeD8, calleeD0,
+        "gep_escape_caller", escape);
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 register read result");
+    check(countStoresTo(*caller, rdi) == (escape ? 1 : 0),
+          label.str() + ": escaped outgoing pointer store kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+  runCase("gep(inttoptr %sp, 8) escape to @RDI rejects", true, false);
+  runCase("no gep escape control elides", false, true);
+}
+
+// Blocker：在 call 之后、pop 回收之前先计算 %slot = add %sp, 8（以及
+// %slotPtr = inttoptr(%slot) 形态），回收完成后再解引用该 SSA 值读旧
+// 补位槽。hasPostReclaimOutgoingSlotRead 必须继承并换算回收前的 SP 派生
+// deltas/ptrDeltas（call 处为 0、回收完成点 totalReclaim 为 16 → 8-16=-8），
+// 命中旧 outgoing 区间 [-16,0) 保守拒绝；无该读的对照仍可消除。
+void testClobberedPadPreReclaimDerivedSlotPointerReadRejected() {
+  enum class PreReclaimProbe {
+    None,
+    IntAddThenPostIntToPtr,
+    PreIntToPtr,
+  };
+  auto runCase = [](llvm::StringRef label, PreReclaimProbe probe,
+                    bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-pre-reclaim-derived-slot-read",
+                        context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *sprintfChk =
+        declareExternalVoid(module, "__sprintf_chk");
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "pre_reclaim_derived_caller",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    subtractDynamicStackPointer(builder, rsp, rax);
+    builder.CreateCall(extSetup);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(sprintfChk);
+    llvm::Value *slot = nullptr;
+    llvm::Value *slotPtr = nullptr;
+    if (probe != PreReclaimProbe::None) {
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      slot = builder.CreateAdd(sp, builder.getInt64(8));
+      if (probe == PreReclaimProbe::PreIntToPtr) {
+        slotPtr = builder.CreateIntToPtr(slot, pointerType);
+      }
+    }
+    popRegister(builder, rsp, r11);
+    popRegister(builder, rsp, rbx);
+    if (probe == PreReclaimProbe::IntAddThenPostIntToPtr) {
+      llvm::Value *loaded = builder.CreateLoad(
+          i64, builder.CreateIntToPtr(slot, pointerType));
+      auto *sink = new llvm::GlobalVariable(
+          module, i64, false, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(i64, 0), "pre_reclaim_slot_sink");
+      builder.CreateStore(loaded, sink);
+    } else if (probe == PreReclaimProbe::PreIntToPtr) {
+      llvm::Value *loaded = builder.CreateLoad(i64, slotPtr);
+      auto *sink = new llvm::GlobalVariable(
+          module, i64, false, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantInt::get(i64, 0), "pre_reclaim_ptr_sink");
+      builder.CreateStore(loaded, sink);
+    }
+    builder.CreateStore(builder.getInt64(1), rbx);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+          label.str() + ": clobbered pad rewrite count");
+    check(countLoadsOf(*caller, r10) == (expectElided ? 0 : 1),
+          label.str() + ": pad push %r10 register read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("no pre-reclaim derived slot pointer control elides",
+          PreReclaimProbe::None, true);
+  runCase("pre-reclaim add %sp,8 then post-reclaim inttoptr load rejects",
+          PreReclaimProbe::IntAddThenPostIntToPtr, false);
+  runCase("pre-reclaim inttoptr pointer load after reclaim rejects",
+          PreReclaimProbe::PreIntToPtr, false);
+}
+
+// Major：externalCallClobbersWithoutReadingInfo 对非变参 SysV/cdecl 标准
+// 外部调用（strlen）必须把 RAX 判为不读而 clobber，使后置 pop %rax 回收
+// 可判定为死值；变参 __snprintf_chk（即使显式提示 vararg_int_args=0）
+// 仍读 AL，必须拒绝 RAX 放行并保留双补位 push。
+void testExternalCallClobbersWithoutReadingRaxPop() {
+  auto runCase = [](llvm::StringRef label, llvm::StringRef calleeName,
+                    bool varArgHint, bool expectElided) {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-external-clobber-rax", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    attachAbi(module);
+    llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+    llvm::Function *target = declareExternalVoid(module, calleeName);
+    auto *type =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "external_clobber_rax_caller",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Value *shared = builder.CreateLoad(i64, r8);
+    llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+    llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+    builder.CreateStore(sp1, rsp);
+    builder.CreateStore(shared, builder.CreateIntToPtr(sp1, pointerType));
+    llvm::Value *sp2 = builder.CreateAdd(sp1, builder.getInt64(-8));
+    builder.CreateStore(sp2, rsp);
+    builder.CreateStore(shared, builder.CreateIntToPtr(sp2, pointerType));
+    builder.CreateStore(
+        llvm::ConstantInt::get(context, llvm::APInt(80, 0x1234)),
+        builder.CreateIntToPtr(sp2, pointerType));
+    builder.CreateCall(extSetup);
+    popRegister(builder, rsp, rax);
+    addStackPointer(builder, rsp, 8);
+    builder.CreateCall(target);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    if (varArgHint) {
+      notdec::bin2llvm::NativeCallsiteHint hint;
+      hint.Caller = "external_clobber_rax_caller";
+      hint.Callee = calleeName;
+      hint.Block = "entry";
+      hint.Occurrence = 0;
+      hint.VarArgIntArgs = 0;
+      options.CallsiteHints = {hint};
+    }
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.ClobberedPadPushesRewritten == (expectElided ? 2 : 0),
+          label.str() + ": fp80 double push rewrite count");
+    check(countLoadsOf(*caller, r8) == (expectElided ? 0 : 1),
+          label.str() + ": shared pad register read result");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          label.str() + ": module verifies after the pass");
+  };
+
+  runCase("non-vararg strlen clobbers RAX without reading pop %rax dead",
+          "strlen", false, true);
+  runCase("vararg __snprintf_chk hint 0 still rejects RAX", "__snprintf_chk",
+          true, false);
+}
+
 } // namespace
 
 int main() {
@@ -8515,6 +10367,33 @@ int main() {
   testExactUpperBoundInternalCalleeIgnoresConflictingHint();
   testLargeCfgExitPadEliminatedByForwardSearch();
   testLoopBackedgeSameSlotLoadKeepsPad();
+  testClobberedPadDeferredReclaimAcrossZeroArgCall();
+  testClobberedPadDeferredReclaimAllowsHigherFrameRead();
+  testClobberedPadDeferredReclaimRejectsSecondCallee();
+  testClobberedPadDeferredReclaimRejectsLiveCalleeSavedPath();
+  testClobberedPadDeferredReclaimRejectsOutgoingSlotRead();
+  testClobberedPadDeferredReclaimUserZeroArgExternalPrototype();
+  testNoReadBeforeOverwriteCalleeElidesPad();
+  testNoReadBeforeOverwriteRejectsReadOrUnknownCallee();
+  testNoReadBeforeOverwriteRejectsCallerReadAfterCall();
+  testNoReadBeforeOverwriteCalleeSavedPopStillRejected();
+  testExternalPrototypeOverrideBlocksNoReadSummary();
+  testExternalClobberWithoutReadingHonorsPrototypeAbi();
+  testZeroStackArgCallRejectsNonSysVConventions();
+  testClobberedPadDynamicReclaimRejectsPostReclaimSlotRead();
+  testClobberedPadDeferredReclaimRejectsOutgoingAddressEscape();
+  testScalableVectorStoreSafeAndNotOverwrite();
+  testOverflowPartialWriteBitOffsetRejected();
+  testRegisterReadsAtomicAndHelperTouchesReject();
+  testInternalExactUpperBoundEpiloguePopKept();
+  testClobberedPadPostReclaimAliasAndMultiBlockLoop();
+  testPartialIntrinsicParserOverflowAndMalformedMustOverwrite();
+  testReturnSlotsRdxBlocksExternalClobber();
+  testUserNoReturnFalseOverrideBlocksErrorNoreturn();
+  testUnbalancedZeroStackInternalCalleeRejectsDeferredReclaim();
+  testVerifyReclaimRejectsGepWrappedOutgoingEscape();
+  testClobberedPadPreReclaimDerivedSlotPointerReadRejected();
+  testExternalCallClobbersWithoutReadingRaxPop();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

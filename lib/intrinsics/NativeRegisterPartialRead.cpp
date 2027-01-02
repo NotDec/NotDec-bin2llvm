@@ -90,8 +90,13 @@ parseNativeRegisterPartialRead(const llvm::CallBase &call) {
   info.Global = global;
   info.FullWidth = widths->first;
   info.ReadWidth = widths->second;
+  if (offset->getValue().isNegative() ||
+      offset->getValue().getActiveBits() > 64) {
+    return std::nullopt;
+  }
   info.BitOffset = offset->getZExtValue();
-  if (info.BitOffset + info.ReadWidth > info.FullWidth) {
+  if (info.BitOffset > info.FullWidth ||
+      info.ReadWidth > info.FullWidth - info.BitOffset) {
     return std::nullopt;
   }
   return info;

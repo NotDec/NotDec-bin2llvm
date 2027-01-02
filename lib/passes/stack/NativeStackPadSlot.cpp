@@ -67,6 +67,30 @@ std::string registerNameOf(const llvm::Value *value) {
   return global->getName().str();
 }
 
+// 溢出安全的定长 store 字节数/位数：unsized 或 scalable 类型返回 nullopt，
+// 调用方必须按保守拒绝处理（绝不能对这些类型调用 getFixedValue()）。
+static std::optional<uint64_t> fixedStoreBytes(const llvm::DataLayout &layout,
+                                               llvm::Type *type) {
+  if (type == nullptr || !type->isSized()) {
+    return std::nullopt;
+  }
+  llvm::TypeSize size = layout.getTypeStoreSize(type);
+  if (size.isScalable()) {
+    return std::nullopt;
+  }
+  return size.getFixedValue();
+}
+
+static std::optional<uint64_t> fixedStoreBits(const llvm::DataLayout &layout,
+                                              llvm::Type *type) {
+  std::optional<uint64_t> bytes = fixedStoreBytes(layout, type);
+  if (!bytes ||
+      *bytes > std::numeric_limits<uint64_t>::max() / 8) {
+    return std::nullopt;
+  }
+  return *bytes * 8;
+}
+
 // NativeStackAddress 没有序，用 (Kind, Base, Offset) 当 std::map 的键。
 using SlotKey = std::tuple<int, const void *, int64_t>;
 
@@ -148,6 +172,9 @@ struct CalleeStackInfo {
   uint64_t Bytes = 0;
   bool Variadic = false;
   bool Escaped = false;
+  // 所有可达 ReturnInst 处 SP 都回到 EntryStackPointer + 0，且至少有一条
+  // ReturnInst。栈不平衡的 callee 不能当作零栈参调用跨过。
+  bool StackBalanced = false;
   // 帧指针折叠之后仍有无法解析且可能进入栈实参区的访存，D 只是一部分。
   bool Incomplete = false;
   // Known && !Variadic && !Escaped && !Incomplete：静态读集已经证明是精确上界。
@@ -284,6 +311,11 @@ hintedCallsiteStackBytes(const llvm::CallBase &call,
 // 出发每条路径都在第一次读 R 之前先全宽覆写 R（本地 store/partial_write
 // 拼齐、已知 MustOverwrite 的内部调用、或不读 R 的标准外部调用）。同样用
 // 底向上单调不动点从全 0 开始递增，嵌套内部调用只消费已经证实的位。
+// NoReadBeforeOverwrite —— 9 个 GP 寄存器（含 RAX）的跨函数安全摘要：
+// 从入口沿每条可达路径在读到 R 之前要么已全宽覆写/被不读 R 的外部或
+// MustOverwrite 内部调用截断，要么早退到 ret/unreachable（允许未覆写直接
+// 返回）。最大不动点从所有已定义函数开始单调收缩，调用点侧仅用于穿透
+// 内部调用继续验证调用返回后的 caller 路径，不把路径当作已终结。
 // ---------------------------------------------------------------------------
 
 int gpArgIndex(llvm::StringRef name);
@@ -293,6 +325,7 @@ struct CalleeClobberInfo {
   uint8_t MustExternalClobber = 0;
   uint8_t MayExternalClobber = 0;
   uint16_t MustOverwriteBeforeRead = 0;
+  uint16_t NoReadBeforeOverwrite = 0;
 };
 
 static constexpr std::array<const char *, 8> ClobberCandidateRegisters = {
@@ -360,6 +393,32 @@ static bool isLifterHelperCall(const llvm::CallBase &call) {
   return name.starts_with("notdec.") || name.starts_with("llvm.");
 }
 
+// lifter/LLVM intrinsic helper 调用是否把 @reg 作为显式操作数传入
+//（如 llvm.memcpy(dst, @R8, 8, false)）。notdec.partial_read/partial_write
+// 已由各自分支显式处理，不在此重复判读。
+static bool helperCallTouchesRegister(const llvm::CallBase &call,
+                                      llvm::StringRef reg) {
+  if (!isLifterHelperCall(call)) {
+    return false;
+  }
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee != nullptr) {
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("notdec.partial_read.") ||
+        name.starts_with("notdec.partial_write.")) {
+      return false;
+    }
+  }
+  for (const llvm::Value *argument : call.args()) {
+    const llvm::Value *operand = argument->stripPointerCasts();
+    if (operand != nullptr && isRegisterGlobal(operand) &&
+        registerNameOf(operand) == reg) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool isNonStandardAbiStubName(llvm::StringRef name) {
   return name == "__tls_get_addr" ||
          name.starts_with("_dl_runtime_resolve") || name == "__fentry__" ||
@@ -380,7 +439,8 @@ static bool isStandardExternalClobberCall(const llvm::CallBase &call) {
 // MaxReturnRegisters <= 1（或 NoReturn），避免把可能返回 128 位
 // {RAX, RDX} 的未知外部函数误判为 clobber RDX。
 static bool externalCallClobbersRegister(const llvm::CallBase &call,
-                                         llvm::StringRef reg) {
+                                         llvm::StringRef reg,
+                                         const NativeStackPadSlotOptions &options) {
   if (!isStandardExternalClobberCall(call)) {
     return false;
   }
@@ -391,10 +451,24 @@ static bool externalCallClobbersRegister(const llvm::CallBase &call,
   if (callee == nullptr) {
     return false;
   }
-  const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
-      defaultNativeExternalPrototypes(), callee->getName());
-  return proto != nullptr &&
-         (proto->MaxReturnRegisters <= 1 || proto->NoReturn);
+  const NativeExternalPrototype *proto =
+      lookupPadExternalPrototype(options, callee->getName());
+  if (proto == nullptr) {
+    return false;
+  }
+  if (reg == "RDX") {
+    for (const NativeRegisterSlotSpec &slot : proto->ReturnSlots) {
+      const llvm::StringRef registerName(slot.Register);
+      if (registerName.equals_insensitive("RDX") ||
+          registerName.equals_insensitive("EDX") ||
+          registerName.equals_insensitive("DX") ||
+          registerName.equals_insensitive("DL") ||
+          registerName.equals_insensitive("DH")) {
+        return false;
+      }
+    }
+  }
+  return proto->MaxReturnRegisters <= 1 || proto->NoReturn;
 }
 
 // 标准外部调用是否会在不读取 reg 的前提下把它 clobber 掉。未知原型、
@@ -402,30 +476,71 @@ static bool externalCallClobbersRegister(const llvm::CallBase &call,
 // FunctionProcessor::externalCallClobbersWithoutReading 共用同一逻辑，
 // 供 computeCalleeClobberInfo 的 MustOverwrite 前向检查与
 // isRegisterDeadAfter 共用。
-static bool externalCallClobbersWithoutReadingInfo(const llvm::CallBase &call,
-                                                   llvm::StringRef reg) {
-  if (!isStandardExternalClobberCall(call)) {
+static bool externalCallClobbersWithoutReadingInfo(
+    const llvm::CallBase &call, llvm::StringRef reg,
+    const NativeStackPadSlotOptions &options) {
+  if (call.isInlineAsm() || !isStandardExternalClobberCall(call)) {
     return false;
   }
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || !callee->isDeclaration()) {
+    return false;
+  }
+  if (call.getCallingConv() != llvm::CallingConv::C ||
+      callee->getCallingConv() != llvm::CallingConv::C) {
+    return false;
+  }
+  const NativeExternalPrototype *proto =
+      lookupPadExternalPrototype(options, callee->getName());
+  if (proto == nullptr || !proto->ParamSlots.empty()) {
+    return false;
+  }
+  if (!proto->CallingConvention.empty() &&
+      proto->CallingConvention != "sysv" &&
+      proto->CallingConvention != "cdecl") {
+    return false;
+  }
+  // SysV x86-64 ABI 下变参函数绝不通过 R10/R11 传参；只有显式
+  // ParamSlots 或非 SysV 约定才可能读取它们（上面已保守拒绝）。
   if (reg == "R10" || reg == "R11") {
     return true;
   }
-  const llvm::Function *callee = call.getCalledFunction();
-  if (callee == nullptr) {
+  if (proto->VarArg || callee->isVarArg() ||
+      call.getFunctionType()->isVarArg()) {
     return false;
   }
-  const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
-      defaultNativeExternalPrototypes(), callee->getName());
-  if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty() ||
-      !proto->CallingConvention.empty()) {
-    return false;
-  }
+  // 非变参 SysV/cdecl 标准外部调用绝不读取 RAX 作为输入；变参调用会
+  // 读取 AL 作为 XMM 实参个数（已在上面保守拒绝）。
   if (reg == "RAX") {
     return true;
   }
+  uint64_t gpArgs = proto->FixedArgs;
+  if (!proto->TypedParams.empty()) {
+    if (proto->TypedParams.size() != proto->FixedArgs) {
+      return false;
+    }
+    gpArgs = 0;
+    for (const NativeExternalPrototype::ValueType type : proto->TypedParams) {
+      switch (type) {
+      case NativeExternalPrototype::ValueType::Float:
+      case NativeExternalPrototype::ValueType::Double:
+        break;
+      case NativeExternalPrototype::ValueType::I8:
+      case NativeExternalPrototype::ValueType::I32:
+      case NativeExternalPrototype::ValueType::I64:
+      case NativeExternalPrototype::ValueType::PointerSized:
+        ++gpArgs;
+        break;
+      default:
+        return false;
+      }
+    }
+  }
   int argIndex = gpArgIndex(reg);
-  return argIndex >= 0 &&
-         proto->FixedArgs <= static_cast<unsigned>(argIndex);
+  if (argIndex < 0) {
+    return false;
+  }
+  return gpArgs <= static_cast<uint64_t>(argIndex);
 }
 
 static bool instructionWritesRegisterInfo(const llvm::Instruction &inst,
@@ -441,6 +556,7 @@ static bool instructionWritesRegisterInfo(const llvm::Instruction &inst,
   std::optional<NativeRegisterPartialWriteInfo> partial =
       parseNativeRegisterPartialWrite(*call);
   return partial.has_value() && partial->Global != nullptr &&
+         isRegisterGlobal(partial->Global) && partial->FullWidth == 64 &&
          registerNameOf(partial->Global) == reg;
 }
 
@@ -450,6 +566,14 @@ static bool instructionReadsRegisterInfo(const llvm::Instruction &inst,
     return isRegisterGlobal(load->getPointerOperand()) &&
            registerNameOf(load->getPointerOperand()) == reg;
   }
+  if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+    return isRegisterGlobal(rmw->getPointerOperand()) &&
+           registerNameOf(rmw->getPointerOperand()) == reg;
+  }
+  if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+    return isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+           registerNameOf(cmpxchg->getPointerOperand()) == reg;
+  }
   auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
   if (call == nullptr) {
     return false;
@@ -457,6 +581,7 @@ static bool instructionReadsRegisterInfo(const llvm::Instruction &inst,
   std::optional<NativeRegisterPartialReadInfo> read =
       parseNativeRegisterPartialRead(*call);
   return read.has_value() && read->Global != nullptr &&
+         isRegisterGlobal(read->Global) &&
          registerNameOf(read->Global) == reg;
 }
 
@@ -473,15 +598,18 @@ static uint64_t partialWriteCoverageInfo(const llvm::Instruction &inst,
   std::optional<NativeRegisterPartialWriteInfo> partial =
       parseNativeRegisterPartialWrite(*call);
   if (!partial || partial->Global == nullptr ||
+      !isRegisterGlobal(partial->Global) ||
       registerNameOf(partial->Global) != reg ||
       partial->FullWidth != fullWidthBits) {
     return coverage;
   }
-  for (uint64_t bit = partial->BitOffset;
-       bit < partial->BitOffset + partial->WriteWidth &&
-       bit < fullWidthBits && bit < 64;
-       ++bit) {
-    coverage |= uint64_t(1) << bit;
+  if (partial->BitOffset >= 64 || partial->WriteWidth == 0) {
+    return coverage;
+  }
+  const uint64_t clamped =
+      std::min<uint64_t>(partial->WriteWidth, 64 - partial->BitOffset);
+  for (uint64_t i = 0; i < clamped; ++i) {
+    coverage |= uint64_t(1) << (partial->BitOffset + i);
   }
   return coverage;
 }
@@ -797,7 +925,8 @@ static bool isStackCanaryCheckWrite(llvm::StoreInst &store,
 }
 
 static std::map<const llvm::Function *, CalleeClobberInfo>
-computeCalleeClobberInfo(llvm::Module &module) {
+computeCalleeClobberInfo(llvm::Module &module,
+                         const NativeStackPadSlotOptions &options) {
   std::map<const llvm::Function *, CalleeClobberInfo> result;
   std::vector<const llvm::Function *> defined;
   for (llvm::Function &function : module) {
@@ -967,7 +1096,7 @@ computeCalleeClobberInfo(llvm::Module &module) {
           stopped = true;
           break;
         }
-        if (externalCallClobbersRegister(*call, reg)) {
+        if (externalCallClobbersRegister(*call, reg, options)) {
           sawClobber = true;
           stopped = true;
           break;
@@ -1039,24 +1168,49 @@ computeCalleeClobberInfo(llvm::Module &module) {
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
             store != nullptr &&
             isRegisterGlobal(store->getPointerOperand()) &&
-            registerNameOf(store->getPointerOperand()) == reg &&
-            layout.getTypeStoreSize(
-                store->getValueOperand()->getType())
-                    .getFixedValue() >= 8) {
-          return succeed();
+            registerNameOf(store->getPointerOperand()) == reg) {
+          std::optional<uint64_t> storedBytes =
+              fixedStoreBytes(layout,
+                              store->getValueOperand()->getType());
+          if (!storedBytes || *storedBytes == 0) {
+            active.erase(block);
+            return false;
+          }
+          if (*storedBytes >= 8) {
+            return succeed();
+          }
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              callee->getName().starts_with("notdec.partial_write.")) {
+            auto parsed = parseNativeRegisterPartialWrite(*call);
+            if (!parsed || parsed->Global == nullptr ||
+                !isRegisterGlobal(parsed->Global) ||
+                parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                parsed->WriteWidth == 0 ||
+                parsed->WriteWidth > 64 - parsed->BitOffset ||
+                parsed->Value == nullptr ||
+                !parsed->Value->getType()->isIntegerTy(
+                    parsed->WriteWidth)) {
+              active.erase(block);
+              return false;
+            }
+          }
         }
         coverage = partialWriteCoverageInfo(*inst, reg, 64, coverage);
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
             store != nullptr &&
             isRegisterGlobal(store->getPointerOperand()) &&
             registerNameOf(store->getPointerOperand()) == reg) {
-          uint64_t storedBits = std::min<uint64_t>(
-              layout
-                  .getTypeStoreSize(
-                      store->getValueOperand()->getType())
-                  .getFixedValue() *
-                  8,
-              64);
+          std::optional<uint64_t> valueBits =
+              fixedStoreBits(layout,
+                             store->getValueOperand()->getType());
+          if (!valueBits || *valueBits == 0) {
+            active.erase(block);
+            return false;
+          }
+          uint64_t storedBits = std::min<uint64_t>(*valueBits, 64);
           for (uint64_t storedBit = 0; storedBit < storedBits;
                ++storedBit) {
             coverage |= uint64_t(1) << storedBit;
@@ -1065,7 +1219,38 @@ computeCalleeClobberInfo(llvm::Module &module) {
         if (coverage == ~uint64_t(0)) {
           return succeed();
         }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              callee->getName().starts_with("notdec.partial_read.")) {
+            auto parsed = parseNativeRegisterPartialRead(*call);
+            if (!parsed || !isRegisterGlobal(parsed->Global) ||
+                parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                parsed->ReadWidth > 64 - parsed->BitOffset ||
+                !call->getType()->isIntegerTy(parsed->ReadWidth)) {
+              active.erase(block);
+              return false;
+            }
+            if (registerNameOf(parsed->Global) == reg) {
+              uint64_t readMask = 0;
+              const uint64_t clamped = std::min<uint64_t>(
+                  parsed->ReadWidth, 64 - parsed->BitOffset);
+              for (uint64_t i = 0; i < clamped; ++i) {
+                readMask |= uint64_t(1) << (parsed->BitOffset + i);
+              }
+              if ((readMask & ~coverage) != 0) {
+                active.erase(block);
+                return false;
+              }
+            }
+          }
+        }
         if (instructionReadsRegisterInfo(*inst, reg)) {
+          active.erase(block);
+          return false;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+            call != nullptr && helperCallTouchesRegister(*call, reg)) {
           active.erase(block);
           return false;
         }
@@ -1077,7 +1262,8 @@ computeCalleeClobberInfo(llvm::Module &module) {
             auto found = result.find(callee);
             killed = found != result.end() &&
                      (found->second.MustOverwriteBeforeRead & bit) != 0;
-          } else if (externalCallClobbersWithoutReadingInfo(*call, reg)) {
+          } else if (externalCallClobbersWithoutReadingInfo(*call, reg,
+                                                            options)) {
             killed = true;
           }
           if (killed) {
@@ -1151,6 +1337,239 @@ computeCalleeClobberInfo(llvm::Module &module) {
     }
     if (!changed) {
       break;
+    }
+  }
+  // NoReadBeforeOverwrite 前向检查：从入口沿 CFG 有界遍历，验证每条
+  // 可达路径在读到 reg 之前要么本地全宽覆写、要么被不读它的外部调用或
+  // 已知 MustOverwriteBeforeRead 的内部调用截断，要么在 return/
+  // unreachable 早退。内部调用只有在 noReadSet 内才允许穿透继续检查
+  // 调用后的指令（不更新 coverage，因为 callee 可能未覆写直接返回）。
+  // 循环/回边状态重复时不产生新读，按安全性质直接通过；超预算 fail-closed。
+  auto checkNoReadBeforeOverwrite =
+      [&](const llvm::Function *function, llvm::StringRef reg,
+          const std::set<const llvm::Function *> &noReadSet) -> bool {
+    if (function == nullptr || function->isDeclaration() ||
+        function->empty()) {
+      return false;
+    }
+    uint16_t bit = mustOverwriteRegisterBit(reg);
+    if (bit == 0) {
+      return false;
+    }
+    const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+    constexpr size_t MaxBlocks = 128;
+    constexpr size_t MaxInstructions = 8192;
+    using State = std::pair<llvm::BasicBlock *, uint64_t>;
+    std::set<State> activeStates;
+    std::set<State> doneStates;
+    size_t blocks = 0;
+    size_t scanned = 0;
+    auto partialMask = [](uint64_t bitOffset, uint64_t width) {
+      if (bitOffset >= 64 || width == 0) {
+        return uint64_t{0};
+      }
+      uint64_t clamped = std::min<uint64_t>(width, 64 - bitOffset);
+      uint64_t mask = 0;
+      for (uint64_t i = 0; i < clamped; ++i) {
+        mask |= uint64_t{1} << (bitOffset + i);
+      }
+      return mask;
+    };
+    std::function<bool(llvm::BasicBlock *, uint64_t)> visit =
+        [&](llvm::BasicBlock *block, uint64_t coverage) -> bool {
+      if (block == nullptr) {
+        return false;
+      }
+      State state(block, coverage);
+      if (doneStates.count(state) != 0 ||
+          activeStates.count(state) != 0) {
+        return true;
+      }
+      if (++blocks > MaxBlocks) {
+        return false;
+      }
+      activeStates.insert(state);
+      auto fail = [&]() {
+        activeStates.erase(state);
+        return false;
+      };
+      auto succeed = [&]() {
+        activeStates.erase(state);
+        doneStates.insert(state);
+        return true;
+      };
+      for (llvm::Instruction *inst = &block->front(); inst != nullptr;
+           inst = inst->getNextNode()) {
+        if (++scanned > MaxInstructions) {
+          return fail();
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (isRegisterGlobal(store->getPointerOperand()) &&
+              registerNameOf(store->getPointerOperand()) == reg) {
+            std::optional<uint64_t> valueBits =
+                fixedStoreBits(layout,
+                               store->getValueOperand()->getType());
+            if (!valueBits || *valueBits == 0) {
+              return fail();
+            }
+            if (*valueBits >= 64) {
+              coverage = ~uint64_t{0};
+              return succeed();
+            }
+            coverage |= partialMask(0, *valueBits);
+            if (coverage == ~uint64_t{0}) {
+              return succeed();
+            }
+          }
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+          if (isRegisterGlobal(load->getPointerOperand()) &&
+              registerNameOf(load->getPointerOperand()) == reg &&
+              coverage != ~uint64_t{0}) {
+            return fail();
+          }
+          continue;
+        }
+        if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst)) {
+          if (isRegisterGlobal(rmw->getPointerOperand()) &&
+              registerNameOf(rmw->getPointerOperand()) == reg) {
+            return fail();
+          }
+          continue;
+        }
+        if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+          if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+              registerNameOf(cmpxchg->getPointerOperand()) == reg) {
+            return fail();
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr) {
+            llvm::StringRef name = callee->getName();
+            if (name.starts_with("notdec.partial_write.")) {
+              auto parsed = parseNativeRegisterPartialWrite(*call);
+              if (!parsed || parsed->Global == nullptr ||
+                  !isRegisterGlobal(parsed->Global) ||
+                  parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                  parsed->WriteWidth == 0 ||
+                  parsed->WriteWidth > 64 - parsed->BitOffset ||
+                  parsed->Value == nullptr ||
+                  !parsed->Value->getType()->isIntegerTy(
+                      parsed->WriteWidth)) {
+                return fail();
+              }
+              if (registerNameOf(parsed->Global) == reg) {
+                coverage |=
+                    partialMask(parsed->BitOffset, parsed->WriteWidth);
+                if (coverage == ~uint64_t{0}) {
+                  return succeed();
+                }
+              }
+              continue;
+            }
+            if (name.starts_with("notdec.partial_read.")) {
+              auto parsed = parseNativeRegisterPartialRead(*call);
+              if (!parsed || parsed->Global == nullptr ||
+                  !isRegisterGlobal(parsed->Global) ||
+                  parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                  parsed->ReadWidth == 0 ||
+                  parsed->ReadWidth > 64 - parsed->BitOffset ||
+                  !call->getType()->isIntegerTy(parsed->ReadWidth)) {
+                return fail();
+              }
+              if (registerNameOf(parsed->Global) == reg) {
+                uint64_t readMask =
+                    partialMask(parsed->BitOffset, parsed->ReadWidth);
+                if ((readMask & ~coverage) != 0) {
+                  return fail();
+                }
+              }
+              continue;
+            }
+          }
+          if (isLifterHelperCall(*call)) {
+            if (helperCallTouchesRegister(*call, reg)) {
+              return fail();
+            }
+            continue;
+          }
+          if (call->isInlineAsm() || callee == nullptr ||
+              call->isTerminator()) {
+            return fail();
+          }
+          if (callee->isDeclaration()) {
+            if (externalCallClobbersWithoutReadingInfo(*call, reg, options)) {
+              return succeed();
+            }
+            return fail();
+          }
+          auto found = result.find(callee);
+          if (found != result.end() &&
+              (found->second.MustOverwriteBeforeRead & bit) != 0) {
+            return succeed();
+          }
+          if (noReadSet.count(callee) != 0) {
+            continue;
+          }
+          return fail();
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst) ||
+            llvm::isa<llvm::UnreachableInst>(inst)) {
+          return succeed();
+        }
+        if (inst->isTerminator()) {
+          if (inst->getNumSuccessors() == 0) {
+            return fail();
+          }
+          for (unsigned successor = 0;
+               successor < inst->getNumSuccessors(); ++successor) {
+            if (!visit(inst->getSuccessor(successor), coverage)) {
+              return fail();
+            }
+          }
+          return succeed();
+        }
+      }
+      return fail();
+    };
+    return visit(
+        const_cast<llvm::BasicBlock *>(&function->getEntryBlock()), 0);
+  };
+  // NoReadBeforeOverwrite 最大不动点：从“所有已定义函数都满足”开始
+  // 单调收缩，每轮剔除未通过前向检查的函数，最多 16 轮；未收敛时本
+  // 寄存器整轮放弃（清空），绝不留乐观位。
+  for (size_t index = 0; index < MustOverwriteCandidateRegisters.size();
+       ++index) {
+    llvm::StringRef reg = MustOverwriteCandidateRegisters[index];
+    uint16_t bit = static_cast<uint16_t>(1u << index);
+    std::set<const llvm::Function *> noReadSet(defined.begin(),
+                                               defined.end());
+    bool converged = false;
+    for (unsigned round = 0; round < 16; ++round) {
+      std::set<const llvm::Function *> next;
+      bool changed = false;
+      for (const llvm::Function *function : noReadSet) {
+        if (checkNoReadBeforeOverwrite(function, reg, noReadSet)) {
+          next.insert(function);
+        } else {
+          changed = true;
+        }
+      }
+      noReadSet.swap(next);
+      if (!changed) {
+        converged = true;
+        break;
+      }
+    }
+    if (!converged) {
+      noReadSet.clear();
+    }
+    for (const llvm::Function *function : noReadSet) {
+      result[function].NoReadBeforeOverwrite = static_cast<uint16_t>(
+          result[function].NoReadBeforeOverwrite | bit);
     }
   }
   return result;
@@ -1279,6 +1698,9 @@ struct RbpReachingValue {
 // 返回 true 表示已把这次写归类完（整写 / 清高位），false 表示看不全。
 bool classifyPartialWrite(const NativeRegisterPartialWriteInfo &partial,
                           RbpReachingValue &value) {
+  if (!isRegisterGlobal(partial.Global) || partial.FullWidth != 64) {
+    return false;
+  }
   if (partial.BitOffset == 0 && partial.WriteWidth == partial.FullWidth) {
     value.Value = partial.Value;
     return true;
@@ -1819,7 +2241,13 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
     if (address->Kind != NativeStackAddressKind::EntryStackPointer) {
       continue;
     }
-    const uint64_t size = layout.getTypeStoreSize(load->getType());
+    std::optional<uint64_t> loadBytesValue =
+        fixedStoreBytes(layout, load->getType());
+    if (!loadBytesValue) {
+      info.Incomplete = true;
+      continue;
+    }
+    const uint64_t size = *loadBytesValue;
     if (size == 0) {
       continue;
     }
@@ -2050,6 +2478,43 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
     info.TailTargets.emplace_back(callee, sp->Offset);
   }
   (void)sawStackInput;
+  // 栈平衡摘要：所有可达 ReturnInst 处 SP 都必须精确回到
+  // EntryStackPointer + 0，且至少存在一条可达 ReturnInst。
+  {
+    bool hasReturn = false;
+    bool balanced = true;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    llvm::SmallVector<llvm::BasicBlock *, 16> work;
+    work.push_back(&function.getEntryBlock());
+    while (!work.empty()) {
+      llvm::BasicBlock *block = work.pop_back_val();
+      if (block == nullptr || !visited.insert(block).second) {
+        continue;
+      }
+      for (llvm::Instruction &inst : *block) {
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          hasReturn = true;
+          std::optional<NativeStackAddress> sp =
+              addresses.stackPointerBefore(*ret);
+          if (!sp || sp->Kind != NativeStackAddressKind::EntryStackPointer ||
+              sp->Offset != 0) {
+            balanced = false;
+            break;
+          }
+        }
+        if (inst.isTerminator()) {
+          for (unsigned successor = 0;
+               successor < inst.getNumSuccessors(); ++successor) {
+            work.push_back(inst.getSuccessor(successor));
+          }
+        }
+      }
+      if (!balanced) {
+        break;
+      }
+    }
+    info.StackBalanced = hasReturn && balanced;
+  }
   info.Known = true;
   info.Bytes = extent;
   info.ExactUpperBound =
@@ -2162,7 +2627,9 @@ private:
         }
         // push 是 8 字节写栈顶。补位槽的值是 don't care，形态不能要求
         // 它必须来自 load @REG：常量、指针、任意值都可能是补位 push。
-        if (Layout.getTypeStoreSize(store->getValueOperand()->getType()) != 8) {
+        std::optional<uint64_t> storedBytes =
+            fixedStoreBytes(Layout, store->getValueOperand()->getType());
+        if (!storedBytes || *storedBytes != 8) {
           continue;
         }
         std::optional<SlotAccess> access =
@@ -2745,8 +3212,9 @@ private:
             hint == nullptr || !hint->Returns.has_value() ||
             hint->Returns->empty() || hint->NoReturn == true;
         if (reg != SPName &&
-            (isKnownNoReturnExternalCall(*call) ||
-             (regIndex >= 0 && externalCallClobbersRegister(*call, reg)) ||
+            (isKnownNoReturnExternalCall(*call, Options) ||
+             (regIndex >= 0 &&
+              externalCallClobbersRegister(*call, reg, Options)) ||
              (knownVoidOrNoReturnProto && hintAllowsKnownVoid) ||
              hintKnownVoidOrNoReturn)) {
           sawDontCare = true;
@@ -3043,6 +3511,7 @@ private:
   // -------------------------------------------------------------------------
 
   using ValueDeltaMap = llvm::DenseMap<const llvm::Value *, int64_t>;
+  using PtrDeltaMap = ValueDeltaMap;
 
   static std::optional<int64_t> deltaOf(const ValueDeltaMap &deltas,
                                         const llvm::Value *value) {
@@ -3105,7 +3574,8 @@ private:
   }
 
   uint64_t storeSizeOf(llvm::Type *type) const {
-    return Layout.getTypeStoreSize(type).getFixedValue();
+    std::optional<uint64_t> bytes = fixedStoreBytes(Layout, type);
+    return bytes ? *bytes : 0;
   }
 
   // 局部偏移以 candidate push 之前的 SP 为 0；补位槽是 [-8, 0)。
@@ -3208,10 +3678,20 @@ private:
            CalleeSaved.count(name.str()) == 0 && name != SPName;
   }
 
-  bool isKnownNoReturnExternalCall(const llvm::CallBase &call) const {
+  bool isKnownNoReturnExternalCall(
+      const llvm::CallBase &call,
+      const NativeStackPadSlotOptions &options) const {
     const llvm::Function *callee = call.getCalledFunction();
-    if (callee == nullptr || !callee->isDeclaration()) {
+    if (call.isInlineAsm() || callee == nullptr ||
+        !callee->isDeclaration()) {
       return false;
+    }
+    // 用户显式覆写原型优先，并直接以 NoReturn 结论返回，不再落入
+    // error/error_at_line 的硬编码状态值推断分支。
+    if (const NativeExternalPrototype *userProto =
+            lookupNativeExternalPrototype(options.ExternalPrototypes,
+                                          callee->getName())) {
+      return userProto->NoReturn;
     }
     const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
         defaultNativeExternalPrototypes(), callee->getName());
@@ -3301,7 +3781,7 @@ private:
   // 或跨帧恢复，均不放行。全部条目都必须在
   // defaultNativeExternalPrototypes() 中带 `NoReturn=true` 原型。
   bool isTerminatingNoReturnExternalCall(const llvm::CallBase &call) const {
-    if (!isKnownNoReturnExternalCall(call)) {
+    if (!isKnownNoReturnExternalCall(call, Options)) {
       return false;
     }
     const llvm::Function *callee = call.getCalledFunction();
@@ -3319,22 +3799,61 @@ private:
   // 函数的全部实参都落在寄存器里（FixedArgs <= 6 且无显式寄存器槽表）。
   bool isZeroStackArgCall(const llvm::CallBase &call) const {
     const llvm::Function *callee = call.getCalledFunction();
-    if (callee == nullptr) {
+    if (call.isInlineAsm() || callee == nullptr) {
       return false;
     }
     if (!callee->isDeclaration()) {
+      if (callee->isVarArg() || call.getFunctionType()->isVarArg() ||
+          callee->getCallingConv() != llvm::CallingConv::C ||
+          call.getCallingConv() != llvm::CallingConv::C) {
+        return false;
+      }
       auto found = CalleeInfo.find(callee);
       if (found == CalleeInfo.end()) {
         return false;
       }
       const CalleeStackInfo &info = found->second;
       return info.Known && !info.Variadic && !info.Escaped &&
-             !info.Incomplete && info.Bytes == 0;
+             !info.Incomplete && info.StackBalanced && info.Bytes == 0;
+    }
+    if (callee->isVarArg() || call.getFunctionType()->isVarArg() ||
+        callee->getCallingConv() != llvm::CallingConv::C ||
+        call.getCallingConv() != llvm::CallingConv::C) {
+      return false;
+    }
+    if (const NativeExternalPrototype *userProto =
+            lookupNativeExternalPrototype(Options.ExternalPrototypes,
+                                          callee->getName())) {
+      if (userProto->VarArg || !userProto->ParamSlots.empty()) {
+        return false;
+      }
+      if (!userProto->CallingConvention.empty() &&
+          userProto->CallingConvention != "sysv" &&
+          userProto->CallingConvention != "cdecl") {
+        return false;
+      }
+      // 无类型用户原型无法排除 long double / 大结构体显式栈参，只有
+      // FixedArgs == 0 才能证明栈字节数为 0。
+      std::optional<uint64_t> userStackBytes =
+          externalPrototypeFixedStackBytesForPad(*userProto);
+      return userStackBytes && *userStackBytes == 0;
     }
     const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
         defaultNativeExternalPrototypes(), callee->getName());
-    return proto != nullptr && !proto->VarArg && proto->FixedArgs <= 6 &&
-           proto->ParamSlots.empty();
+    if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty()) {
+      return false;
+    }
+    if (!proto->CallingConvention.empty() &&
+        proto->CallingConvention != "sysv" &&
+        proto->CallingConvention != "cdecl") {
+      return false;
+    }
+    if (proto->TypedParams.empty()) {
+      return proto->FixedArgs <= 6;
+    }
+    std::optional<uint64_t> fixedStackBytes =
+        externalPrototypeFixedStackBytesForPad(*proto);
+    return fixedStackBytes && *fixedStackBytes == 0;
   }
 
   // 从 load @REG 反向做有界 CFG 搜索：每条路径必须停在能 clobber 该寄存器的
@@ -3420,7 +3939,7 @@ private:
           }
           return false;
         }
-        if (!externalCallClobbersRegister(*call, registerName)) {
+        if (!externalCallClobbersRegister(*call, registerName, Options)) {
           return false;
         }
         sawClobber = true;
@@ -3516,11 +4035,17 @@ private:
           }
           std::optional<int64_t> offset =
               pointerDelta(deltas, load->getPointerOperand());
-          if (offset &&
-              overlapsRange(*offset, storeSizeOf(load->getType()),
-                            options.PadLow, options.PadHigh)) {
-            active.erase(block);
-            return false;
+          if (offset) {
+            uint64_t loadBytes = storeSizeOf(load->getType());
+            if (loadBytes == 0) {
+              active.erase(block);
+              return false;
+            }
+            if (overlapsRange(*offset, loadBytes, options.PadLow,
+                              options.PadHigh)) {
+              active.erase(block);
+              return false;
+            }
           }
           continue;
         }
@@ -3548,13 +4073,18 @@ private:
                              *offset == options.PadLow &&
                              !store->isVolatile() && !store->isAtomic() &&
                              isLongDoubleStoreValue(*store);
-          if (offset && !isFp80Reuse &&
-              overlapsRange(
-                  *offset,
-                  storeSizeOf(store->getValueOperand()->getType()),
-                  options.PadLow, options.PadHigh)) {
-            active.erase(block);
-            return false;
+          if (offset && !isFp80Reuse) {
+            uint64_t storeBytes =
+                storeSizeOf(store->getValueOperand()->getType());
+            if (storeBytes == 0) {
+              active.erase(block);
+              return false;
+            }
+            if (overlapsRange(*offset, storeBytes, options.PadLow,
+                              options.PadHigh)) {
+              active.erase(block);
+              return false;
+            }
           }
           continue;
         }
@@ -3580,7 +4110,7 @@ private:
             active.erase(block);
             return false;
           }
-          if (isKnownNoReturnExternalCall(*call)) {
+          if (isKnownNoReturnExternalCall(*call, Options)) {
             active.erase(block);
             done.insert(block);
             return true;
@@ -3685,7 +4215,92 @@ private:
     unsigned branchHops = 0;
     unsigned crossedZeroArgCalls = 0;
     bool sawLongDoubleReuse = false;
+    PtrDeltaMap ptrDeltas;
     size_t scanned = 0;
+    auto pointerOffset =
+        [&](const llvm::Value *pointer) -> std::optional<int64_t> {
+      auto found = ptrDeltas.find(pointer);
+      if (found != ptrDeltas.end()) {
+        return found->second;
+      }
+      return pointerDelta(deltas, pointer);
+    };
+    auto trackPointerDelta = [&](const llvm::Instruction &inst) {
+      if (auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+        if (auto base = deltaOf(deltas, integer->getOperand(0))) {
+          ptrDeltas[integer] = *base;
+        }
+        return;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+        auto found = ptrDeltas.find(gep->getPointerOperand());
+        if (found == ptrDeltas.end()) {
+          return;
+        }
+        llvm::APInt byteOffset(
+            Layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+        if (!gep->accumulateConstantOffset(Layout, byteOffset) ||
+            byteOffset.getBitWidth() > 64) {
+          return;
+        }
+        __int128 sum = static_cast<__int128>(found->second) +
+                       static_cast<__int128>(byteOffset.getSExtValue());
+        if (sum >= static_cast<__int128>(
+                       std::numeric_limits<int64_t>::min()) &&
+            sum <=
+                static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          ptrDeltas[gep] = static_cast<int64_t>(sum);
+        }
+        return;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(&inst)) {
+        auto found = ptrDeltas.find(cast->getOperand(0));
+        if (found != ptrDeltas.end()) {
+          ptrDeltas[cast] = found->second;
+        }
+        return;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(&inst)) {
+        auto found = ptrDeltas.find(cast->getOperand(0));
+        if (found != ptrDeltas.end()) {
+          ptrDeltas[cast] = found->second;
+        }
+      }
+    };
+    auto outgoingPointerOperandsContained =
+        [&](const llvm::Instruction &inst) {
+      for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
+        auto found = ptrDeltas.find(inst.getOperand(index));
+        if (found == ptrDeltas.end()) {
+          continue;
+        }
+        int64_t offset = found->second;
+        if (offset < callDelta || offset >= 0) {
+          continue;
+        }
+        if (llvm::isa<llvm::GetElementPtrInst>(inst)) {
+          if (index == 0) {
+            continue;
+          }
+          return false;
+        }
+        if (llvm::isa<llvm::BitCastInst>(inst) ||
+            llvm::isa<llvm::AddrSpaceCastInst>(inst)) {
+          if (index == 0) {
+            continue;
+          }
+          return false;
+        }
+        if (llvm::isa<llvm::StoreInst>(inst)) {
+          if (index == llvm::StoreInst::getPointerOperandIndex()) {
+            continue;
+          }
+          return false;
+        }
+        return false;
+      }
+      return true;
+    };
     while (true) {
       if (inst == nullptr) {
         return false;
@@ -3695,9 +4310,15 @@ private:
         if (++scanned > MaxReclaimInsts) {
           return false;
         }
+        if (!llvm::isa<llvm::LoadInst>(inst) &&
+            (!outgoingOperandsAreContained(*inst, deltas) ||
+             !outgoingPointerOperandsContained(*inst))) {
+          return false;
+        }
+        trackPointerDelta(*inst);
         if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(inst)) {
           if (!isLifterHelper(*otherCall)) {
-            if (isKnownNoReturnExternalCall(*otherCall)) {
+            if (isKnownNoReturnExternalCall(*otherCall, Options)) {
               return true;
             }
             if (options.IsFp80Pair && sawLongDoubleReuse) {
@@ -3724,19 +4345,25 @@ private:
             continue;
           }
           std::optional<int64_t> offset =
-              pointerDelta(deltas, load->getPointerOperand());
-          if (offset &&
-              overlapsRange(*offset, storeSizeOf(load->getType()),
-                            options.PadLow, options.PadHigh)) {
-            bool dead = isDeadPadReclaim(*load, verified, options);
-            if (options.IsFp80Pair) {
-              bool atSlotEdge = *offset == options.PadLow || *offset == -8;
-              if (!atSlotEdge || storeSizeOf(load->getType()) != 8 || !dead) {
+              pointerOffset(load->getPointerOperand());
+          if (offset) {
+            uint64_t loadBytes = storeSizeOf(load->getType());
+            if (loadBytes == 0) {
+              return false;
+            }
+            if (overlapsRange(*offset, loadBytes, options.PadLow,
+                              options.PadHigh)) {
+              bool dead = isDeadPadReclaim(*load, verified, options);
+              if (options.IsFp80Pair) {
+                bool atSlotEdge =
+                    *offset == options.PadLow || *offset == -8;
+                if (!atSlotEdge || loadBytes != 8 || !dead) {
+                  return false;
+                }
+              } else if (*offset != options.PadLow || loadBytes != 8 ||
+                         !dead) {
                 return false;
               }
-            } else if (*offset != options.PadLow ||
-                       storeSizeOf(load->getType()) != 8 || !dead) {
-              return false;
             }
           }
           continue;
@@ -3750,12 +4377,25 @@ private:
             }
             delta = *next;
             if (options.IsFp80Pair && delta >= 0) {
+              if (delta == 0 &&
+                  !Addresses.stackPointerBefore(call).has_value() &&
+                  callDelta < 0 &&
+                  hasPostReclaimOutgoingSlotRead(
+                      store, -callDelta, true, &deltas, &ptrDeltas)) {
+                return false;
+              }
               return true;
             }
             if (delta > 0) {
               return false;
             }
             if (delta == 0) {
+              if (!Addresses.stackPointerBefore(call).has_value() &&
+                  callDelta < 0 &&
+                  hasPostReclaimOutgoingSlotRead(
+                      store, -callDelta, true, &deltas, &ptrDeltas)) {
+                return false;
+              }
               return true;
             }
             continue;
@@ -3763,7 +4403,7 @@ private:
           if (options.IsFp80Pair && !store->isVolatile() &&
               !store->isAtomic() && isLongDoubleStoreValue(*store)) {
             std::optional<int64_t> offset =
-                pointerDelta(deltas, store->getPointerOperand());
+                pointerOffset(store->getPointerOperand());
             if (offset && *offset == options.PadLow) {
               sawLongDoubleReuse = true;
             }
@@ -3888,12 +4528,17 @@ private:
   bool registerFullyOverwritten(const llvm::Instruction &inst,
                                 llvm::StringRef registerName,
                                 uint64_t fullWidth) const {
+    if (fullWidth == 0) {
+      return false;
+    }
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr || !isRegisterGlobal(store->getPointerOperand()) ||
         registerNameOf(store->getPointerOperand()) != registerName) {
       return false;
     }
-    return storeSizeOf(store->getValueOperand()->getType()) >= fullWidth;
+    uint64_t storedBytes =
+        storeSizeOf(store->getValueOperand()->getType());
+    return storedBytes != 0 && storedBytes >= fullWidth;
   }
 
   // 标准外部调用是否会在不读取 registerName 的前提下把它 clobber 掉。
@@ -3902,7 +4547,7 @@ private:
   // computeCalleeClobberInfo 的 MustOverwrite 前向检查共用。
   bool externalCallClobbersWithoutReading(const llvm::CallBase &call,
                                           llvm::StringRef registerName) const {
-    if (externalCallClobbersWithoutReadingInfo(call, registerName)) {
+    if (externalCallClobbersWithoutReadingInfo(call, registerName, Options)) {
       return true;
     }
     // 调用点提示补证：静态表见变参原型即保守拒绝，但用户已显式给出该
@@ -3964,8 +4609,12 @@ private:
   }
 
   static uint64_t maskForBits(uint64_t bitOffset, uint64_t width) {
+    if (bitOffset >= 64 || width == 0) {
+      return 0;
+    }
+    uint64_t clamped = std::min<uint64_t>(width, 64 - bitOffset);
     uint64_t mask = 0;
-    for (uint64_t i = 0; i < width && bitOffset + i < 64; ++i) {
+    for (uint64_t i = 0; i < clamped; ++i) {
       mask |= uint64_t{1} << (bitOffset + i);
     }
     return mask;
@@ -4005,6 +4654,20 @@ private:
         }
         continue;
       }
+      if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+        if (isRegisterGlobal(rmw->getPointerOperand()) &&
+            registerNameOf(rmw->getPointerOperand()) == registerName) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+        if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+            registerNameOf(cmpxchg->getPointerOperand()) == registerName) {
+          return false;
+        }
+        continue;
+      }
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
       if (call == nullptr) {
         continue;
@@ -4023,13 +4686,17 @@ private:
           registerNameOf(call->getArgOperand(0)) == registerName) {
         return false;
       }
+      if (helperCallTouchesRegister(*call, registerName)) {
+        return false;
+      }
     }
     return true;
   }
 
   // pop 出来的值在后续所有前向路径上是否在第一次被读之前就被全宽覆写、
   // 被不读它的标准外部调用 clobber、被已知 MustOverwriteBeforeRead 的内部
-  // 调用覆写，或到达 ret。按位掩码跟踪部分覆写，UnreachableInst 视为安全
+  // 调用覆写、被 NoReadBeforeOverwrite 的内部调用穿透后继续验证调用后
+  // 路径，或到达 ret。按位掩码跟踪部分覆写，UnreachableInst 视为安全
   // 终结；有界 full-block visited 迭代 worklist 正确处理无读循环。
   // ignoredReads 中的 load 视为已被消除的读而跳过。
   // RequireLocalOverwriteOnly（callee-saved 目标用）：只有本地全宽覆写
@@ -4044,6 +4711,9 @@ private:
     constexpr size_t MaxDeadInsts = 131072;
     const uint64_t fullWidth =
         storeSizeOf(popStore.getValueOperand()->getType());
+    if (fullWidth == 0) {
+      return false;
+    }
     const uint64_t fullMask =
         fullWidth >= 8 ? ~uint64_t{0}
                        : maskForBits(0, fullWidth * 8);
@@ -4098,21 +4768,38 @@ private:
           }
           continue;
         }
+        if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst)) {
+          if (isRegisterGlobal(rmw->getPointerOperand()) &&
+              registerNameOf(rmw->getPointerOperand()) == registerName) {
+            return false;
+          }
+          continue;
+        }
+        if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+          if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+              registerNameOf(cmpxchg->getPointerOperand()) == registerName) {
+            return false;
+          }
+          continue;
+        }
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
           const llvm::Function *calledFn = call->getCalledFunction();
           bool isPartialWrite =
               calledFn != nullptr &&
               calledFn->getName().starts_with("notdec.partial_write.");
           if (isPartialWrite) {
-            bool targetsReg =
-                !call->arg_empty() &&
-                isRegisterGlobal(call->getArgOperand(0)) &&
-                registerNameOf(call->getArgOperand(0)) == registerName;
-            if (targetsReg) {
-              auto parsed = parseNativeRegisterPartialWrite(*call);
-              if (!parsed) {
-                return false;
-              }
+            auto parsed = parseNativeRegisterPartialWrite(*call);
+            if (!parsed || parsed->Global == nullptr ||
+                !isRegisterGlobal(parsed->Global) ||
+                parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                parsed->WriteWidth == 0 ||
+                parsed->WriteWidth > 64 - parsed->BitOffset ||
+                parsed->Value == nullptr ||
+                !parsed->Value->getType()->isIntegerTy(
+                    parsed->WriteWidth)) {
+              return false;
+            }
+            if (registerNameOf(parsed->Global) == registerName) {
               if (parsed->BitOffset < 64) {
                 overwrittenMask |= maskForBits(parsed->BitOffset,
                                                parsed->WriteWidth);
@@ -4128,15 +4815,16 @@ private:
               calledFn != nullptr &&
               calledFn->getName().starts_with("notdec.partial_read.");
           if (isPartialRead) {
-            bool targetsReg =
-                !call->arg_empty() &&
-                isRegisterGlobal(call->getArgOperand(0)) &&
-                registerNameOf(call->getArgOperand(0)) == registerName;
-            if (targetsReg) {
-              auto parsed = parseNativeRegisterPartialRead(*call);
-              if (!parsed) {
-                return false;
-              }
+            auto parsed = parseNativeRegisterPartialRead(*call);
+            if (!parsed || parsed->Global == nullptr ||
+                !isRegisterGlobal(parsed->Global) ||
+                parsed->FullWidth != 64 || parsed->BitOffset > 64 ||
+                parsed->ReadWidth == 0 ||
+                parsed->ReadWidth > 64 - parsed->BitOffset ||
+                !call->getType()->isIntegerTy(parsed->ReadWidth)) {
+              return false;
+            }
+            if (registerNameOf(parsed->Global) == registerName) {
               uint64_t readMask =
                   maskForBits(parsed->BitOffset, parsed->ReadWidth);
               if ((readMask & ~overwrittenMask) != 0) {
@@ -4146,6 +4834,9 @@ private:
             continue;
           }
           if (isLifterHelper(*call)) {
+            if (helperCallTouchesRegister(*call, registerName)) {
+              return false;
+            }
             continue;
           }
           if (RequireLocalOverwriteOnly) {
@@ -4169,10 +4860,16 @@ private:
             uint16_t mustBit = mustOverwriteRegisterBit(registerName);
             auto found =
                 mustBit != 0 ? ClobberInfo.find(calledFn) : ClobberInfo.end();
-            if (found != ClobberInfo.end() &&
-                (found->second.MustOverwriteBeforeRead & mustBit) != 0) {
-              terminatedPath = true;
-              break;
+            if (found != ClobberInfo.end()) {
+              if ((found->second.MustOverwriteBeforeRead & mustBit) != 0) {
+                terminatedPath = true;
+                break;
+              }
+              if ((found->second.NoReadBeforeOverwrite & mustBit) != 0) {
+                // callee 只保证不读该寄存器（可能未覆写直接早退），不能
+                // 当作路径终结：继续扫描调用返回后的 caller 路径。
+                continue;
+              }
             }
           }
           return false;
@@ -4288,6 +4985,608 @@ private:
       }
     }
     return true;
+  }
+
+  // 回收扫描里的 SP 派生值（任意 delta 符号）不得逃逸：只允许 @RSP 的
+  // 值操作数、pop load 指针、常量 add/sub、仅作访存指针的 inttoptr 与
+  // 标志位运算。任何 store 到非 @RSP/内存、helper/普通调用实参等一律
+  // 保守拒绝。
+  bool trackedSpanOperandsContained(const llvm::Instruction &inst,
+                                    const ValueDeltaMap &deltas) const {
+    for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
+      std::optional<int64_t> delta = deltaOf(deltas, inst.getOperand(index));
+      if (!delta) {
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (index == llvm::StoreInst::getPointerOperandIndex()) {
+          return false;
+        }
+        if (!isStackPointerValue(store->getPointerOperand())) {
+          return false;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::LoadInst>(&inst)) {
+        if (index == llvm::LoadInst::getPointerOperandIndex()) {
+          continue;
+        }
+        return false;
+      }
+      if (llvm::isa<llvm::ICmpInst>(&inst)) {
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+        switch (binary->getOpcode()) {
+        case llvm::Instruction::Add:
+          if (llvm::isa<llvm::ConstantInt>(
+                  binary->getOperand(1 - index))) {
+            continue;
+          }
+          return false;
+        case llvm::Instruction::Sub:
+          if (index == 0 &&
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
+            continue;
+          }
+          return false;
+        case llvm::Instruction::LShr: {
+          if (index != 0) {
+            return false;
+          }
+          auto *amount =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          if (amount != nullptr && amount->getZExtValue() >= 56) {
+            continue;
+          }
+          return false;
+        }
+        case llvm::Instruction::And: {
+          auto *mask = llvm::dyn_cast<llvm::ConstantInt>(
+              binary->getOperand(1 - index));
+          if (mask != nullptr && mask->getZExtValue() <= 0xff) {
+            continue;
+          }
+          return false;
+        }
+        default:
+          return false;
+        }
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(&inst)) {
+        if (trunc->getType()->getIntegerBitWidth() <= 8) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+        if (intToPtrOnlyMemoryPointer(*integer)) {
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  // 动态 SP 下补位/回收扫描完成后的旧 outgoing 槽读槽护栏：从回收完成
+  // 的 @RSP 更新指令之后开始，沿 CFG 以 (block, postDelta) 状态去重追踪
+  // postDelta（回收完成后的局部 SP 相对偏移），同时维护指针偏移表
+  // ptrDeltas（IntToPtr / 常量 GEP / BitCast / AddrSpaceCast）与未知 SP
+  // 派生值集合 taintedUnknownSp。旧 outgoing 区为 [-totalReclaim, 0)，
+  // 补位槽为 [padSlotLow, padSlotHigh)（默认 [-8, 0)）。命中旧区
+  // LoadInst/原子访存、旧区地址逃逸，或动态 SP 下未知 SP 改写/预算溢出时
+  // 返回 true（拒绝该候选）；显式全宽覆写补位槽、postDelta==0 处的非
+  // helper call（返回地址覆写补位槽）与 ret/unreachable 视为安全路径终止。
+  bool hasPostReclaimOutgoingSlotRead(
+      llvm::Instruction *reclaimEndInst, int64_t totalReclaim,
+      bool dynamicStack, const ValueDeltaMap *initialDeltas = nullptr,
+      const PtrDeltaMap *initialPtrDeltas = nullptr,
+      int64_t padSlotLow = -8, int64_t padSlotHigh = 0) {
+    if (reclaimEndInst == nullptr || totalReclaim <= 0) {
+      return false;
+    }
+    const int64_t rangeLow = -totalReclaim;
+    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxInsts = 4096;
+    struct Env {
+      ValueDeltaMap Deltas;
+      PtrDeltaMap PtrDeltas;
+      std::set<const llvm::Value *> Tainted;
+    };
+    auto valueDelta = [](const ValueDeltaMap &map,
+                         const llvm::Value *value) -> std::optional<int64_t> {
+      if (value == nullptr) {
+        return std::nullopt;
+      }
+      auto found = map.find(value);
+      if (found == map.end()) {
+        return std::nullopt;
+      }
+      return found->second;
+    };
+    auto inOutgoingRange = [&](int64_t offset) {
+      return offset >= rangeLow && offset < 0;
+    };
+    auto mergeEnv = [&](Env &target, const Env &source) {
+      bool changed = false;
+      auto markTainted = [&](const llvm::Value *value) {
+        if (value == nullptr) {
+          return;
+        }
+        if (target.Tainted.insert(value).second) {
+          changed = true;
+        }
+        if (target.Deltas.erase(value) != 0) {
+          changed = true;
+        }
+        if (target.PtrDeltas.erase(value) != 0) {
+          changed = true;
+        }
+      };
+      for (const llvm::Value *value : source.Tainted) {
+        markTainted(value);
+      }
+      for (const auto &entry : source.Deltas) {
+        const llvm::Value *value = entry.first;
+        if (target.Tainted.count(value) != 0) {
+          continue;
+        }
+        if (target.PtrDeltas.count(value) != 0) {
+          markTainted(value);
+          continue;
+        }
+        auto found = target.Deltas.find(value);
+        if (found == target.Deltas.end()) {
+          target.Deltas[value] = entry.second;
+          changed = true;
+        } else if (found->second != entry.second) {
+          markTainted(value);
+        }
+      }
+      for (const auto &entry : source.PtrDeltas) {
+        const llvm::Value *value = entry.first;
+        if (target.Tainted.count(value) != 0) {
+          continue;
+        }
+        if (target.Deltas.count(value) != 0) {
+          markTainted(value);
+          continue;
+        }
+        auto found = target.PtrDeltas.find(value);
+        if (found == target.PtrDeltas.end()) {
+          target.PtrDeltas[value] = entry.second;
+          changed = true;
+        } else if (found->second != entry.second) {
+          markTainted(value);
+        }
+      }
+      return changed;
+    };
+    using StateKey = std::pair<llvm::BasicBlock *, int64_t>;
+    std::map<StateKey, Env> stateEnvs;
+    std::set<StateKey> pending;
+    std::vector<StateKey> work;
+    bool overflow = false;
+    size_t instCount = 0;
+    auto enqueueState = [&](llvm::BasicBlock *block, int64_t postDelta,
+                            const Env &env) {
+      if (block == nullptr || overflow) {
+        return;
+      }
+      StateKey key(block, postDelta);
+      auto found = stateEnvs.find(key);
+      if (found == stateEnvs.end()) {
+        if (stateEnvs.size() + 1 > MaxBlocks) {
+          overflow = true;
+          return;
+        }
+        stateEnvs.emplace(key, env);
+        if (pending.insert(key).second) {
+          work.push_back(key);
+        }
+        return;
+      }
+      if (mergeEnv(found->second, env)) {
+        if (pending.insert(key).second) {
+          work.push_back(key);
+        }
+      }
+    };
+    auto scanBlock = [&](llvm::BasicBlock *block, llvm::Instruction *startInst,
+                         int64_t entryDelta, Env env) -> bool {
+      (void)block;
+      int64_t postDelta = entryDelta;
+      bool stopped = false;
+      auto markTainted = [&](const llvm::Value *value) {
+        if (value == nullptr) {
+          return;
+        }
+        env.Tainted.insert(value);
+        env.Deltas.erase(value);
+        env.PtrDeltas.erase(value);
+      };
+      auto operandsConsumeSpValue = [&](const llvm::Instruction &inst) {
+        for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
+          const llvm::Value *operand = inst.getOperand(index);
+          if (env.Tainted.count(operand) != 0) {
+            return true;
+          }
+          if (auto delta = valueDelta(env.Deltas, operand);
+              delta && inOutgoingRange(*delta)) {
+            return true;
+          }
+          if (auto delta = valueDelta(env.PtrDeltas, operand);
+              delta && inOutgoingRange(*delta)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (llvm::Instruction *inst = startInst; inst != nullptr;
+           inst = inst->getNextNode()) {
+        if (++instCount > MaxInsts) {
+          overflow = true;
+          return false;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+          const llvm::Value *pointer = load->getPointerOperand();
+          if (isStackPointerValue(pointer)) {
+            if (load->getType()->isIntegerTy(64) &&
+                env.Tainted.count(load) == 0) {
+              env.Deltas[load] = postDelta;
+            }
+            continue;
+          }
+          if (env.Tainted.count(pointer) != 0) {
+            return true;
+          }
+          if (auto offset = valueDelta(env.PtrDeltas, pointer)) {
+            uint64_t loadBytes = storeSizeOf(load->getType());
+            if (loadBytes == 0) {
+              if (*offset < 0) {
+                return true;
+              }
+            } else if (overlapsRange(*offset, loadBytes, rangeLow, 0)) {
+              return true;
+            }
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          const llvm::Value *pointer = store->getPointerOperand();
+          const llvm::Value *value = store->getValueOperand();
+          if (isStackPointerValue(pointer)) {
+            std::optional<int64_t> next = valueDelta(env.Deltas, value);
+            if (next) {
+              postDelta = *next;
+              continue;
+            }
+            if (dynamicStack) {
+              return true;
+            }
+            continue;
+          }
+          if (env.Tainted.count(value) != 0) {
+            return true;
+          }
+          if (auto delta = valueDelta(env.Deltas, value);
+              delta && inOutgoingRange(*delta)) {
+            return true;
+          }
+          if (auto delta = valueDelta(env.PtrDeltas, value);
+              delta && inOutgoingRange(*delta)) {
+            return true;
+          }
+          if (auto offset = valueDelta(env.PtrDeltas, pointer)) {
+            uint64_t storeBytes = storeSizeOf(value->getType());
+            if (!store->isVolatile() && !store->isAtomic() &&
+                storeBytes >= 8 && *offset <= padSlotLow &&
+                static_cast<__int128>(*offset) +
+                        static_cast<__int128>(storeBytes) >=
+                    static_cast<__int128>(padSlotHigh)) {
+              stopped = true;
+              break;
+            }
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (isLifterHelper(*call)) {
+            if (operandsConsumeSpValue(*call)) {
+              return true;
+            }
+            continue;
+          }
+          if (operandsConsumeSpValue(*call)) {
+            return true;
+          }
+          if (postDelta == 0) {
+            stopped = true;
+            break;
+          }
+          if (call->isTerminator()) {
+            if (call->getNumSuccessors() == 0) {
+              stopped = true;
+              break;
+            }
+            for (unsigned successor = 0;
+                 successor < call->getNumSuccessors(); ++successor) {
+              enqueueState(call->getSuccessor(successor), postDelta, env);
+            }
+            return false;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst) ||
+            llvm::isa<llvm::UnreachableInst>(inst)) {
+          stopped = true;
+          break;
+        }
+        if (auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(inst)) {
+          const llvm::Value *operand = integer->getOperand(0);
+          if (env.Tainted.count(operand) != 0) {
+            markTainted(integer);
+          } else if (env.Tainted.count(integer) == 0) {
+            if (auto delta = valueDelta(env.Deltas, operand)) {
+              env.PtrDeltas[integer] = *delta;
+            }
+          }
+          continue;
+        }
+        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
+          const llvm::Value *base = gep->getPointerOperand();
+          if (auto baseDelta = valueDelta(env.PtrDeltas, base)) {
+            llvm::APInt byteOffset(
+                Layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+            if (gep->accumulateConstantOffset(Layout, byteOffset) &&
+                byteOffset.getBitWidth() <= 64) {
+              int64_t addend = byteOffset.getSExtValue();
+              __int128 sum = static_cast<__int128>(*baseDelta) +
+                             static_cast<__int128>(addend);
+              if (env.Tainted.count(gep) == 0 &&
+                  sum >= static_cast<__int128>(
+                             std::numeric_limits<int64_t>::min()) &&
+                  sum <= static_cast<__int128>(
+                             std::numeric_limits<int64_t>::max())) {
+                env.PtrDeltas[gep] = static_cast<int64_t>(sum);
+              } else {
+                markTainted(gep);
+              }
+            } else {
+              markTainted(gep);
+            }
+          } else if (env.Tainted.count(base) != 0 ||
+                     valueDelta(env.Deltas, base).has_value()) {
+            markTainted(gep);
+          }
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(inst)) {
+          const llvm::Value *operand = cast->getOperand(0);
+          if (auto delta = valueDelta(env.PtrDeltas, operand)) {
+            if (env.Tainted.count(cast) == 0) {
+              env.PtrDeltas[cast] = *delta;
+            }
+          } else if (env.Tainted.count(operand) != 0) {
+            markTainted(cast);
+          } else if (auto delta = valueDelta(env.Deltas, operand)) {
+            if (cast->getType()->isIntegerTy(64)) {
+              if (env.Tainted.count(cast) == 0) {
+                env.Deltas[cast] = *delta;
+              }
+            } else {
+              markTainted(cast);
+            }
+          }
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(inst)) {
+          const llvm::Value *operand = cast->getOperand(0);
+          if (auto delta = valueDelta(env.PtrDeltas, operand)) {
+            if (env.Tainted.count(cast) == 0) {
+              env.PtrDeltas[cast] = *delta;
+            }
+          } else if (env.Tainted.count(operand) != 0) {
+            markTainted(cast);
+          }
+          continue;
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+          bool consumesSp = false;
+          for (const llvm::Value *incoming : phi->incoming_values()) {
+            if (env.Tainted.count(incoming) != 0 ||
+                valueDelta(env.Deltas, incoming).has_value() ||
+                valueDelta(env.PtrDeltas, incoming).has_value()) {
+              consumesSp = true;
+              break;
+            }
+          }
+          if (consumesSp) {
+            markTainted(phi);
+          }
+          continue;
+        }
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+          bool consumesSp = false;
+          for (unsigned index = 0; index < select->getNumOperands();
+               ++index) {
+            const llvm::Value *operand = select->getOperand(index);
+            if (env.Tainted.count(operand) != 0 ||
+                valueDelta(env.Deltas, operand).has_value() ||
+                valueDelta(env.PtrDeltas, operand).has_value()) {
+              consumesSp = true;
+              break;
+            }
+          }
+          if (consumesSp) {
+            markTainted(select);
+          }
+          continue;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+          if (env.Tainted.count(inst) == 0) {
+            if (std::optional<int64_t> next =
+                    constantAddSubDelta(env.Deltas, *inst)) {
+              env.Deltas[inst] = *next;
+              continue;
+            }
+          }
+          bool flagOnly = false;
+          if (binary->getOpcode() == llvm::Instruction::LShr) {
+            if (auto *amount = llvm::dyn_cast<llvm::ConstantInt>(
+                    binary->getOperand(1));
+                amount != nullptr && amount->getZExtValue() >= 56) {
+              flagOnly = true;
+            }
+          } else if (binary->getOpcode() == llvm::Instruction::And) {
+            for (unsigned index = 0; index < 2; ++index) {
+              if (auto *mask = llvm::dyn_cast<llvm::ConstantInt>(
+                      binary->getOperand(index));
+                  mask != nullptr && mask->getZExtValue() <= 0xff) {
+                flagOnly = true;
+              }
+            }
+          }
+          if (!flagOnly) {
+            bool consumesSp = false;
+            for (unsigned index = 0; index < binary->getNumOperands();
+                 ++index) {
+              const llvm::Value *operand = binary->getOperand(index);
+              if (env.Tainted.count(operand) != 0 ||
+                  valueDelta(env.Deltas, operand).has_value() ||
+                  valueDelta(env.PtrDeltas, operand).has_value()) {
+                consumesSp = true;
+                break;
+              }
+            }
+            if (consumesSp) {
+              markTainted(binary);
+            }
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::ICmpInst>(inst)) {
+          continue;
+        }
+        if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+          if (trunc->getType()->getIntegerBitWidth() <= 8) {
+            continue;
+          }
+        }
+        if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst)) {
+          const llvm::Value *pointer = rmw->getPointerOperand();
+          if (env.Tainted.count(pointer) != 0) {
+            return true;
+          }
+          if (auto offset = valueDelta(env.PtrDeltas, pointer)) {
+            uint64_t accessBytes = storeSizeOf(rmw->getValOperand()->getType());
+            if (accessBytes == 0) {
+              if (*offset < 0) {
+                return true;
+              }
+            } else if (overlapsRange(*offset, accessBytes, rangeLow, 0)) {
+              return true;
+            }
+          }
+          if (env.Tainted.count(rmw->getValOperand()) != 0) {
+            return true;
+          }
+          continue;
+        }
+        if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+          const llvm::Value *pointer = cmpxchg->getPointerOperand();
+          if (env.Tainted.count(pointer) != 0) {
+            return true;
+          }
+          if (auto offset = valueDelta(env.PtrDeltas, pointer)) {
+            uint64_t accessBytes =
+                storeSizeOf(cmpxchg->getCompareOperand()->getType());
+            if (accessBytes == 0) {
+              if (*offset < 0) {
+                return true;
+              }
+            } else if (overlapsRange(*offset, accessBytes, rangeLow, 0)) {
+              return true;
+            }
+          }
+          if (env.Tainted.count(cmpxchg->getNewValOperand()) != 0) {
+            return true;
+          }
+          continue;
+        }
+        if (inst->isTerminator()) {
+          if (inst->getNumSuccessors() == 0) {
+            stopped = true;
+            break;
+          }
+          for (unsigned successor = 0; successor < inst->getNumSuccessors();
+               ++successor) {
+            enqueueState(inst->getSuccessor(successor), postDelta, env);
+          }
+          return false;
+        }
+        bool consumesSp = false;
+        for (unsigned index = 0; index < inst->getNumOperands(); ++index) {
+          const llvm::Value *operand = inst->getOperand(index);
+          if (env.Tainted.count(operand) != 0 ||
+              valueDelta(env.Deltas, operand).has_value() ||
+              valueDelta(env.PtrDeltas, operand).has_value()) {
+            consumesSp = true;
+            break;
+          }
+        }
+        if (consumesSp) {
+          markTainted(inst);
+        }
+      }
+      (void)stopped;
+      return false;
+    };
+    llvm::BasicBlock *startBlock = reclaimEndInst->getParent();
+    llvm::Instruction *startInst = reclaimEndInst->getNextNode();
+    if (startBlock == nullptr || startInst == nullptr) {
+      return false;
+    }
+    Env initial;
+    if (initialDeltas != nullptr) {
+      for (const auto &entry : *initialDeltas) {
+        initial.Deltas[entry.first] = entry.second;
+      }
+    }
+    if (initialPtrDeltas != nullptr) {
+      for (const auto &entry : *initialPtrDeltas) {
+        if (initial.Deltas.erase(entry.first) != 0) {
+          initial.Tainted.insert(entry.first);
+          continue;
+        }
+        initial.PtrDeltas[entry.first] = entry.second;
+      }
+    }
+    if (scanBlock(startBlock, startInst, 0, initial)) {
+      return true;
+    }
+    if (overflow) {
+      return dynamicStack;
+    }
+    while (!work.empty()) {
+      StateKey key = work.back();
+      work.pop_back();
+      pending.erase(key);
+      auto found = stateEnvs.find(key);
+      if (found == stateEnvs.end()) {
+        continue;
+      }
+      Env env = found->second;
+      if (scanBlock(key.first, &key.first->front(), key.second, env)) {
+        return true;
+      }
+      if (overflow) {
+        return dynamicStack;
+      }
+    }
+    return false;
   }
 
   // padStore 的值是否能不经同槽完整覆写到达 load：优先从 padStore
@@ -4763,9 +6062,10 @@ private:
           if (state != Fp80State::None) {
             std::optional<int64_t> offset =
                 pointerDelta(deltas, load->getPointerOperand());
-            if ((offset && overlapsRange(*offset,
-                                         storeSizeOf(load->getType()),
-                                         d0 - 16, d0)) ||
+            uint64_t loadBytes = storeSizeOf(load->getType());
+            if ((offset &&
+                 (loadBytes == 0 ||
+                  overlapsRange(*offset, loadBytes, d0 - 16, d0))) ||
                 operandEscapes(inst)) {
               resetState();
             }
@@ -4848,8 +6148,9 @@ private:
             continue;
           }
           if (state != Fp80State::None) {
-            if ((ptrDelta && overlapsRange(*ptrDelta, valueSize, d0 - 16,
-                                           d0)) ||
+            if ((ptrDelta &&
+                 (valueSize == 0 ||
+                  overlapsRange(*ptrDelta, valueSize, d0 - 16, d0))) ||
                 operandEscapes(inst)) {
               resetState();
             }
@@ -4910,9 +6211,10 @@ private:
               }
               std::optional<int64_t> offset =
                   pointerDelta(succDeltas, load->getPointerOperand());
-              if ((offset && overlapsRange(*offset,
-                                           storeSizeOf(load->getType()),
-                                           d0 - 16, d0)) ||
+              uint64_t loadBytes = storeSizeOf(load->getType());
+              if ((offset &&
+                   (loadBytes == 0 ||
+                    overlapsRange(*offset, loadBytes, d0 - 16, d0))) ||
                   operandEscapesWith(inst, succDeltas)) {
                 failed = true;
                 break;
@@ -4945,8 +6247,9 @@ private:
                 foundFpStore = true;
                 break;
               }
-              if ((ptrDelta && overlapsRange(*ptrDelta, valueSize,
-                                             d0 - 16, d0)) ||
+              if ((ptrDelta &&
+                   (valueSize == 0 ||
+                    overlapsRange(*ptrDelta, valueSize, d0 - 16, d0))) ||
                   operandEscapesWith(inst, succDeltas)) {
                 failed = true;
                 break;
@@ -5195,13 +6498,59 @@ private:
                                    llvm::SmallPtrSetImpl<llvm::LoadInst *>
                                        &rejectedLoads) {
     ValueDeltaMap deltas;
+    PtrDeltaMap ptrDeltas;
+    auto trackPointerDelta = [&](const llvm::Instruction &inst) {
+      if (auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+        if (auto base = deltaOf(deltas, integer->getOperand(0))) {
+          ptrDeltas[integer] = *base;
+        }
+        return;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+        auto found = ptrDeltas.find(gep->getPointerOperand());
+        if (found == ptrDeltas.end()) {
+          return;
+        }
+        llvm::APInt byteOffset(
+            Layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+        if (!gep->accumulateConstantOffset(Layout, byteOffset) ||
+            byteOffset.getBitWidth() > 64) {
+          return;
+        }
+        __int128 sum = static_cast<__int128>(found->second) +
+                       static_cast<__int128>(byteOffset.getSExtValue());
+        if (sum >= static_cast<__int128>(
+                       std::numeric_limits<int64_t>::min()) &&
+            sum <=
+                static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          ptrDeltas[gep] = static_cast<int64_t>(sum);
+        }
+        return;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(&inst)) {
+        auto found = ptrDeltas.find(cast->getOperand(0));
+        if (found != ptrDeltas.end()) {
+          ptrDeltas[cast] = found->second;
+        }
+        return;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(&inst)) {
+        auto found = ptrDeltas.find(cast->getOperand(0));
+        if (found != ptrDeltas.end()) {
+          ptrDeltas[cast] = found->second;
+        }
+      }
+    };
     int64_t currentDelta = 0;
     llvm::Instruction *inst = call.getNextNode();
     unsigned branchHops = 0;
+    unsigned crossedZeroArgCalls = 0;
     size_t scanned = 0;
     std::vector<CandPop> pops;
     std::optional<CandPop> pending;
+    std::vector<std::pair<int64_t, uint64_t>> readRanges;
     bool success = false;
+    llvm::StoreInst *reclaimEndInst = nullptr;
     while (!success) {
       if (inst == nullptr) {
         return;
@@ -5211,6 +6560,10 @@ private:
         if (++scanned > 512) {
           return;
         }
+        if (!trackedSpanOperandsContained(*inst, deltas)) {
+          return;
+        }
+        trackPointerDelta(*inst);
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
           if (isStackPointerValue(load->getPointerOperand())) {
             if (load->getType()->isIntegerTy(64)) {
@@ -5260,12 +6613,25 @@ private:
             pending = cand;
             continue;
           }
-          if (offset && *offset < currentDelta) {
-            return;
+          if (offset) {
+            if (*offset < currentDelta) {
+              return;
+            }
+            uint64_t loadBytes = storeSizeOf(load->getType());
+            if (loadBytes == 0) {
+              return;
+            }
+            // 记录尚未回收的 outgoing 区非 pop 栈读范围，得到最终
+            // currentDelta 后拒绝任何落在 [0, currentDelta) 内的读取。
+            readRanges.emplace_back(*offset, loadBytes);
           }
           continue;
         }
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (!isStackPointerValue(store->getPointerOperand()) &&
+              deltaOf(deltas, store->getValueOperand()).has_value()) {
+            return;
+          }
           if (isStackPointerValue(store->getPointerOperand())) {
             if (store->isVolatile() || store->isAtomic()) {
               return;
@@ -5284,6 +6650,7 @@ private:
               }
               if (currentDelta >= 16 && currentDelta % 16 == 0) {
                 success = true;
+                reclaimEndInst = store;
                 break;
               }
               continue;
@@ -5292,6 +6659,7 @@ private:
               currentDelta = *next;
               if (currentDelta >= 16 && currentDelta % 16 == 0) {
                 success = true;
+                reclaimEndInst = store;
                 break;
               }
               continue;
@@ -5309,7 +6677,18 @@ private:
           continue;
         }
         if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          for (const llvm::Value *argument : otherCall->args()) {
+            if (deltaOf(deltas, argument).has_value()) {
+              return;
+            }
+          }
           if (!isLifterHelper(*otherCall)) {
+            if (!pending && currentDelta == 0 &&
+                crossedZeroArgCalls < 3 && !otherCall->isTailCall() &&
+                isZeroStackArgCall(*otherCall)) {
+              ++crossedZeroArgCalls;
+              continue;
+            }
             return;
           }
           continue;
@@ -5330,6 +6709,27 @@ private:
         }
       }
       if (!followedBranch && !success) {
+        return;
+      }
+    }
+    if (success && reclaimEndInst != nullptr) {
+      ValueDeltaMap initialDeltas;
+      PtrDeltaMap initialPtrDeltas;
+      for (const auto &entry : deltas) {
+        initialDeltas[entry.first] = entry.second - currentDelta;
+      }
+      for (const auto &entry : ptrDeltas) {
+        initialPtrDeltas[entry.first] = entry.second - currentDelta;
+      }
+      if (hasPostReclaimOutgoingSlotRead(
+              reclaimEndInst, currentDelta,
+              !Addresses.stackPointerBefore(call).has_value(),
+              &initialDeltas, &initialPtrDeltas)) {
+        return;
+      }
+    }
+    for (const auto &range : readRanges) {
+      if (overlapsRange(range.first, range.second, 0, currentDelta)) {
         return;
       }
     }
@@ -5376,9 +6776,20 @@ private:
       if (call == nullptr) {
         continue;
       }
+      bool exactInternalCalleeWithPad = false;
+      const llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !call->isTailCall()) {
+        auto found = CalleeInfo.find(callee);
+        if (found != CalleeInfo.end() && found->second.ExactUpperBound &&
+            found->second.Bytes % 16 == 8) {
+          exactInternalCalleeWithPad = true;
+        }
+      }
       if (isStandardExternalClobber(*call) ||
           (!isLifterHelper(*call) &&
-           hintedCallsiteStackBytes(*call, Options).has_value())) {
+           hintedCallsiteStackBytes(*call, Options).has_value()) ||
+          exactInternalCalleeWithPad) {
         collectClobberedPopsForCall(*call, candPops, rejectedPopLoads);
       }
     }
@@ -5777,7 +7188,11 @@ private:
   static uint8_t padByteMask(const NativeStackAddress &address, uint64_t size,
                              int64_t padOff) {
     if (size == 0) {
-      return 0;
+      // 类型无定长大小（unsized/scalable）：无法确定覆盖字节范围，保守按
+      // 整个 8 字节补位槽都可能被触碰处理。
+      (void)address;
+      (void)padOff;
+      return 0xff;
     }
     __int128 low = static_cast<__int128>(address.Offset);
     __int128 high = low + static_cast<__int128>(size);
@@ -6207,8 +7622,13 @@ private:
     }
     auto addressInPadRange = [&](const NativeStackAddress &address,
                                  uint64_t size) {
-      return address.Kind == pad.Kind && address.Base == pad.Base &&
-             overlapsRange(address.Offset, size, padOff, padOff + 8);
+      if (address.Kind != pad.Kind || address.Base != pad.Base) {
+        return false;
+      }
+      if (size == 0) {
+        return true;
+      }
+      return overlapsRange(address.Offset, size, padOff, padOff + 8);
     };
     // 1) 槽内写入：只有补位 push 自己可以写这个槽。
     for (llvm::Instruction &inst : llvm::instructions(F)) {
@@ -6403,10 +7823,16 @@ private:
       }
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
         if (isRegisterGlobal(store->getPointerOperand()) &&
-            registerNameOf(store->getPointerOperand()) == record.Register &&
-            Layout.getTypeStoreSize(store->getValueOperand()->getType()) >=
-                Layout.getTypeStoreSize(
-                    record.RegisterStore->getValueOperand()->getType())) {
+            registerNameOf(store->getPointerOperand()) == record.Register) {
+          std::optional<uint64_t> overwriteBytes = fixedStoreBytes(
+              Layout, store->getValueOperand()->getType());
+          std::optional<uint64_t> poppedBytes = fixedStoreBytes(
+              Layout,
+              record.RegisterStore->getValueOperand()->getType());
+          if (!overwriteBytes || !poppedBytes ||
+              *overwriteBytes < *poppedBytes) {
+            return 0;
+          }
           // 全宽覆写之后 pop 出来的旧值已死，后续读到的不是它。
           overwritten = true;
           return 1;
@@ -7121,7 +8547,7 @@ runNativeStackPadSlotPhase(llvm::Module &module,
   }
 
   const std::map<const llvm::Function *, CalleeClobberInfo> clobberInfo =
-      computeCalleeClobberInfo(module);
+      computeCalleeClobberInfo(module, options);
 
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
