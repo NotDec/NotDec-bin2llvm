@@ -233,9 +233,9 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   D 写小会把真实栈实参当对齐补位删掉、静默破坏语义；删错的补位/写错的计数比残留读更糟。
   **严禁为了压低 `reads` 伪造语义**：绝不允许给外部 C/库函数（如 `av_log`、`__isoc99_sscanf`、
   `av_reduce` 等）写非 ABI 返回寄存器（`RCX`/`RSI`/`R8`/`R10` 等）或给已知 `void` 外部符号写非 `void` 返回，
-  绝不允许在 `semantic-hints.json` 中覆写已预加载的库级原型，绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）
-  或 `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参/返回值或调用点槽位，也绝不允许把被手写子例程“保留”的调用前寄存器误写为间接调用点 `returns`（写入 `returns` 会切断调用前后数据流；仅经反汇编确证的手写汇编内部子程序允许自定义非 ABI 契约）。
-  `verify_agent_hints.py` 内置 `check_hints_soundness` 静态护栏自动检出以上违规（规则：`external_prototype_override_preloaded`、`external_prototype_non_abi_return`、`external_prototype_suspect_return`、`function_callee_saved_param`、`function_tls_return`、`indirect_callsite_non_abi_return`、`direct_callsite_non_abi_return`、`callsite_callee_saved_slot`），配合 `--strict-soundness` 作为硬门禁。
+  绝不允许在 `semantic-hints.json` 中覆写已预加载的库级原型或声明 `notdec_native_*` 内部地址伪符号，绝不允许把 callee-saved 寄存器（`RBX`/`RBP`/`R12`..`R15`）
+  或 `FS_OFFSET`/`GS_OFFSET` 伪造成普通 C 函数的形参/返回值或调用点槽位，也绝不允许把被手写子例程“保留（preserve）”的调用前寄存器（如未改写的 `RAX`/`RDX`/`RDI`/`R8`..`R11`）误写为调用点或函数签名 `returns`（写入 `returns` 表示改写并产出新值，会切断调用前后数据流；仅经反汇编确证实际计算并产出的手写汇编输出寄存器才可写入 `returns`）。
+  `verify_agent_hints.py` 内置 `check_hints_soundness` 静态护栏自动检出以上违规（规则：`external_prototype_override_preloaded`、`external_prototype_internal_pseudo_symbol`、`external_prototype_non_abi_return`、`external_prototype_suspect_return`、`function_callee_saved_param`、`function_tls_return`、`function_suspect_preserved_return`、`indirect_callsite_non_abi_return`、`direct_callsite_non_abi_return`、`callsite_callee_saved_slot`），配合 `--strict-soundness` 作为硬门禁。
 - **Step 3 — 写 `semantic-hints.json`**：按 §3 schema 填写，hint 身份字段
   （`caller`/`block`/`callee`/`occurrence`）原样抄 audit，在 Bench 场景下放在该 case 的 `agent/` 目录；
   先用工具校验语法，如 `python3 -m json.tool semantic-hints.json`。
