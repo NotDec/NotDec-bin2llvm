@@ -467,14 +467,15 @@ NativeStackAddressAnalysis *InterfaceRewriter::stackAnalysis(llvm::Function &fun
 //   - 或多条到达写但 value 操作数相同，且该值在调用点可用；
 // 才返回该 store。不同值的多条分支写入保守返回 nullptr（由调用方按缺参
 // 处理，避免把某条分支的值错误地用到所有路径上）。
-llvm::StoreInst *InterfaceRewriter::findStackStoreBefore(llvm::CallBase &call,
-                                      int64_t frameOffset, uint64_t size,
-                                      uint64_t *outRelativeBytes) {
+llvm::StoreInst *InterfaceRewriter::findStackStoreBefore(
+    llvm::CallBase &call, int64_t frameOffset, uint64_t size,
+    uint64_t *outRelativeBytes, llvm::AllocaInst *expectedFrame) {
   if (outRelativeBytes != nullptr) {
     *outRelativeBytes = 0;
   }
   llvm::Function *function = call.getFunction();
-  if (function == nullptr || size == 0) {
+  if (function == nullptr || size == 0 || frameOffset < 0 ||
+      size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return nullptr;
   }
   NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
@@ -482,22 +483,37 @@ llvm::StoreInst *InterfaceRewriter::findStackStoreBefore(llvm::CallBase &call,
     return nullptr;
   }
   const llvm::DataLayout &layout = Module.getDataLayout();
-  const int64_t wantedEnd = frameOffset + static_cast<int64_t>(size);
+  int64_t wantedEnd = 0;
+  if (__builtin_add_overflow(frameOffset, static_cast<int64_t>(size),
+                             &wantedEnd)) {
+    return nullptr;
+  }
   auto storeRange = [&](llvm::StoreInst &store, int64_t &begin,
                         int64_t &end) {
     std::optional<NativeStackAddress> address =
         analysis->addressForPointer(store.getPointerOperand());
-    if (!address || address->Kind != NativeStackAddressKind::NativeFrame) {
+    if (!address || address->Kind != NativeStackAddressKind::NativeFrame ||
+        (expectedFrame != nullptr && address->Base != expectedFrame)) {
       return false;
     }
-    uint64_t storeSize =
-        layout.getTypeStoreSize(store.getValueOperand()->getType())
-            .getFixedValue();
-    if (storeSize == 0) {
+    llvm::Type *valueType = store.getValueOperand()->getType();
+    if (valueType == nullptr || !valueType->isSized()) {
+      return false;
+    }
+    llvm::TypeSize storeTypeSize = layout.getTypeStoreSize(valueType);
+    if (storeTypeSize.isScalable()) {
+      return false;
+    }
+    uint64_t storeSize = storeTypeSize.getFixedValue();
+    if (storeSize == 0 ||
+        storeSize >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       return false;
     }
     begin = address->Offset;
-    end = begin + static_cast<int64_t>(storeSize);
+    if (__builtin_add_overflow(begin, static_cast<int64_t>(storeSize), &end)) {
+      return false;
+    }
     return begin < wantedEnd && frameOffset < end;
   };
 
@@ -610,7 +626,7 @@ llvm::StoreInst *InterfaceRewriter::findStackStoreBefore(llvm::CallBase &call,
           (valueType->isIntegerTy() || valueType->isFloatingPointTy());
       const bool coversSlot = end >= wantedEnd;
       const bool paddedFp80Slot =
-          storeSize == 10 && wantedEnd <= begin + 16;
+          storeSize == 10 && wantedEnd - begin <= 16;
       if (!scalarIntOrFloat || (!coversSlot && !paddedFp80Slot)) {
         return nullptr;
       }
@@ -1071,21 +1087,26 @@ bool InterfaceRewriter::canLoadDynamicStackSlotBefore(llvm::CallBase &call,
 // 路径上的重叠 store 清掉自己覆盖的字节；到达无前驱的入口块时仍有未覆盖
 // 字节即失败。这样"左分支写 0x11 / 右分支写 0x22"或"两个 i64 store 拼
 // i128"都能按实际内存内容安全回退成帧 load。
-bool InterfaceRewriter::canLoadStackSlotFromFrameBefore(llvm::CallBase &call,
-                                     int64_t frameOffset, uint64_t size,
-                                     llvm::AllocaInst *&outFrame) {
+bool InterfaceRewriter::canLoadStackSlotFromFrameBefore(
+    llvm::CallBase &call, int64_t frameOffset, uint64_t size,
+    llvm::AllocaInst *&outFrame, llvm::AllocaInst *expectedFrame) {
   outFrame = nullptr;
   llvm::Function *function = call.getFunction();
   if (function == nullptr || size == 0 || size > 64 || frameOffset < 0) {
     return false;
   }
+  std::optional<NativeCallsiteSpInfo> spInfo = readNativeCallsiteSpInfo(call);
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
-      nativeFrameOrigin(*function);
+      spInfo && spInfo->Aligned ? alignedFrameOrigin(*function)
+                                : nativeFrameOrigin(*function);
   if (!origin) {
     return false;
   }
   llvm::AllocaInst *frame = origin->first;
-  if (origin->second > 0) {
+  if (frame == nullptr || origin->second > 0) {
+    return false;
+  }
+  if (expectedFrame != nullptr && expectedFrame != frame) {
     return false;
   }
   int64_t frameSize = -origin->second;
@@ -1119,14 +1140,26 @@ bool InterfaceRewriter::canLoadStackSlotFromFrameBefore(llvm::CallBase &call,
           address->Base != frame) {
         continue;
       }
-      uint64_t storeSize =
-          layout.getTypeStoreSize(store->getValueOperand()->getType())
-              .getFixedValue();
-      if (storeSize == 0) {
+      llvm::Type *valueType = store->getValueOperand()->getType();
+      if (valueType == nullptr || !valueType->isSized()) {
+        continue;
+      }
+      llvm::TypeSize storeTypeSize = layout.getTypeStoreSize(valueType);
+      if (storeTypeSize.isScalable()) {
+        continue;
+      }
+      uint64_t storeSize = storeTypeSize.getFixedValue();
+      if (storeSize == 0 ||
+          storeSize >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         continue;
       }
       int64_t begin = address->Offset;
-      int64_t end = begin + static_cast<int64_t>(storeSize);
+      int64_t end = 0;
+      if (__builtin_add_overflow(begin, static_cast<int64_t>(storeSize),
+                                 &end)) {
+        continue;
+      }
       if (begin >= wantedEnd || frameOffset >= end) {
         continue;
       }
@@ -1234,31 +1267,58 @@ llvm::Value *InterfaceRewriter::coerceStackValue(llvm::IRBuilder<> &builder, llv
   return nullptr;
 }
 
-llvm::StoreInst *InterfaceRewriter::stackStoreForSlot(llvm::CallBase &call,
-                                   const NativeSignatureSlot &slot,
-                                   int64_t &frameOffset, uint64_t &size,
-                                   uint64_t *outRelativeBytes) {
+llvm::StoreInst *InterfaceRewriter::stackStoreForSlot(
+    llvm::CallBase &call, const NativeSignatureSlot &slot,
+    int64_t &frameOffset, uint64_t &size, uint64_t *outRelativeBytes,
+    llvm::AllocaInst **outFrame) {
   if (outRelativeBytes != nullptr) {
     *outRelativeBytes = 0;
   }
-  std::optional<int64_t> offset =
-      callerFrameOffsetForStackSlot(call, slot);
-  if (!offset) {
+  if (outFrame != nullptr) {
+    *outFrame = nullptr;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> frameSlot =
+      callerFrameSlotForStackSlot(call, slot);
+  if (!frameSlot) {
     return nullptr;
   }
-  frameOffset = *offset;
+  frameOffset = frameSlot->second;
+  if (outFrame != nullptr) {
+    *outFrame = frameSlot->first;
+  }
   size = slot.StackSize;
   if (size == 0) {
     llvm::Type *type = slotType(slot);
     if (type == nullptr || !type->isSized()) {
       return nullptr;
     }
-    size = Module.getDataLayout().getTypeStoreSize(type).getFixedValue();
+    llvm::TypeSize typeSize =
+        Module.getDataLayout().getTypeStoreSize(type);
+    if (typeSize.isScalable()) {
+      return nullptr;
+    }
+    size = typeSize.getFixedValue();
+  }
+  if (llvm::Function *function = call.getFunction()) {
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> aligned =
+        alignedFrameOrigin(*function);
+    if (aligned && frameSlot->first != nullptr &&
+        aligned->first == frameSlot->first) {
+      if (aligned->second >= 0) {
+        return nullptr;
+      }
+      int64_t frameSize = -aligned->second;
+      if (frameOffset < 0 || size > static_cast<uint64_t>(frameSize) ||
+          frameOffset > frameSize - static_cast<int64_t>(size)) {
+        return nullptr;
+      }
+    }
   }
   if (size == 0) {
     return nullptr;
   }
-  return findStackStoreBefore(call, frameOffset, size, outRelativeBytes);
+  return findStackStoreBefore(call, frameOffset, size, outRelativeBytes,
+                              frameSlot->first);
 }
 
 // 动态 SP 调用点的槽信息：锚点 SP 值 + 相对调用点 SP 的字节 delta +
@@ -1380,8 +1440,10 @@ bool InterfaceRewriter::canReadStackSlotBefore(llvm::CallBase &call,
   int64_t frameOffset = 0;
   uint64_t size = 0;
   uint64_t relativeBytes = 0;
+  llvm::AllocaInst *expectedFrame = nullptr;
   llvm::StoreInst *store =
-      stackStoreForSlot(call, slot, frameOffset, size, &relativeBytes);
+      stackStoreForSlot(call, slot, frameOffset, size, &relativeBytes,
+                        &expectedFrame);
   if (store != nullptr) {
     if (relativeBytes == 0) {
       return stackValueFitsSlot(store->getValueOperand(), slot);
@@ -1411,7 +1473,8 @@ bool InterfaceRewriter::canReadStackSlotBefore(llvm::CallBase &call,
   // 调用点之前的每条路径都完整覆盖了槽字节，就可以从帧里 load 当前值。
   llvm::AllocaInst *frame = nullptr;
   return size != 0 &&
-         canLoadStackSlotFromFrameBefore(call, frameOffset, size, frame);
+         canLoadStackSlotFromFrameBefore(call, frameOffset, size, frame,
+                                         expectedFrame);
 }
 
 // 剩余（未重写）call_in 的回写防呆：值本身就是同一寄存器的入口读

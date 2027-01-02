@@ -572,9 +572,11 @@ nativeDecomposeAffineInt(llvm::Value *value, unsigned maxDepth) {
   return {root, offset};
 }
 
-std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {
+std::optional<NativeCallsiteSpInfo>
+readNativeCallsiteSpInfo(const llvm::CallBase &call) {
   llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
-  if (node == nullptr || node->getNumOperands() != 1) {
+  if (node == nullptr ||
+      (node->getNumOperands() != 1 && node->getNumOperands() != 2)) {
     return std::nullopt;
   }
   auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
@@ -587,10 +589,27 @@ std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {
   if (integer == nullptr || integer->getBitWidth() > 64) {
     return std::nullopt;
   }
-  return integer->getSExtValue();
+  bool aligned = false;
+  if (node->getNumOperands() == 2) {
+    auto *tag = llvm::dyn_cast_or_null<llvm::MDString>(
+        node->getOperand(1).get());
+    if (tag == nullptr || tag->getString() != "aligned") {
+      return std::nullopt;
+    }
+    aligned = true;
+  }
+  return NativeCallsiteSpInfo{integer->getSExtValue(), aligned};
 }
 
-std::optional<int64_t> resolveNativeCallerFrameStackOffset(
+std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call) {
+  std::optional<NativeCallsiteSpInfo> info = readNativeCallsiteSpInfo(call);
+  if (!info || info->Aligned) {
+    return std::nullopt;
+  }
+  return info->Offset;
+}
+
+std::optional<NativeCallsiteSpInfo> resolveNativeCallerFrameStackSlot(
     const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
     bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis) {
   if (call.getFunction() == nullptr) {
@@ -612,6 +631,13 @@ std::optional<int64_t> resolveNativeCallerFrameStackOffset(
   // 对应 caller 调用点 SP + StackOffset，不能再减 ABI.StackShift。
   const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
   const bool isTailCall = callInst != nullptr && callInst->isTailCall();
+  std::optional<NativeCallsiteSpInfo> spInfo =
+      readNativeCallsiteSpInfo(call);
+  // 对齐帧相对 EntrySP 存在运行期未知余数，尾调用没有 caller SP 偏移可
+  // 对齐使用，保守拒绝而不是套用 EntryStackPointer 语义。
+  if (spInfo && isTailCall && spInfo->Aligned) {
+    return std::nullopt;
+  }
   int64_t delta = 0;
   if (isTailCall) {
     delta = stackOffset;
@@ -621,12 +647,12 @@ std::optional<int64_t> resolveNativeCallerFrameStackOffset(
       return std::nullopt;
     }
   }
-  if (std::optional<int64_t> spOffset = readNativeCallsiteSpOffset(call)) {
+  if (spInfo) {
     int64_t total = 0;
-    if (__builtin_add_overflow(*spOffset, delta, &total)) {
+    if (__builtin_add_overflow(spInfo->Offset, delta, &total)) {
       return std::nullopt;
     }
-    return total;
+    return NativeCallsiteSpInfo{total, spInfo->Aligned};
   }
   if (analysis != nullptr) {
     std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
@@ -635,13 +661,24 @@ std::optional<int64_t> resolveNativeCallerFrameStackOffset(
       if (__builtin_add_overflow(stack->Offset, delta, &total)) {
         return std::nullopt;
       }
-      return total;
+      return NativeCallsiteSpInfo{total, /*Aligned=*/false};
     }
   }
   // The rewritten frame alloca starts at the function's deepest localized
   // stack pointer; at a call point that base is the current SP.  Entry /
   // relative SP states therefore map the ABI slot directly onto the frame.
-  return delta;
+  return NativeCallsiteSpInfo{delta, /*Aligned=*/false};
+}
+
+std::optional<int64_t> resolveNativeCallerFrameStackOffset(
+    const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
+    bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis) {
+  std::optional<NativeCallsiteSpInfo> slot = resolveNativeCallerFrameStackSlot(
+      call, stackOffset, stackShift, hasDynamicCallsiteSp, analysis);
+  if (!slot || slot->Aligned) {
+    return std::nullopt;
+  }
+  return slot->Offset;
 }
 
 // Sound, read-only peel of the lossless bit-reassembly tree emitted by the

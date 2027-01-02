@@ -479,6 +479,43 @@ nativeFrameOrigin(llvm::Function &function) {
   return std::make_pair(alloca, -static_cast<int64_t>(frameSize));
 }
 
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+alignedFrameOrigin(llvm::Function &function) {
+  llvm::AllocaInst *aligned = nullptr;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *candidate = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (candidate == nullptr ||
+          !candidate->isStaticAlloca() ||
+          candidate->isArrayAllocation() ||
+          !isNativeStackAlloca(*candidate, /*includeAligned=*/true,
+                               /*includeShadow=*/false) ||
+          isNativeStackAlloca(*candidate, /*includeAligned=*/false,
+                              /*includeShadow=*/false)) {
+        continue;
+      }
+      if (aligned != nullptr) {
+        return std::nullopt;
+      }
+      aligned = candidate;
+    }
+  }
+  if (aligned == nullptr) {
+    return std::nullopt;
+  }
+  auto *array = llvm::dyn_cast<llvm::ArrayType>(aligned->getAllocatedType());
+  if (array == nullptr || !array->getElementType()->isIntegerTy(8)) {
+    return std::nullopt;
+  }
+  uint64_t frameSize = array->getNumElements();
+  if (frameSize == 0 ||
+      frameSize >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
+  return std::make_pair(aligned, -static_cast<int64_t>(frameSize));
+}
+
 std::optional<StackSlotKey>
 entrySlotToNativeFrameKey(llvm::Function &function,
                           const StackSlotKey &entryKey) {

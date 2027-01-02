@@ -2249,6 +2249,9 @@ struct LocalStackSlotHelper {
   std::map<llvm::Function *,
            std::optional<std::pair<llvm::AllocaInst *, int64_t>>>
       FrameOrigins;
+  std::map<llvm::Function *,
+           std::optional<std::pair<llvm::AllocaInst *, int64_t>>>
+      AlignedFrameOrigins;
 
   LocalStackSlotHelper(
       const AbiFacts &abi, llvm::Module &module,
@@ -2291,6 +2294,18 @@ struct LocalStackSlotHelper {
     return origin;
   }
 
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+  alignedFrameOriginFor(llvm::Function &function) {
+    auto found = AlignedFrameOrigins.find(&function);
+    if (found != AlignedFrameOrigins.end()) {
+      return found->second;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+        alignedFrameOrigin(function);
+    AlignedFrameOrigins.emplace(&function, origin);
+    return origin;
+  }
+
   std::optional<StackSlotKey> keyFor(const NativeStackAddress &address) const {
     llvm::Value *base =
         address.Kind == NativeStackAddressKind::EntryStackPointer
@@ -2321,26 +2336,27 @@ struct LocalStackSlotHelper {
       return keyFor(NativeStackAddress{
           NativeStackAddressKind::EntryStackPointer, nullptr, stackOffset});
     }
-    llvm::MDNode *spNode = call.getMetadata("notdec.callsite_sp_offset");
-    if (spNode != nullptr && spNode->getNumOperands() == 1) {
-      auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
-          spNode->getOperand(0).get());
-      auto *frameOffset =
-          constant == nullptr
-              ? nullptr
-              : llvm::dyn_cast_or_null<llvm::ConstantInt>(
-                    constant->getValue());
-      if (frameOffset != nullptr) {
-        std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
-            frameOriginFor(*function);
-        if (frame && frame->first != nullptr) {
-          int64_t stackShift = static_cast<int64_t>(Abi.StackShift);
-          int64_t delta = stackOffset >= stackShift
-                              ? stackOffset - stackShift
-                              : -(stackShift - stackOffset);
-          return StackSlotKey{frame->first,
-                              frameOffset->getSExtValue() + delta};
+    if (std::optional<NativeCallsiteSpInfo> spInfo =
+            readNativeCallsiteSpInfo(call);
+        spInfo && !isTailCall) {
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+          spInfo->Aligned ? alignedFrameOriginFor(*function)
+                          : frameOriginFor(*function);
+      if (!frame || frame->first == nullptr) {
+        if (spInfo->Aligned) {
+          // 对齐帧调用点缺少唯一 aligned alloca：绝不回退到 native/EntrySP
+          // 分析，避免跨帧混叠。
+          return std::nullopt;
         }
+      } else {
+        int64_t stackShift = static_cast<int64_t>(Abi.StackShift);
+        int64_t delta = 0;
+        int64_t total = 0;
+        if (__builtin_sub_overflow(stackOffset, stackShift, &delta) ||
+            __builtin_add_overflow(spInfo->Offset, delta, &total)) {
+          return std::nullopt;
+        }
+        return StackSlotKey{frame->first, total};
       }
     }
     NativeStackAddressAnalysis &analysis = analysisFor(*function);
@@ -2368,14 +2384,26 @@ struct LocalStackSlotHelper {
     if (function == nullptr || block == nullptr) {
       return stores;
     }
-    // With callsite_sp_offset present and a valid native frame origin, every
-    // expected stack slot is already expressed in notdec_stack.native
-    // coordinates, so direct alloca + constant-offset GEP resolution is
-    // equivalent to NativeStackAddressAnalysis without building the full
-    // per-block SP dataflow (which is very expensive on huge functions).
+    std::optional<NativeCallsiteSpInfo> spInfo =
+        readNativeCallsiteSpInfo(call);
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> targetFrame;
+    if (spInfo) {
+      targetFrame = spInfo->Aligned ? alignedFrameOriginFor(*function)
+                                    : frameOriginFor(*function);
+    }
+    // With callsite_sp_offset present and a valid target frame origin, every
+    // expected stack slot is already expressed in frame coordinates, so direct
+    // alloca + constant-offset GEP resolution is equivalent to
+    // NativeStackAddressAnalysis without building the full per-block SP
+    // dataflow (which is very expensive on huge functions).
     const bool useFastNativeFrame =
-        call.getMetadata("notdec.callsite_sp_offset") != nullptr &&
-        frameOriginFor(*function).has_value();
+        spInfo.has_value() && targetFrame.has_value() &&
+        targetFrame->first != nullptr;
+    if (spInfo && spInfo->Aligned && !useFastNativeFrame) {
+      // 对齐帧调用点无法解析唯一 aligned frame：拒绝回退到 native/EntrySP
+      // 分析，避免跨帧混叠。
+      return stores;
+    }
     NativeStackAddressAnalysis *analysis =
         useFastNativeFrame ? nullptr : &analysisFor(*function);
     const llvm::DataLayout &dl =
@@ -2395,13 +2423,38 @@ struct LocalStackSlotHelper {
         }
         std::optional<StackSlotKey> storeKey;
         if (useFastNativeFrame) {
-          storeKey = resolveFastNativeFrameSlot(
-              store->getPointerOperand(), dl);
+          if (spInfo->Aligned) {
+            std::optional<std::pair<llvm::AllocaInst *, int64_t>> resolved =
+                resolveNativeFrameConstantOffset(
+                    store->getPointerOperand(), dl,
+                    /*includeAligned=*/true, /*includeShadow=*/false);
+            if (resolved && targetFrame->first != nullptr &&
+                resolved->first == targetFrame->first) {
+              storeKey = StackSlotKey{resolved->first, resolved->second};
+            }
+          } else {
+            storeKey = resolveFastNativeFrameSlot(
+                store->getPointerOperand(), dl);
+            if (storeKey && targetFrame->first != nullptr &&
+                storeKey->Base != targetFrame->first) {
+              storeKey.reset();
+            }
+          }
         } else {
           std::optional<NativeStackAddress> address =
               analysis->addressForPointer(store->getPointerOperand());
           if (address) {
-            storeKey = keyFor(*address);
+            if (spInfo && spInfo->Aligned) {
+              // Unreachable (aligned without a target frame returned above),
+              // but never accept a store into another frame.
+            } else if (spInfo && targetFrame &&
+                       address->Kind ==
+                           NativeStackAddressKind::NativeFrame &&
+                       address->Base != targetFrame->first) {
+              // 调用点元数据明确指向 native frame 时，不接受其他帧 store。
+            } else {
+              storeKey = keyFor(*address);
+            }
           }
         }
         if (!storeKey) {

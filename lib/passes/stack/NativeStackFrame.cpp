@@ -3038,6 +3038,47 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
   } // entryEligible
 
   if (alignedEligible) {
+    // Collect aligned-frame callsite SP offsets before rewriting/deleting the
+    // aligned address instructions that `addresses` was built from.  DRAP
+    // aligned frames have no static EntrySP base, so the offset is recorded
+    // relative to the aligned alloca start and tagged as "aligned" to keep it
+    // disjoint from notdec_stack.native metadata.
+    std::vector<std::pair<llvm::CallBase *, int64_t>> alignedCallsiteSpOffsets;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr || call->isInlineAsm()) {
+        continue;
+      }
+      if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+          callInst != nullptr && callInst->isTailCall()) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr &&
+          (callee->isIntrinsic() ||
+           callee->getName().starts_with("notdec."))) {
+        continue;
+      }
+      if (call->getMetadata("notdec.callsite_sp_offset") != nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          addresses.stackPointerBefore(*call);
+      if (!address ||
+          address->Kind != NativeStackAddressKind::RelativeStackPointer ||
+          address->Base != alignedBaseValue) {
+        continue;
+      }
+      int64_t frameOffset = 0;
+      if (__builtin_sub_overflow(address->Offset, *alignedLow, &frameOffset)) {
+        continue;
+      }
+      if (frameOffset < 0 ||
+          static_cast<uint64_t>(frameOffset) >= alignedSize) {
+        continue;
+      }
+      alignedCallsiteSpOffsets.emplace_back(call, frameOffset);
+    }
     uint64_t alignment = std::clamp<uint64_t>(
         alignedInfo->Alignment, 16,
         static_cast<uint64_t>(llvm::Value::MaximumAlignment));
@@ -3119,6 +3160,16 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     } else {
       attachNativeFrameKeepAlive(function, *alignedStorage);
       rewrittenTotal += alignedRewritten;
+      llvm::Type *callsiteOffsetType =
+          llvm::Type::getInt64Ty(function.getContext());
+      for (const auto &[call, frameOffset] : alignedCallsiteSpOffsets) {
+        llvm::Metadata *fields[] = {
+            llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                callsiteOffsetType, frameOffset)),
+            llvm::MDString::get(function.getContext(), "aligned")};
+        call->setMetadata("notdec.callsite_sp_offset",
+                          llvm::MDNode::get(function.getContext(), fields));
+      }
     }
   }
 

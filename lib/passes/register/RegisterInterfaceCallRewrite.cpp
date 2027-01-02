@@ -300,9 +300,9 @@ InterfaceRewriter::callsiteStackPointerOffset(llvm::CallBase &call) const {
   return readNativeCallsiteSpOffset(call);
 }
 
-std::optional<int64_t>
-InterfaceRewriter::callerFrameOffsetForStackSlot(llvm::CallBase &call,
-                              const NativeSignatureSlot &slot) {
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+InterfaceRewriter::callerFrameSlotForStackSlot(
+    llvm::CallBase &call, const NativeSignatureSlot &slot) {
   llvm::Function *function = call.getFunction();
   if (function == nullptr) {
     return std::nullopt;
@@ -311,14 +311,36 @@ InterfaceRewriter::callerFrameOffsetForStackSlot(llvm::CallBase &call,
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::nullopt;
   }
+  if (Abi.StackShift >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
   const bool hasDynamicCallsiteSp = CallsiteSpByOwner.count(&call) != 0;
+  const std::optional<NativeCallsiteSpInfo> spInfo =
+      readNativeCallsiteSpInfo(call);
   const NativeStackAddressAnalysis *analysis = nullptr;
-  if (!hasDynamicCallsiteSp && !readNativeCallsiteSpOffset(call)) {
+  if (!hasDynamicCallsiteSp && !spInfo) {
     analysis = stackAnalysis(*function);
   }
-  return resolveNativeCallerFrameStackOffset(
-      call, static_cast<int64_t>(slot.StackOffset),
-      static_cast<int64_t>(Abi.StackShift), hasDynamicCallsiteSp, analysis);
+  std::optional<NativeCallsiteSpInfo> slotInfo =
+      resolveNativeCallerFrameStackSlot(
+          call, static_cast<int64_t>(slot.StackOffset),
+          static_cast<int64_t>(Abi.StackShift), hasDynamicCallsiteSp, analysis);
+  if (!slotInfo) {
+    return std::nullopt;
+  }
+  if (slotInfo->Aligned) {
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+        alignedFrameOrigin(*function);
+    if (!origin || slotInfo->Offset < 0 ||
+        slotInfo->Offset >= -origin->second) {
+      return std::nullopt;
+    }
+    return std::make_pair(origin->first, slotInfo->Offset);
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+      nativeFrameOrigin(*function);
+  return std::make_pair(origin ? origin->first : nullptr, slotInfo->Offset);
 }
 
 llvm::Value *InterfaceRewriter::buildStackArgForSlot(
@@ -356,9 +378,13 @@ llvm::Value *InterfaceRewriter::buildStackArgForSlot(
       return nullptr;
     }
     llvm::Type *target = slotType(slot);
-    if (target == nullptr || !target->isSized() ||
-        Module.getDataLayout().getTypeStoreSize(target).getFixedValue() !=
-            dynamicSize) {
+    if (target == nullptr || !target->isSized()) {
+      return nullptr;
+    }
+    llvm::TypeSize targetSize =
+        Module.getDataLayout().getTypeStoreSize(target);
+    if (targetSize.isScalable() ||
+        targetSize.getFixedValue() != dynamicSize) {
       return nullptr;
     }
     // 多写拼装的动态槽：从调用瞬间 SP 直接 load。spValue 定义在
@@ -377,8 +403,10 @@ llvm::Value *InterfaceRewriter::buildStackArgForSlot(
   int64_t frameOffset = 0;
   uint64_t size = 0;
   uint64_t relativeBytes = 0;
+  llvm::AllocaInst *expectedFrame = nullptr;
   llvm::StoreInst *store =
-      stackStoreForSlot(call, slot, frameOffset, size, &relativeBytes);
+      stackStoreForSlot(call, slot, frameOffset, size, &relativeBytes,
+                        &expectedFrame);
   if (store != nullptr) {
     if (relativeBytes > 0) {
       return extractStackSlotValue(builder, store->getValueOperand(),
@@ -389,14 +417,17 @@ llvm::Value *InterfaceRewriter::buildStackArgForSlot(
                             slotType(slot), "stack.arg.cast");
   }
   llvm::AllocaInst *frame = nullptr;
-  if (size == 0 ||
-      !canLoadStackSlotFromFrameBefore(call, frameOffset, size, frame)) {
+  if (size == 0 || !canLoadStackSlotFromFrameBefore(
+                       call, frameOffset, size, frame, expectedFrame)) {
     return nullptr;
   }
   llvm::Type *target = slotType(slot);
-  if (target == nullptr || !target->isSized() ||
-      Module.getDataLayout().getTypeStoreSize(target).getFixedValue() !=
-          size) {
+  if (target == nullptr || !target->isSized()) {
+    return nullptr;
+  }
+  llvm::TypeSize targetSize =
+      Module.getDataLayout().getTypeStoreSize(target);
+  if (targetSize.isScalable() || targetSize.getFixedValue() != size) {
     return nullptr;
   }
   // 多写收敛后栈槽的内容就是调用瞬间的真实内存值：直接按槽类型从帧里

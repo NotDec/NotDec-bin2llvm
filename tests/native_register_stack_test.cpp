@@ -12431,6 +12431,1260 @@ bool testNativeDecomposeAffineInt() {
   return ok;
 }
 
+
+llvm::CallInst *findDirectCallTo(llvm::Function &function,
+                                 llvm::StringRef calleeName) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() == calleeName) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+const llvm::StoreInst *findStoreToGlobal(const llvm::Function &function,
+                                         const llvm::GlobalVariable *global) {
+  const llvm::StoreInst *result = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == global) {
+      result = store;
+    }
+  }
+  return result;
+}
+
+bool moduleHasCallsiteSpOffsetMetadata(const llvm::Module &module) {
+  for (const llvm::Function &function : module) {
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      if (inst.getMetadata("notdec.callsite_sp_offset") != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void attachX64CalleeSavedStackTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__stack_drap_callee_saved_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  addStackInput(abi, "stack", 8, 8);
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  for (llvm::StringRef name : {"RBX", "RBP", "R12", "R13", "R14", "R15"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// Major-1 回归：DRAP 对齐帧 caller 把 callee-saved（Unaffected）入口值 %R13
+// 写入 aligned 帧作为内部 callee 的传出栈实参，且帧内没有任何 load 读该槽
+// （触发 isProvenCalleeSavedFrameStore 路径）。Phase 2 的 initializeOutgoing
+// StackArguments 必须精确观察该槽的到达 store，而不能把它当死序言保存跳过；
+// 三阶段后 callee 恢复 stack+8.arg 并返回之，caller 接收 R13 形参并完整传入，
+// 顶层调用者提供 R13 实参，结果写入 sink。
+bool testDrapAlignedFrameCalleeSavedOutgoingArgObserved() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-drap-aligned-callee-saved-arg", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64CalleeSavedStackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_cs_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t wanted = 0x123456789ABCDEF0ULL;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_cs_callee", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *calleeRsp =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *argAddr = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.addr");
+    llvm::Value *argPtr = builder.CreateIntToPtr(argAddr, ptrType);
+    llvm::Value *incoming =
+        builder.CreateLoad(i64Type, argPtr, "stack.arg.load");
+    storeRegister(builder, rax, incoming, "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_cs_caller", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *r13Entry =
+        loadRegister(builder, r13, "R13", "r13.entry");
+    llvm::LoadInst *rspEntry =
+        loadRegister(builder, rsp, "RSP", "rsp.entry");
+    llvm::Value *preAlign = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+    llvm::Value *aligned = builder.CreateAnd(
+        preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+    llvm::Value *currentSp = builder.CreateAdd(
+        aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+    storeRegister(builder, rsp, currentSp, "RSP");
+    llvm::Value *outgoingPtr =
+        builder.CreateIntToPtr(currentSp, ptrType, "outgoing.arg.ptr");
+    builder.CreateStore(r13Entry, outgoingPtr);
+    builder.CreateCall(callee);
+    llvm::Value *result = loadRegister(builder, rax, "RAX", "callee.result");
+    builder.CreateStore(result, sink);
+    builder.CreateRetVoid();
+  }
+
+  // 顶层内部调用者用本地常量供给 caller 的 R13 入口，使 Unaffected 入口
+  // 需求可通过调用点 call_in 闭合提升为真实形参。
+  llvm::Function *top = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_cs_top", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", top);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, r13, llvm::ConstantInt::get(i64Type, wanted),
+                  "R13");
+    builder.CreateCall(caller);
+    builder.CreateRetVoid();
+  }
+
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "DRAP callee-saved caller did not create aligned frame") &&
+            expect(!hasNamedAlloca(*caller, "notdec_stack.native"),
+                   "DRAP callee-saved caller unexpectedly created native frame");
+  llvm::CallInst *call = findDirectCallTo(*caller, "drap_cs_callee");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      call == nullptr ? std::nullopt
+                      : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(call != nullptr,
+               "DRAP callee-saved caller direct call was missing") &&
+        expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "DRAP callee-saved callsite metadata was not aligned at 0");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  call = findDirectCallTo(*caller, "drap_cs_callee");
+  spInfo = call == nullptr ? std::nullopt
+                           : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "Phase 1 did not preserve aligned callsite metadata");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOpts;
+  demandOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOpts);
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r13Facts =
+      nullptr;
+  for (const auto &fact : demand.Functions) {
+    if (fact.FunctionName != "drap_cs_caller") {
+      continue;
+    }
+    auto it = fact.Registers.find("R13");
+    if (it != fact.Registers.end()) {
+      r13Facts = &it->second;
+    }
+  }
+  ok &= expect(r13Facts != nullptr,
+               "DRAP callee-saved caller R13 demand facts missing");
+  if (r13Facts != nullptr) {
+    ok &= expect(r13Facts->EntryObserved == llvm::APInt::getAllOnes(64),
+                 "Phase 2 did not observe R13 stored as aligned stack arg");
+    ok &= expect(r13Facts->EntryDemanded == llvm::APInt::getAllOnes(64),
+                 "Phase 2 did not demand R13 as caller entry parameter");
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOpts);
+
+  callee = module.getFunction("drap_cs_callee");
+  caller = module.getFunction("drap_cs_caller");
+  top = module.getFunction("drap_cs_top");
+  ok &= expect(callee != nullptr && caller != nullptr && top != nullptr,
+               "DRAP callee-saved test functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64),
+                 "DRAP callee-saved callee did not recover i64 stack arg");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getName() == "stack+8.arg",
+                   "DRAP callee-saved callee stack arg has wrong name");
+      bool returnsArg = false;
+      for (llvm::Instruction &inst : llvm::instructions(*callee)) {
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          returnsArg |= ret->getReturnValue() == callee->getArg(0);
+        }
+      }
+      ok &= expect(callee->getReturnType()->isIntegerTy(64) && returnsArg,
+                   "DRAP callee-saved callee did not return stack arg");
+    }
+  }
+  if (caller != nullptr) {
+    ok &= expect(caller->arg_size() == 1 &&
+                     caller->getArg(0)->getType()->isIntegerTy(64),
+                 "DRAP callee-saved caller did not recover i64 R13 parameter");
+    call = findDirectCallTo(*caller, "drap_cs_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getType()->isIntegerTy(64),
+                 "DRAP callee-saved caller did not pass/return i64 call");
+    if (call != nullptr && call->arg_size() == 1 &&
+        caller->arg_size() == 1) {
+      ok &= expect(call->getArgOperand(0) == caller->getArg(0),
+                   "DRAP caller did not pass its R13 argument to callee");
+    }
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr && call != nullptr &&
+                     sinkStore->getValueOperand() == call,
+                 "DRAP caller callee return did not feed result sink");
+    ok &= expect(!hasRegisterLoad(*caller, "R13") &&
+                     !hasRegisterLoad(*caller, "RSP"),
+                 "DRAP callee-saved caller kept raw R13/RSP reads");
+  }
+  if (top != nullptr) {
+    llvm::CallInst *topCall = findDirectCallTo(*top, "drap_cs_caller");
+    ok &= expect(topCall != nullptr && topCall->arg_size() == 1,
+                 "DRAP top caller did not pass R13 argument");
+    if (topCall != nullptr && topCall->arg_size() == 1) {
+      auto *arg = llvm::dyn_cast<llvm::ConstantInt>(
+          topCall->getArgOperand(0));
+      ok &= expect(arg != nullptr && arg->getZExtValue() == wanted,
+                   "DRAP top caller R13 argument value mismatch");
+    }
+  }
+  ok &= expect(!moduleHasCallsiteSpOffsetMetadata(module),
+               "DRAP callee-saved test retained callsite_sp_offset metadata");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after DRAP callee-saved stack test");
+}
+
+// Major-2 回归：DRAP 对齐帧 caller 先向 aligned 栈实参槽写入 callee-saved
+// %R13，中间隔一个可分析内部调用（不触碰该槽），再调用读取
+// [RSP.entry+8] 的目标内部 callee。Phase 2 的到达写收集必须穿过中间调用
+// 继续向上观察 %R13；三阶段后 callee 收到真实 %R13 值（而非 0）。
+bool testDrapAlignedFrameOutgoingArgObservedAcrossCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-drap-aligned-across-call", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64CalleeSavedStackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_bridge_sink");
+  auto *middleSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_bridge_middle_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t wanted = 0x123456789ABCDEF0ULL;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_bridge_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *calleeRsp =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *argAddr = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.addr");
+    llvm::Value *argPtr = builder.CreateIntToPtr(argAddr, ptrType);
+    llvm::Value *incoming =
+        builder.CreateLoad(i64Type, argPtr, "stack.arg.load");
+    storeRegister(builder, rax, incoming, "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *middle = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_bridge_middle",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", middle);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x77), middleSink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_bridge_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *r13Entry =
+        loadRegister(builder, r13, "R13", "r13.entry");
+    llvm::LoadInst *rspEntry =
+        loadRegister(builder, rsp, "RSP", "rsp.entry");
+    llvm::Value *preAlign = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+    llvm::Value *aligned = builder.CreateAnd(
+        preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+    llvm::Value *currentSp = builder.CreateAdd(
+        aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+    storeRegister(builder, rsp, currentSp, "RSP");
+    llvm::Value *outgoingPtr =
+        builder.CreateIntToPtr(currentSp, ptrType, "outgoing.arg.ptr");
+    builder.CreateStore(r13Entry, outgoingPtr);
+    builder.CreateCall(middle);
+    builder.CreateCall(callee);
+    llvm::Value *result = loadRegister(builder, rax, "RAX", "callee.result");
+    builder.CreateStore(result, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *top = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_bridge_top", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", top);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, r13, llvm::ConstantInt::get(i64Type, wanted),
+                  "R13");
+    builder.CreateCall(caller);
+    builder.CreateRetVoid();
+  }
+
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "DRAP bridge caller did not create aligned frame") &&
+            expect(!hasNamedAlloca(*caller, "notdec_stack.native"),
+                   "DRAP bridge caller unexpectedly created native frame");
+  llvm::CallInst *middleCall =
+      findDirectCallTo(*caller, "drap_bridge_middle");
+  llvm::CallInst *call = findDirectCallTo(*caller, "drap_bridge_callee");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      call == nullptr ? std::nullopt
+                      : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(middleCall != nullptr,
+               "DRAP bridge caller intermediate call was missing") &&
+        expect(call != nullptr,
+               "DRAP bridge caller target call was missing") &&
+        expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "DRAP bridge target callsite metadata was not aligned at 0");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  middleCall = findDirectCallTo(*caller, "drap_bridge_middle");
+  call = findDirectCallTo(*caller, "drap_bridge_callee");
+  spInfo = call == nullptr ? std::nullopt
+                           : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(middleCall != nullptr,
+               "DRAP bridge intermediate call disappeared before Phase 2") &&
+        expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "Phase 1 did not preserve aligned bridge callsite metadata");
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOpts;
+  demandOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOpts);
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r13Facts =
+      nullptr;
+  for (const auto &fact : demand.Functions) {
+    if (fact.FunctionName != "drap_bridge_caller") {
+      continue;
+    }
+    auto it = fact.Registers.find("R13");
+    if (it != fact.Registers.end()) {
+      r13Facts = &it->second;
+    }
+  }
+  ok &= expect(r13Facts != nullptr,
+               "DRAP bridge caller R13 demand facts missing");
+  if (r13Facts != nullptr) {
+    ok &= expect(r13Facts->EntryObserved == llvm::APInt::getAllOnes(64),
+                 "Phase 2 did not observe R13 across intermediate call");
+    ok &= expect(r13Facts->EntryDemanded == llvm::APInt::getAllOnes(64),
+                 "Phase 2 did not demand R13 across intermediate call");
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOpts);
+
+  callee = module.getFunction("drap_bridge_callee");
+  caller = module.getFunction("drap_bridge_caller");
+  top = module.getFunction("drap_bridge_top");
+  ok &= expect(callee != nullptr && caller != nullptr && top != nullptr,
+               "DRAP bridge test functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64),
+                 "DRAP bridge callee did not recover i64 stack arg");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getName() == "stack+8.arg",
+                   "DRAP bridge callee stack arg has wrong name");
+      bool returnsArg = false;
+      for (llvm::Instruction &inst : llvm::instructions(*callee)) {
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          returnsArg |= ret->getReturnValue() == callee->getArg(0);
+        }
+      }
+      ok &= expect(callee->getReturnType()->isIntegerTy(64) && returnsArg,
+                   "DRAP bridge callee did not return stack arg");
+    }
+  }
+  if (caller != nullptr) {
+    ok &= expect(caller->arg_size() == 1 &&
+                     caller->getArg(0)->getType()->isIntegerTy(64),
+                 "DRAP bridge caller did not recover i64 R13 parameter");
+    call = findDirectCallTo(*caller, "drap_bridge_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getType()->isIntegerTy(64),
+                 "DRAP bridge caller did not pass/return i64 call");
+    if (call != nullptr && call->arg_size() == 1 &&
+        caller->arg_size() == 1) {
+      ok &= expect(call->getArgOperand(0) == caller->getArg(0),
+                   "DRAP bridge caller did not pass real R13 to callee");
+    }
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+    ok &= expect(sinkStore != nullptr && call != nullptr &&
+                     sinkStore->getValueOperand() == call,
+                 "DRAP bridge callee return did not feed result sink");
+    ok &= expect(!hasRegisterLoad(*caller, "R13") &&
+                     !hasRegisterLoad(*caller, "RSP"),
+                 "DRAP bridge caller kept raw R13/RSP reads");
+  }
+  if (top != nullptr) {
+    llvm::CallInst *topCall = findDirectCallTo(*top, "drap_bridge_caller");
+    ok &= expect(topCall != nullptr && topCall->arg_size() == 1,
+                 "DRAP bridge top caller did not pass R13 argument");
+    if (topCall != nullptr && topCall->arg_size() == 1) {
+      auto *arg =
+          llvm::dyn_cast<llvm::ConstantInt>(topCall->getArgOperand(0));
+      ok &= expect(arg != nullptr && arg->getZExtValue() == wanted,
+                   "DRAP bridge top caller R13 argument value mismatch");
+    }
+  }
+  ok &= expect(!moduleHasCallsiteSpOffsetMetadata(module),
+               "DRAP bridge test retained callsite_sp_offset metadata");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after DRAP bridge stack test");
+}
+
+// Phase 1 证据对齐帧分支：DRAP caller 向 notdec_stack.aligned 写传出栈实参
+// 后调用未知外部声明；通过公开 API runNativeLocalRegisterSSA 跑完整 Phase 1，
+// !notdec.external_inputs 必须经 aligned callsite 元数据定位到 aligned
+// alloca 上的 store，并把对齐帧栈实参记录进调用形状。
+bool testDrapAlignedFramePhase1StackEvidenceCaptured() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-drap-evidence-aligned-stack-slot", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    (void)createRegisterGlobal(module, name);
+  }
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "drap_evidence_ext",
+      module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_evidence_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  llvm::Value *currentSp = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+  storeRegister(builder, rsp, currentSp, "RSP");
+  // 六个整型寄存器实参都写成本地定义，使 Phase 1 外部调用形状推断形成
+  // 连续参数前缀并延伸到对齐帧上的第 7 个栈实参槽。
+  unsigned registerArg = 1;
+  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    llvm::GlobalVariable *global = module.getGlobalVariable(name);
+    storeRegister(builder, global,
+                  llvm::ConstantInt::get(i64Type, registerArg++), name);
+  }
+  llvm::Value *argPtr =
+      builder.CreateIntToPtr(currentSp, ptrType, "outgoing.arg.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x55AA55AAULL), argPtr);
+  builder.CreateCall(external);
+  builder.CreateRetVoid();
+
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "DRAP evidence caller did not create aligned frame");
+  llvm::CallInst *rewrittenCall =
+      findDirectCallTo(*caller, "drap_evidence_ext");
+  ok &= expect(rewrittenCall != nullptr,
+               "DRAP evidence caller external call missing");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      rewrittenCall == nullptr
+          ? std::nullopt
+          : notdec::bin2llvm::readNativeCallsiteSpInfo(*rewrittenCall);
+  ok &= expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "DRAP evidence callsite metadata was not aligned at 0");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+
+  caller = module.getFunction("drap_evidence_caller");
+  ok &= expect(caller != nullptr,
+               "DRAP evidence caller disappeared after Phase 1");
+  bool sawAlignedStackSlot = false;
+  if (llvm::NamedMDNode *named =
+          module.getNamedMetadata("notdec.external_inputs")) {
+    for (llvm::MDNode *node : named->operands()) {
+      bool calleeMatches = false;
+      bool fixedMatches = false;
+      bool stackSlotMatches = false;
+      for (const llvm::MDOperand &operand : node->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text == nullptr) {
+          continue;
+        }
+        llvm::StringRef value = text->getString();
+        if (value == "callee=drap_evidence_ext") {
+          calleeMatches = true;
+        } else if (value == "fixed=7") {
+          fixedMatches = true;
+        } else if (value.starts_with("inputs=")) {
+          llvm::SmallVector<llvm::StringRef, 16> entries;
+          value.drop_front(llvm::StringRef("inputs=").size())
+              .split(entries, ';');
+          for (llvm::StringRef entry : entries) {
+            llvm::SmallVector<llvm::StringRef, 10> fields;
+            entry.split(fields, ',');
+            if (fields.size() == 9 && fields[0] == "S" &&
+                fields[2] == "stack" && fields[3] == "8" &&
+                fields[4] == "8") {
+              stackSlotMatches = true;
+            }
+          }
+        }
+      }
+      if (calleeMatches && fixedMatches && stackSlotMatches) {
+        sawAlignedStackSlot = true;
+      }
+    }
+  }
+  ok &= expect(sawAlignedStackSlot,
+               "!notdec.external_inputs did not capture aligned frame stack "
+               "argument");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after DRAP evidence stack test");
+}
+
+// 正例 1：DRAP AVX 对齐帧（and %RSP, -32）调用者向 aligned 帧写两个传出
+// 栈实参（i32 + i64），内部 callee 读 [RSP_entry+8] / [RSP_entry+16]。
+// stack-frame-rewrite 必须固化 aligned 调用点偏移，三阶段后 callee 恢复
+// 两个栈形参且调用者正确传值、无 @RSP 读、metadata 收尾清除。
+bool testDrapAlignedFrameOutgoingStackArgsEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-drap-aligned-outgoing-args", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_aligned_sink32");
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_aligned_sink64");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint32_t wanted32 = 0x12345678U;
+  const uint64_t wanted64 = 0x1122334455667788ULL;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_aligned_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *calleeRsp =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *arg1Int = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg1.addr");
+    llvm::Value *arg1Ptr = builder.CreateIntToPtr(arg1Int, ptrType);
+    llvm::Value *arg1 =
+        builder.CreateLoad(i32Type, arg1Ptr, "stack.arg1");
+    builder.CreateStore(arg1, sink32);
+    llvm::Value *arg2Int = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 16), "stack.arg2.addr");
+    llvm::Value *arg2Ptr = builder.CreateIntToPtr(arg2Int, ptrType);
+    llvm::Value *arg2 =
+        builder.CreateLoad(i64Type, arg2Ptr, "stack.arg2");
+    builder.CreateStore(arg2, sink64);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_aligned_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *rspEntry =
+        loadRegister(builder, rsp, "RSP", "rsp.entry");
+    llvm::Value *preAlign = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+    llvm::Value *aligned = builder.CreateAnd(
+        preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+    llvm::Value *currentSp = builder.CreateAdd(
+        aligned, llvm::ConstantInt::get(i64Type, -64, true), "rsp.current");
+    storeRegister(builder, rsp, currentSp, "RSP");
+    llvm::Value *arg1Ptr =
+        builder.CreateIntToPtr(currentSp, ptrType, "outgoing.arg1.ptr");
+    builder.CreateStore(llvm::ConstantInt::get(i32Type, wanted32), arg1Ptr);
+    llvm::Value *arg2Int = builder.CreateAdd(
+        currentSp, llvm::ConstantInt::get(i64Type, 8), "outgoing.arg2.addr");
+    llvm::Value *arg2Ptr =
+        builder.CreateIntToPtr(arg2Int, ptrType, "outgoing.arg2.ptr");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, wanted64), arg2Ptr);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  auto stackSummary =
+      notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "DRAP aligned frame alloca was not created") &&
+            expect(!hasNamedAlloca(*caller, "notdec_stack.native"),
+                   "DRAP caller unexpectedly created a native frame");
+  llvm::CallInst *call = findDirectCallTo(*caller, "drap_aligned_callee");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      call == nullptr ? std::nullopt
+                      : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(call != nullptr,
+               "DRAP aligned caller direct call was missing") &&
+        expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "DRAP aligned callsite metadata was not attached at offset 0");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  call = findDirectCallTo(*caller, "drap_aligned_callee");
+  spInfo = call == nullptr ? std::nullopt
+                           : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "Phase 1 did not preserve aligned callsite metadata");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOpts);
+
+  callee = module.getFunction("drap_aligned_callee");
+  caller = module.getFunction("drap_aligned_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "DRAP aligned test functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 2,
+                 "DRAP callee did not recover both stack parameters");
+    if (callee->arg_size() == 2) {
+      ok &= expect(callee->getArg(0)->getType()->isIntegerTy(32) &&
+                       callee->getArg(1)->getType()->isIntegerTy(64),
+                   "DRAP callee stack parameter types mismatch");
+      const llvm::StoreInst *store32 = findStoreToGlobal(*callee, sink32);
+      const llvm::StoreInst *store64 = findStoreToGlobal(*callee, sink64);
+      ok &= expect(store32 != nullptr &&
+                       store32->getValueOperand() == callee->getArg(0),
+                   "DRAP callee i32 stack arg did not feed sink32");
+      ok &= expect(store64 != nullptr &&
+                       store64->getValueOperand() == callee->getArg(1),
+                   "DRAP callee i64 stack arg did not feed sink64");
+    }
+    ok &= expect(!functionReadsRegisterGlobal(*callee, rsp),
+                 "DRAP callee kept a @RSP read");
+    ok &= expect(!hasRegisterLoad(*callee, "RSP"),
+                 "DRAP callee kept a RSP register load");
+  }
+  if (caller != nullptr) {
+    call = findDirectCallTo(*caller, "drap_aligned_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "DRAP caller did not pass both stack arguments");
+    if (call != nullptr && call->arg_size() == 2) {
+      auto *arg1 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      auto *arg2 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      ok &= expect(arg1 != nullptr && arg1->getZExtValue() == wanted32,
+                   "DRAP caller i32 stack argument value mismatch");
+      ok &= expect(arg2 != nullptr && arg2->getZExtValue() == wanted64,
+                   "DRAP caller i64 stack argument value mismatch");
+    }
+  }
+  ok &= expect(!moduleHasCallsiteSpOffsetMetadata(module),
+               "DRAP aligned test retained callsite_sp_offset metadata");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after DRAP aligned stack test");
+}
+
+// 正例 2：双帧共存隔离。caller 同时有 notdec_stack.native 与
+// notdec_stack.aligned，并在两帧相同偏移处写入不同常量；对齐帧内调用的
+// 栈实参只能取自 aligned 帧，不能跨帧串到 native 帧的值。
+bool testDualNativeAndAlignedFrameCallsiteIsolation() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-dual-frame-isolation", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink0 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dual_frame_sink0");
+  auto *sink1 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dual_frame_sink1");
+  auto *nativeSink0 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dual_frame_native_sink0");
+  auto *nativeSink1 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "dual_frame_native_sink1");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t native0 = 0x1111111111111111ULL;
+  const uint64_t native1 = 0x2222222222222222ULL;
+  const uint64_t aligned0 = 0x3333333333333333ULL;
+  const uint64_t aligned1 = 0x4444444444444444ULL;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "dual_frame_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *calleeRsp =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *arg0Int = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "dual.arg0.addr");
+    llvm::Value *arg0Ptr = builder.CreateIntToPtr(arg0Int, ptrType);
+    llvm::Value *arg0 =
+        builder.CreateLoad(i64Type, arg0Ptr, "dual.arg0");
+    builder.CreateStore(arg0, sink0);
+    llvm::Value *arg1Int = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 16), "dual.arg1.addr");
+    llvm::Value *arg1Ptr = builder.CreateIntToPtr(arg1Int, ptrType);
+    llvm::Value *arg1 =
+        builder.CreateLoad(i64Type, arg1Ptr, "dual.arg1");
+    builder.CreateStore(arg1, sink1);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "dual_frame_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *rspEntry =
+        loadRegister(builder, rsp, "RSP", "rsp.entry");
+    // 先写对齐帧的传出栈实参，再写 native 帧同偏移的干扰值，使干扰 store
+    // 更靠近 call：反向扫描必须依靠 address->Base == expectedFrame 过滤
+    // 才能读到 aligned 帧的正确值。
+    llvm::Value *preAlign = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -64, true),
+        "rsp.prealign");
+    llvm::Value *aligned = builder.CreateAnd(
+        preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+    llvm::Value *currentSp = builder.CreateAdd(
+        aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+    storeRegister(builder, rsp, currentSp, "RSP");
+    // DRAP aligned frame slots [alignedSP-32, alignedSP-24): frame offsets
+    // 0 and 8.
+    llvm::Value *aligned0Ptr =
+        builder.CreateIntToPtr(currentSp, ptrType, "aligned0.ptr");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, aligned0),
+                        aligned0Ptr);
+    llvm::Value *aligned1Int = builder.CreateAdd(
+        currentSp, llvm::ConstantInt::get(i64Type, 8), "aligned1.addr");
+    llvm::Value *aligned1Ptr =
+        builder.CreateIntToPtr(aligned1Int, ptrType, "aligned1.ptr");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, aligned1),
+                        aligned1Ptr);
+    // Native frame slots [entry-32, entry-24): frame offsets 0 and 8.
+    llvm::Value *native0Int = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -32, true),
+        "native0.addr");
+    llvm::Value *native0Ptr = builder.CreateIntToPtr(native0Int, ptrType);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, native0), native0Ptr);
+    llvm::Value *native0Load =
+        builder.CreateLoad(i64Type, native0Ptr, "native0.load");
+    builder.CreateStore(native0Load, nativeSink0);
+    llvm::Value *native1Int = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -24, true),
+        "native1.addr");
+    llvm::Value *native1Ptr = builder.CreateIntToPtr(native1Int, ptrType);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, native1), native1Ptr);
+    llvm::Value *native1Load =
+        builder.CreateLoad(i64Type, native1Ptr, "native1.load");
+    builder.CreateStore(native1Load, nativeSink1);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  auto stackSummary =
+      notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.native"),
+                   "dual frame caller did not create notdec_stack.native") &&
+            expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "dual frame caller did not create notdec_stack.aligned");
+  llvm::CallInst *call = findDirectCallTo(*caller, "dual_frame_callee");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      call == nullptr ? std::nullopt
+                      : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "dual frame callsite did not record an aligned offset 0");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOpts);
+
+  callee = module.getFunction("dual_frame_callee");
+  caller = module.getFunction("dual_frame_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "dual frame test functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 2,
+                 "dual frame callee did not recover both stack parameters");
+    const llvm::StoreInst *store0 = findStoreToGlobal(*callee, sink0);
+    const llvm::StoreInst *store1 = findStoreToGlobal(*callee, sink1);
+    ok &= expect(store0 != nullptr && callee->arg_size() == 2 &&
+                     store0->getValueOperand() == callee->getArg(0) &&
+                     store1 != nullptr &&
+                     store1->getValueOperand() == callee->getArg(1),
+                 "dual frame callee stack args did not feed both sinks");
+  }
+  if (caller != nullptr) {
+    call = findDirectCallTo(*caller, "dual_frame_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 2,
+                 "dual frame caller did not pass both stack arguments");
+    if (call != nullptr && call->arg_size() == 2) {
+      auto *arg0 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      auto *arg1 =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      ok &= expect(arg0 != nullptr && arg0->getZExtValue() == aligned0,
+                   "dual frame caller mixed native value into aligned arg0");
+      ok &= expect(arg1 != nullptr && arg1->getZExtValue() == aligned1,
+                   "dual frame caller mixed native value into aligned arg1");
+    }
+  }
+  ok &= expect(!moduleHasCallsiteSpOffsetMetadata(module),
+               "dual frame test retained callsite_sp_offset metadata");
+  return ok && verifyOk(module,
+                        "module failed verifier after dual frame test");
+}
+
+// 负例 3：对齐帧尾调用绝不挂 "aligned" callsite_sp_offset；手工构造的
+// 对齐帧尾调用在 resolveNativeCallerFrameStackSlot 中也保守返回 nullopt。
+bool testAlignedFrameTailCallHasNoCallsiteSpMetadata() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-aligned-tail-call", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "aligned_tail_target",
+      module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "aligned_tail_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  llvm::Value *currentSp = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+  storeRegister(builder, rsp, currentSp, "RSP");
+  llvm::Value *argPtr =
+      builder.CreateIntToPtr(currentSp, ptrType, "tail.arg.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), argPtr);
+  llvm::CallInst *tailCall = builder.CreateCall(voidType, callee);
+  tailCall->setTailCall(true);
+  builder.CreateRetVoid();
+
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  (void)stackSummary;
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "aligned tail call caller did not localize aligned frame") &&
+            expect(tailCall->getMetadata("notdec.callsite_sp_offset") ==
+                       nullptr,
+                   "aligned frame tail call wrongly got callsite_sp_offset");
+  // Manually attach aligned metadata to the tail call: resolution must stay
+  // conservative because an aligned frame has no static EntrySP base.
+  llvm::Metadata *fields[] = {
+      llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i64Type, 0)),
+      llvm::MDString::get(context, "aligned")};
+  tailCall->setMetadata("notdec.callsite_sp_offset",
+                        llvm::MDNode::get(context, fields));
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> resolved =
+      notdec::bin2llvm::resolveNativeCallerFrameStackSlot(
+          *tailCall, 8, 8, /*hasDynamicCallsiteSp=*/false,
+          /*analysis=*/nullptr);
+  ok &= expect(!resolved,
+               "aligned frame tail call resolved to a stack slot");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after aligned tail call test");
+}
+
+// 负例 4：旧 readNativeCallsiteSpOffset 与对齐 metadata 隔离：带 "aligned"
+// 的调用点由 readNativeCallsiteSpInfo 解析为 {offset,true}，旧接口必须返回
+// nullopt；非对齐调用点仍按原格式兼容，畸形 metadata 一律拒绝。
+bool testReadNativeCallsiteSpOffsetAlignedIsolation() {
+  llvm::LLVMContext context;
+  llvm::Module module("frame-utils-aligned-callsite-metadata", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "metadata_target",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "metadata_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  auto attach = [&](llvm::CallBase &call, llvm::ArrayRef<llvm::Metadata *> ops) {
+    call.setMetadata("notdec.callsite_sp_offset",
+                     llvm::MDNode::get(context, ops));
+  };
+  llvm::CallInst *alignedCall = builder.CreateCall(voidType, callee);
+  {
+    llvm::Metadata *ops[] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Type, 24)),
+        llvm::MDString::get(context, "aligned")};
+    attach(*alignedCall, ops);
+  }
+  llvm::CallInst *normalCall = builder.CreateCall(voidType, callee);
+  {
+    llvm::Metadata *ops[] = {llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(i64Type, 16))};
+    attach(*normalCall, ops);
+  }
+  llvm::CallInst *wrongTagCall = builder.CreateCall(voidType, callee);
+  {
+    llvm::Metadata *ops[] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Type, 8)),
+        llvm::MDString::get(context, "native")};
+    attach(*wrongTagCall, ops);
+  }
+  llvm::CallInst *threeOperandCall = builder.CreateCall(voidType, callee);
+  {
+    llvm::Metadata *ops[] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Type, 8)),
+        llvm::MDString::get(context, "aligned"),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Type, 0))};
+    attach(*threeOperandCall, ops);
+  }
+  llvm::CallInst *overflowCall = builder.CreateCall(voidType, callee);
+  {
+    llvm::Metadata *ops[] = {
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+            i64Type, std::numeric_limits<int64_t>::max())),
+        llvm::MDString::get(context, "aligned")};
+    attach(*overflowCall, ops);
+  }
+  builder.CreateRetVoid();
+
+  bool ok = true;
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> alignedInfo =
+      notdec::bin2llvm::readNativeCallsiteSpInfo(*alignedCall);
+  ok &= expect(alignedInfo && alignedInfo->Aligned &&
+                   alignedInfo->Offset == 24,
+               "aligned callsite metadata was not decoded as {24, true}");
+  ok &= expect(!notdec::bin2llvm::readNativeCallsiteSpOffset(*alignedCall),
+               "legacy readNativeCallsiteSpOffset accepted aligned metadata");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> normalInfo =
+      notdec::bin2llvm::readNativeCallsiteSpInfo(*normalCall);
+  ok &= expect(normalInfo && !normalInfo->Aligned &&
+                   normalInfo->Offset == 16,
+               "legacy callsite metadata was not decoded as {16, false}");
+  ok &= expect(notdec::bin2llvm::readNativeCallsiteSpOffset(*normalCall) ==
+                   std::optional<int64_t>(16),
+               "legacy readNativeCallsiteSpOffset rejected normal metadata");
+  ok &= expect(!notdec::bin2llvm::readNativeCallsiteSpInfo(*wrongTagCall),
+               "callsite metadata with unknown tag was accepted");
+  ok &= expect(!notdec::bin2llvm::readNativeCallsiteSpOffset(*wrongTagCall),
+               "legacy reader accepted callsite metadata with unknown tag");
+  ok &= expect(!notdec::bin2llvm::readNativeCallsiteSpInfo(*threeOperandCall),
+               "three-operand callsite metadata was accepted");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> resolvedAligned =
+      notdec::bin2llvm::resolveNativeCallerFrameStackSlot(
+          *alignedCall, 16, 8, /*hasDynamicCallsiteSp=*/false,
+          /*analysis=*/nullptr);
+  ok &= expect(resolvedAligned && resolvedAligned->Aligned &&
+                   resolvedAligned->Offset == 32,
+               "non-tail aligned callsite mapping did not add delta");
+  ok &= expect(!notdec::bin2llvm::resolveNativeCallerFrameStackOffset(
+                   *alignedCall, 16, 8, /*hasDynamicCallsiteSp=*/false,
+                   /*analysis=*/nullptr),
+               "legacy resolver returned an aligned frame offset");
+  ok &= expect(!notdec::bin2llvm::resolveNativeCallerFrameStackSlot(
+                   *overflowCall, 16, 8, /*hasDynamicCallsiteSp=*/false,
+                   /*analysis=*/nullptr),
+               "aligned callsite offset overflow was accepted");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after aligned metadata test");
+}
+
+
+// 正例 1b：对齐帧栈实参由两条前驱分支写入不同值（多写/多前驱场景），
+// 单支配 store 查找失败后必须经 canLoadStackSlotFromFrameBefore 从 aligned
+// 帧安全回退成帧 load，callee 栈形参不被裁掉且不跨到 native 帧。
+bool testDrapAlignedFrameMultiWriteStackArgLoadsThroughFrame() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-drap-aligned-multi-write", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "drap_multi_write_sink");
+  auto *condGlobal = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "drap_multi_write_cond");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_multi_write_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *calleeRsp =
+        loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *argInt = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.addr");
+    llvm::Value *argPtr = builder.CreateIntToPtr(argInt, ptrType);
+    llvm::Value *arg = builder.CreateLoad(i64Type, argPtr, "stack.arg");
+    builder.CreateStore(arg, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "drap_multi_write_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", caller);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", caller);
+  llvm::BasicBlock *join =
+      llvm::BasicBlock::Create(context, "join", caller);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *rspEntry =
+        loadRegister(builder, rsp, "RSP", "rsp.entry");
+    llvm::Value *preAlign = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+    llvm::Value *aligned = builder.CreateAnd(
+        preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+    llvm::Value *currentSp = builder.CreateAdd(
+        aligned, llvm::ConstantInt::get(i64Type, -32, true), "rsp.current");
+    storeRegister(builder, rsp, currentSp, "RSP");
+    llvm::Value *cond = builder.CreateLoad(
+        llvm::Type::getInt1Ty(context), condGlobal, "branch.cond");
+    builder.CreateCondBr(cond, left, right);
+    builder.SetInsertPoint(left);
+    llvm::Value *leftPtr =
+        builder.CreateIntToPtr(currentSp, ptrType, "left.arg.ptr");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0xAAAAAAAAAAAAAAAAULL), leftPtr);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(right);
+    llvm::Value *rightPtr =
+        builder.CreateIntToPtr(currentSp, ptrType, "right.arg.ptr");
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64Type, 0xBBBBBBBBBBBBBBBBULL), rightPtr);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  auto stackSummary =
+      notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool ok = expect(hasNamedAlloca(*caller, "notdec_stack.aligned"),
+                   "multi-write aligned caller did not create aligned frame");
+  llvm::CallInst *call =
+      findDirectCallTo(*caller, "drap_multi_write_callee");
+  std::optional<notdec::bin2llvm::NativeCallsiteSpInfo> spInfo =
+      call == nullptr ? std::nullopt
+                      : notdec::bin2llvm::readNativeCallsiteSpInfo(*call);
+  ok &= expect(spInfo && spInfo->Aligned && spInfo->Offset == 0,
+               "multi-write aligned callsite metadata missing");
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOpts);
+
+  callee = module.getFunction("drap_multi_write_callee");
+  caller = module.getFunction("drap_multi_write_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "multi-write aligned functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64),
+                 "multi-write aligned callee lost its stack parameter");
+    const llvm::StoreInst *store = findStoreToGlobal(*callee, sink);
+    ok &= expect(store != nullptr && callee->arg_size() == 1 &&
+                     store->getValueOperand() == callee->getArg(0),
+                 "multi-write aligned callee arg did not feed sink");
+    ok &= expect(!functionReadsRegisterGlobal(*callee, rsp),
+                 "multi-write aligned callee kept a @RSP read");
+  }
+  if (caller != nullptr) {
+    call = findDirectCallTo(*caller, "drap_multi_write_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "multi-write aligned caller did not pass stack argument");
+    if (call != nullptr && call->arg_size() == 1) {
+      llvm::Value *arg = call->getArgOperand(0);
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> resolved;
+      if (auto *argLoad = llvm::dyn_cast<llvm::LoadInst>(arg)) {
+        resolved = notdec::bin2llvm::resolveNativeFrameConstantOffset(
+            argLoad->getPointerOperand(), module.getDataLayout(),
+            /*includeAligned=*/true, /*includeShadow=*/false);
+      }
+      auto containsConstant = [](auto &&self, const llvm::Value *value,
+                                 uint64_t wanted, unsigned depth) -> bool {
+        if (value == nullptr || depth > 8) {
+          return false;
+        }
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+          return constant->getZExtValue() == wanted;
+        }
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+          return self(self, select->getTrueValue(), wanted, depth + 1) ||
+                 self(self, select->getFalseValue(), wanted, depth + 1);
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+          for (llvm::Value *incoming : phi->incoming_values()) {
+            if (self(self, incoming, wanted, depth + 1)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+          return self(self, cast->getOperand(0), wanted, depth + 1);
+        }
+        return false;
+      };
+      const bool loadedFromAlignedFrame =
+          resolved && resolved->first != nullptr &&
+          resolved->first->getName().starts_with("notdec_stack.aligned") &&
+          resolved->second == 0;
+      const bool carriesBothBranchValues =
+          containsConstant(containsConstant, arg, 0xAAAAAAAAAAAAAAAAULL, 0) &&
+          containsConstant(containsConstant, arg, 0xBBBBBBBBBBBBBBBBULL, 0);
+      ok &= expect(loadedFromAlignedFrame || carriesBothBranchValues,
+                   "multi-write aligned arg did not preserve both branch "
+                   "values from the aligned frame");
+    }
+  }
+  ok &= expect(!moduleHasCallsiteSpOffsetMetadata(module),
+               "multi-write aligned test retained callsite_sp_offset");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after aligned multi-write test");
+}
+
 } // namespace
 
 int main() {
@@ -12593,5 +13847,13 @@ int main() {
   ok &= testCanaryEpilogueDummyPopInstAfterTailCallKept();
   ok &= testNativeMetadataMatchesRegister();
   ok &= testNativeDecomposeAffineInt();
+  ok &= testDrapAlignedFrameOutgoingStackArgsEndToEnd();
+  ok &= testDrapAlignedFrameMultiWriteStackArgLoadsThroughFrame();
+  ok &= testDrapAlignedFrameCalleeSavedOutgoingArgObserved();
+  ok &= testDrapAlignedFrameOutgoingArgObservedAcrossCall();
+  ok &= testDrapAlignedFramePhase1StackEvidenceCaptured();
+  ok &= testDualNativeAndAlignedFrameCallsiteIsolation();
+  ok &= testAlignedFrameTailCallHasNoCallsiteSpMetadata();
+  ok &= testReadNativeCallsiteSpOffsetAlignedIsolation();
   return ok ? 0 : 1;
 }

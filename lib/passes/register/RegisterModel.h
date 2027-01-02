@@ -126,6 +126,13 @@ struct StackSlotKey {
 std::optional<std::pair<llvm::AllocaInst *, int64_t>>
 nativeFrameOrigin(llvm::Function &function);
 
+// Locate the unique DRAP `notdec_stack.aligned` byte-array alloca.  The second
+// element is -frameSize and is only meaningful as a frame size (frameSize =
+// -second); it is NOT an EntrySP-relative offset because the dynamic
+// alignment leaves an unknown remainder.
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+alignedFrameOrigin(llvm::Function &function);
+
 std::optional<StackSlotKey>
 entrySlotToNativeFrameKey(llvm::Function &function,
                           const StackSlotKey &entryKey);

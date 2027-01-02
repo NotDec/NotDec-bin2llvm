@@ -70,14 +70,32 @@ std::pair<llvm::Value *, int64_t>
 nativeDecomposeAffineInt(llvm::Value *value, unsigned maxDepth = 16);
 
 // Phase 1-3 shared callsite stack-argument offset mapping.
-// Read the Phase 1 frozen `!notdec.callsite_sp_offset` metadata (relative to
-// the notdec_stack.native frame).
+// Read the Phase 1 frozen `!notdec.callsite_sp_offset` metadata.  A one-operand
+// `!{i64 offset}` record is relative to the notdec_stack.native frame; a
+// two-operand `!{i64 offset, !"aligned"}` record is relative to the DRAP
+// notdec_stack.aligned frame.  Any other operand shape is rejected.
+struct NativeCallsiteSpInfo {
+  int64_t Offset = 0;
+  bool Aligned = false;
+};
+std::optional<NativeCallsiteSpInfo>
+readNativeCallsiteSpInfo(const llvm::CallBase &call);
+// Legacy helper for callers that only understand notdec_stack.native frames:
+// aligned callsites return nullopt so their aligned-frame offset is never
+// mistaken for a native-frame offset.
 std::optional<int64_t> readNativeCallsiteSpOffset(const llvm::CallBase &call);
-// Map a callee stack parameter offset onto the caller native frame.  Dynamic
-// SP callsites cannot be mapped statically.  Tail calls do not subtract the
-// ABI stack shift; non-tail calls subtract it with overflow checks.  The
-// callsite metadata wins; otherwise a NativeFrame SP state from `analysis`
-// supplies the base offset; otherwise the caller-relative delta is returned.
+// Map a callee stack parameter offset onto the caller frame described by the
+// callsite metadata.  Dynamic SP callsites cannot be mapped statically.  Tail
+// calls do not subtract the ABI stack shift; non-tail calls subtract it with
+// overflow checks.  Aligned-frame tail calls are rejected conservatively
+// because the aligned frame has no static EntrySP base.  The callsite metadata
+// wins; otherwise a NativeFrame SP state from `analysis` supplies the base
+// offset; otherwise the caller-relative delta is returned (Aligned=false).
+std::optional<NativeCallsiteSpInfo> resolveNativeCallerFrameStackSlot(
+    const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
+    bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis);
+// Native-only compatibility wrapper: returns the resolved offset only when the
+// target is the notdec_stack.native frame.
 std::optional<int64_t> resolveNativeCallerFrameStackOffset(
     const llvm::CallBase &call, int64_t stackOffset, int64_t stackShift,
     bool hasDynamicCallsiteSp, const NativeStackAddressAnalysis *analysis);

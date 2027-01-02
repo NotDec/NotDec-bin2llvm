@@ -1261,6 +1261,14 @@ DemandAnalyzer::callsiteStackPointerOffset(llvm::CallBase &call) const {
 std::optional<int64_t>
 DemandAnalyzer::callerFrameOffsetForStackSlot(llvm::CallBase &call,
                               const NativeSignatureSlot &slot) {
+  // DRAP 对齐帧没有 EntrySP 静态基准（也不在 NonEscapingFrames /
+  // SafeLowFrameBounds 中，其 store 已在 initializeObservations 作为普通
+  // 内存写硬观察）；显式拒绝，防止双帧函数把 aligned 偏移误套到 native。
+  if (std::optional<NativeCallsiteSpInfo> spInfo =
+          readNativeCallsiteSpInfo(call);
+      spInfo && spInfo->Aligned) {
+    return std::nullopt;
+  }
   llvm::Function *function = call.getFunction();
   if (function == nullptr) {
     return std::nullopt;
@@ -1566,6 +1574,220 @@ void DemandAnalyzer::collectDynamicStackStoresBefore(llvm::CallBase &call,
   }
 }
 
+// 解析对齐帧调用点上的栈槽：metadata 的 aligned 偏移直接给出相对
+// notdec_stack.aligned 的常量帧偏移，并校验槽完整落在静态 alloca 内。
+bool DemandAnalyzer::resolveAlignedFrameSlot(
+    llvm::CallBase &call, const NativeSignatureSlot &slot,
+    llvm::AllocaInst *&frame, int64_t &frameSize, int64_t &frameOffset,
+    uint64_t &size) {
+  frame = nullptr;
+  frameSize = 0;
+  frameOffset = 0;
+  size = 0;
+  llvm::Function *function = call.getFunction();
+  if (function == nullptr) {
+    return false;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+      alignedFrameOrigin(*function);
+  if (!origin || origin->first == nullptr || origin->second >= 0) {
+    return false;
+  }
+  frame = origin->first;
+  frameSize = -origin->second;
+  if (slot.StackOffset >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  if (Abi.StackShift >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  std::optional<NativeCallsiteSpInfo> slotInfo =
+      resolveNativeCallerFrameStackSlot(
+          call, static_cast<int64_t>(slot.StackOffset),
+          static_cast<int64_t>(Abi.StackShift),
+          /*hasDynamicCallsiteSp=*/false, /*analysis=*/nullptr);
+  if (!slotInfo || !slotInfo->Aligned) {
+    return false;
+  }
+  uint64_t slotSize = slot.StackSize;
+  if (slotSize == 0) {
+    llvm::Type *type = slotType(slot);
+    if (type == nullptr || !type->isSized()) {
+      return false;
+    }
+    llvm::TypeSize typeSize =
+        Module.getDataLayout().getTypeStoreSize(type);
+    if (typeSize.isScalable()) {
+      return false;
+    }
+    slotSize = typeSize.getFixedValue();
+  }
+  if (slotSize == 0 ||
+      slotSize > static_cast<uint64_t>(frameSize) ||
+      slotInfo->Offset < 0 ||
+      slotInfo->Offset >
+          frameSize - static_cast<int64_t>(slotSize)) {
+    return false;
+  }
+  frameOffset = slotInfo->Offset;
+  size = slotSize;
+  return true;
+}
+
+// DRAP 对齐帧传出栈槽的到达写收集：有界反向 CFG（budget=256），只匹配
+// 落在目标 aligned alloca 且与 [offset, offset+size) 重叠的 store，
+// 遇完全覆盖写停止当前路径。中间可分析调用不截断：Phase 3 的
+// findStackStoreBefore/canLoadStackSlotFromFrameBefore 也不以调用截断，
+// Phase 2 必须保守穿过调用继续向上收集，避免漏观察。
+void DemandAnalyzer::collectAlignedFrameStoresBefore(
+    llvm::CallBase &call, llvm::AllocaInst *frame, int64_t offset,
+    uint64_t size, llvm::SmallVectorImpl<llvm::StoreInst *> &out) {
+  llvm::Function *function = call.getFunction();
+  if (function == nullptr || frame == nullptr || size == 0 || offset < 0 ||
+      call.getParent() == nullptr ||
+      size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return;
+  }
+  int64_t wantedEnd = 0;
+  if (__builtin_add_overflow(offset, static_cast<int64_t>(size),
+                             &wantedEnd)) {
+    return;
+  }
+  NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+  if (analysis == nullptr) {
+    return;
+  }
+  const llvm::DataLayout &layout = Module.getDataLayout();
+  llvm::SmallPtrSet<llvm::StoreInst *, 16> emitted;
+  auto emit = [&](llvm::StoreInst *store) {
+    if (store != nullptr && emitted.insert(store).second) {
+      out.push_back(store);
+    }
+  };
+  enum class Path { Open, Killed, BudgetExhausted };
+  uint64_t blockBudget = 256;
+  bool budgetExhausted = false;
+  auto scanBlock = [&](llvm::BasicBlock *block, bool onlyBefore) -> Path {
+    if (blockBudget == 0) {
+      budgetExhausted = true;
+      return Path::BudgetExhausted;
+    }
+    --blockBudget;
+    for (auto it = block->rbegin(); it != block->rend(); ++it) {
+      llvm::Instruction &inst = *it;
+      if (onlyBefore && !inst.comesBefore(&call)) {
+        continue;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          analysis->addressForPointer(store->getPointerOperand());
+      if (!address ||
+          address->Kind != NativeStackAddressKind::NativeFrame ||
+          address->Base != frame) {
+        continue;
+      }
+      llvm::Type *valueType = store->getValueOperand()->getType();
+      if (valueType == nullptr || !valueType->isSized()) {
+        continue;
+      }
+      llvm::TypeSize storeTypeSize = layout.getTypeStoreSize(valueType);
+      if (storeTypeSize.isScalable()) {
+        continue;
+      }
+      uint64_t storeSize = storeTypeSize.getFixedValue();
+      if (storeSize == 0) {
+        continue;
+      }
+      if (storeSize >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        continue;
+      }
+      int64_t begin = address->Offset;
+      int64_t end = 0;
+      if (__builtin_add_overflow(begin, static_cast<int64_t>(storeSize),
+                                 &end)) {
+        continue;
+      }
+      if (begin < wantedEnd && offset < end) {
+        emit(store);
+        if (begin <= offset && end >= wantedEnd) {
+          return Path::Killed;
+        }
+      }
+    }
+    return Path::Open;
+  };
+  llvm::BasicBlock *initialBlock = call.getParent();
+  Path initial = scanBlock(initialBlock, /*onlyBefore=*/true);
+  if (!budgetExhausted && initial == Path::Open) {
+    llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visitedBlocks;
+    for (llvm::BasicBlock *predecessor : llvm::predecessors(initialBlock)) {
+      worklist.push_back(predecessor);
+    }
+    while (!worklist.empty() && !budgetExhausted) {
+      llvm::BasicBlock *block = worklist.pop_back_val();
+      if (block == nullptr || !visitedBlocks.insert(block).second) {
+        continue;
+      }
+      if (scanBlock(block, /*onlyBefore=*/false) != Path::Open ||
+          budgetExhausted) {
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+        worklist.push_back(predecessor);
+      }
+    }
+  }
+  if (!budgetExhausted) {
+    return;
+  }
+  // 反向遍历超过块预算：与 collectReachingFrameStores 保持一致，退回收集
+  // 整个函数中该帧所有与 [offset, wantedEnd) 重叠的 store（保守 over-observe，
+  // 绝不漏观察）。
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        analysis->addressForPointer(store->getPointerOperand());
+    if (!address ||
+        address->Kind != NativeStackAddressKind::NativeFrame ||
+        address->Base != frame) {
+      continue;
+    }
+    llvm::Type *valueType = store->getValueOperand()->getType();
+    if (valueType == nullptr || !valueType->isSized()) {
+      continue;
+    }
+    llvm::TypeSize storeTypeSize = layout.getTypeStoreSize(valueType);
+    if (storeTypeSize.isScalable()) {
+      continue;
+    }
+    uint64_t storeSize = storeTypeSize.getFixedValue();
+    if (storeSize == 0 ||
+        storeSize >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      continue;
+    }
+    int64_t begin = address->Offset;
+    int64_t end = 0;
+    if (__builtin_add_overflow(begin, static_cast<int64_t>(storeSize),
+                               &end)) {
+      continue;
+    }
+    if (begin < wantedEnd && offset < end) {
+      emit(store);
+    }
+  }
+}
+
 // 内部变参 callee 的第一个溢出栈槽紧跟最后一个固定栈槽（SysV 按 8 字节
 // 对齐）；没有固定栈槽时从 Abi.StackShift 起。溢出槽不在固定栈形参枚举
 // 里，appendInternalStackParams 只收集 callee 直接读的入口栈槽。
@@ -1623,6 +1845,35 @@ void DemandAnalyzer::initializeInternalVarArgOverflowArguments(llvm::CallBase &c
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
       collectDynamicStackStoresBefore(call, spInfo->first, *delta,
                                       OverflowSlotSize, reachingStores);
+      if (reachingStores.empty()) {
+        break;
+      }
+      for (llvm::StoreInst *store : reachingStores) {
+        enqueue(store->getValueOperand(),
+                fullMaskFor(store->getValueOperand()), hard);
+      }
+    }
+    return;
+  }
+  if (std::optional<NativeCallsiteSpInfo> spInfo =
+          readNativeCallsiteSpInfo(call);
+      spInfo && spInfo->Aligned) {
+    for (unsigned probe = 0; probe < MaxOverflowProbes; ++probe) {
+      NativeSignatureSlot overflowSlot;
+      overflowSlot.Kind = NativeSignatureSlotKind::IntegerStack;
+      overflowSlot.StackOffset = firstOffset + probe * OverflowSlotSize;
+      overflowSlot.StackSize = static_cast<uint32_t>(OverflowSlotSize);
+      llvm::AllocaInst *frame = nullptr;
+      int64_t frameSize = 0;
+      int64_t frameOffset = 0;
+      uint64_t size = 0;
+      if (!resolveAlignedFrameSlot(call, overflowSlot, frame, frameSize,
+                                   frameOffset, size)) {
+        break;
+      }
+      llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+      collectAlignedFrameStoresBefore(call, frame, frameOffset, size,
+                                      reachingStores);
       if (reachingStores.empty()) {
         break;
       }
@@ -1709,6 +1960,29 @@ void DemandAnalyzer::initializeOutgoingStackArguments(llvm::CallBase &call, bool
       }
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
       collectDynamicStackStoresBefore(call, spInfo->first, *delta, size,
+                                      reachingStores);
+      for (llvm::StoreInst *store : reachingStores) {
+        enqueue(store->getValueOperand(),
+                fullMaskFor(store->getValueOperand()), hard);
+      }
+    }
+    initializeInternalVarArgOverflowArguments(call, hard);
+    return;
+  }
+  if (std::optional<NativeCallsiteSpInfo> spInfo =
+          readNativeCallsiteSpInfo(call);
+      spInfo && spInfo->Aligned) {
+    for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
+      llvm::AllocaInst *frame = nullptr;
+      int64_t frameSize = 0;
+      int64_t frameOffset = 0;
+      uint64_t size = 0;
+      if (!resolveAlignedFrameSlot(call, slot, frame, frameSize, frameOffset,
+                                   size)) {
+        continue;
+      }
+      llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+      collectAlignedFrameStoresBefore(call, frame, frameOffset, size,
                                       reachingStores);
       for (llvm::StoreInst *store : reachingStores) {
         enqueue(store->getValueOperand(),

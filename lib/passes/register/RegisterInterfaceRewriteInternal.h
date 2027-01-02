@@ -275,13 +275,14 @@ private:
   std::optional<int64_t>
   callsiteStackPointerOffset(llvm::CallBase &call) const;
 
-  std::optional<int64_t>
-  callerFrameOffsetForStackSlot(llvm::CallBase &call,
-                                const NativeSignatureSlot &slot);
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+  callerFrameSlotForStackSlot(llvm::CallBase &call,
+                              const NativeSignatureSlot &slot);
 
   llvm::StoreInst *findStackStoreBefore(llvm::CallBase &call,
                                         int64_t frameOffset, uint64_t size,
-                                        uint64_t *outRelativeBytes = nullptr);
+                                        uint64_t *outRelativeBytes = nullptr,
+                                        llvm::AllocaInst *expectedFrame = nullptr);
 
   std::optional<int64_t> resolveDynamicSpAddress(
       llvm::Value *pointer, llvm::Value *spRoot, int64_t spConst,
@@ -296,9 +297,9 @@ private:
                                      llvm::Value *spValue, int64_t delta,
                                      uint64_t size);
 
-  bool canLoadStackSlotFromFrameBefore(llvm::CallBase &call,
-                                       int64_t frameOffset, uint64_t size,
-                                       llvm::AllocaInst *&outFrame);
+  bool canLoadStackSlotFromFrameBefore(
+      llvm::CallBase &call, int64_t frameOffset, uint64_t size,
+      llvm::AllocaInst *&outFrame, llvm::AllocaInst *expectedFrame = nullptr);
 
   bool stackValueFitsSlot(llvm::Value *value,
                           const NativeSignatureSlot &slot);
@@ -309,7 +310,8 @@ private:
   llvm::StoreInst *stackStoreForSlot(llvm::CallBase &call,
                                      const NativeSignatureSlot &slot,
                                      int64_t &frameOffset, uint64_t &size,
-                                     uint64_t *outRelativeBytes = nullptr);
+                                     uint64_t *outRelativeBytes = nullptr,
+                                     llvm::AllocaInst **outFrame = nullptr);
 
   bool dynamicSpForSlot(llvm::CallBase &call, const NativeSignatureSlot &slot,
                         llvm::Value *&spValue, int64_t &delta,

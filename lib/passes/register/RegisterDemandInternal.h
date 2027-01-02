@@ -328,6 +328,13 @@ private:
   void collectDynamicStackStoresBefore(
       llvm::CallBase &call, llvm::Value *spValue, int64_t delta, uint64_t size,
       llvm::SmallVectorImpl<llvm::StoreInst *> &out);
+  bool resolveAlignedFrameSlot(llvm::CallBase &call,
+                               const NativeSignatureSlot &slot,
+                               llvm::AllocaInst *&frame, int64_t &frameSize,
+                               int64_t &frameOffset, uint64_t &size);
+  void collectAlignedFrameStoresBefore(
+      llvm::CallBase &call, llvm::AllocaInst *frame, int64_t offset,
+      uint64_t size, llvm::SmallVectorImpl<llvm::StoreInst *> &out);
   uint64_t firstVarArgOverflowStackOffset(llvm::CallBase &call);
   bool isInternalVarArgCallee(llvm::Function *callee);
   void initializeInternalVarArgOverflowArguments(llvm::CallBase &call,

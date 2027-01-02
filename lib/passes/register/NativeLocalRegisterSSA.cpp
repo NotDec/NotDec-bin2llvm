@@ -208,9 +208,17 @@ void captureCallsiteStackPointerOffsets(llvm::Module &module,
       if (hasStackPointerStore) {
         for (llvm::Instruction &inst : llvm::instructions(function)) {
           auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-          if (call != nullptr && isAnalyzableCall(*call)) {
-            dynamicSpCallsites.insert(call);
+          if (call == nullptr || !isAnalyzableCall(*call)) {
+            continue;
           }
+          // NativeStackFrame 已为 DRAP 对齐帧调用点固化精确的 aligned
+          // 偏移；保留该 metadata，绝不能当作动态 SP 调用点覆盖。
+          if (std::optional<NativeCallsiteSpInfo> spInfo =
+                  readNativeCallsiteSpInfo(*call);
+              spInfo && spInfo->Aligned) {
+            continue;
+          }
+          dynamicSpCallsites.insert(call);
         }
       }
       continue;
@@ -220,6 +228,13 @@ void captureCallsiteStackPointerOffsets(llvm::Module &module,
     for (llvm::Instruction &inst : llvm::instructions(function)) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
       if (call == nullptr || !isAnalyzableCall(*call)) {
+        continue;
+      }
+      // 对齐帧调用点由 NativeStackFrame 固化的 `!notdec.callsite_sp_offset`
+      // 二元 metadata 表达；保留原样且不登记为动态 SP 调用点。
+      if (std::optional<NativeCallsiteSpInfo> spInfo =
+              readNativeCallsiteSpInfo(*call);
+          spInfo && spInfo->Aligned) {
         continue;
       }
       std::optional<NativeStackAddress> address =
